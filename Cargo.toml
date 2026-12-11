@@ -34,3 +34,11 @@ object = { version = "0.36.7", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3.25.0"
+
+# Upstream style lints we intentionally do not "fix", because they touch
+# wording or bit-test literals that document ARM64 encodings.
+[lints.clippy]
+uninlined_format_args = "allow"
+if_same_then_else = "allow"
+identity_op = "allow"
+single_range_in_vec_init = "allow"

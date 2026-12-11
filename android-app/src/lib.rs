@@ -202,7 +202,7 @@ mod android {
 
     struct RunnerSession {
         child: Child,
-        control: ChildStdin,
+        control: Option<ChildStdin>,
         messages: Receiver<ProcessMessage>,
         runner_path: PathBuf,
         ready: bool,
@@ -257,7 +257,7 @@ mod android {
             spawn_reader(stderr, sender, false);
             Ok(Self {
                 child,
-                control,
+                control: Some(control),
                 messages,
                 runner_path,
                 ready: false,
@@ -266,9 +266,12 @@ mod android {
         }
 
         fn request_stop(&mut self) -> Result<(), String> {
-            self.control
+            let Some(control) = self.control.as_mut() else {
+                return Ok(());
+            };
+            control
                 .write_all(b"stop\n")
-                .and_then(|_| self.control.flush())
+                .and_then(|_| control.flush())
                 .map_err(|error| format!("Could not signal the supervised runner: {error}"))
         }
 
@@ -283,35 +286,22 @@ mod android {
 
     impl Drop for RunnerSession {
         fn drop(&mut self) {
-            if self.child.try_wait().ok().flatten().is_none() {
-                let _ = self.request_stop();
-                let deadline = Instant::now() + Duration::from_secs(15);
-                while !self.ready && Instant::now() < deadline {
-                    match self.messages.recv_timeout(Duration::from_millis(100)) {
-                        Ok(ProcessMessage::Stdout(line)) => {
-                            if let Some(event) = ProtocolEvent::parse_jsonl(&line) {
-                                if event.event == "progress"
-                                    && event.stage.as_deref() == Some("ready")
-                                {
-                                    self.ready = true;
-                                }
-                                if event.event == "run_finished" {
-                                    self.run_finished = true;
-                                }
+            while self.child.try_wait().ok().flatten().is_none() && !self.ready {
+                match self.messages.recv_timeout(Duration::from_millis(100)) {
+                    Ok(ProcessMessage::Stdout(line)) => {
+                        if let Some(event) = ProtocolEvent::parse_jsonl(&line) {
+                            if event.event == "progress" && event.stage.as_deref() == Some("ready") {
+                                self.ready = true;
                             }
                         }
-                        Ok(ProcessMessage::Stderr(_)) | Err(_) => {}
                     }
-                    if self.child.try_wait().ok().flatten().is_some() {
-                        break;
-                    }
+                    Ok(ProcessMessage::Stderr(_)) | Err(_) => {}
                 }
-                if !self.ready && self.child.try_wait().ok().flatten().is_none() {
-                    // The root supervisor owns the child PID and performs the signal/wait.
-                    let _ = self.control.write_all(b"stop\n");
-                }
-                let _ = self.child.wait();
             }
+            if self.ready && self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.request_stop();
+            }
+            let _ = self.child.wait();
             cleanup_runner(&self.runner_path);
         }
     }
@@ -618,10 +608,7 @@ mod android {
         }
 
         fn request_stop_for_exit(&mut self) {
-            if let Some(runner) = &mut self.runner {
-                let _ = runner.control.write_all(b"stop\n");
-                let _ = runner.control.flush();
-            }
+            self.stop_requested = true;
         }
 
         fn push_log(&mut self, line: &str) {

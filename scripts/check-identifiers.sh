@@ -21,7 +21,7 @@ scan() {
 }
 
 # 1. Tracked source and docs (binary-safe, excludes build output).
-git ls-files -z | while IFS= read -r -d '' file; do
+git ls-files --cached --others --exclude-standard -z | while IFS= read -r -d '' file; do
   case "$file" in
     *.png|*.jpg|*.webp|*.jks|*.keystore|*.p12) continue ;;
   esac
