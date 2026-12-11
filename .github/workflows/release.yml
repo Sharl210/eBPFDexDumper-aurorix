@@ -30,10 +30,18 @@ jobs:
           targets: aarch64-linux-android
           components: rustfmt, clippy
 
-      - uses: android-actions/setup-android@v3
-
       - name: Install pinned Android SDK/NDK
-        run: sdkmanager --install "ndk;27.2.12479018" "build-tools;36.0.0" "platforms;android-35"
+        run: |
+          set -euo pipefail
+          # The ubuntu runner image ships the SDK; setup-android@v3 fails on the
+          # retired `tools` package, so configure it directly.
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "ndk;27.2.12479018" "build-tools;36.0.0" "platforms;android-35"
 
       - name: Install host LLVM with BPF target
         run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18
@@ -52,7 +60,6 @@ jobs:
 
       - name: Build and sign APK
         env:
-          ANDROID_HOME: ${{ env.ANDROID_HOME }}
           AURORIX_KEYSTORE_PASSWORD: aurorix-release-key-v1
         run: ./scripts/build-apk-actions.sh
 

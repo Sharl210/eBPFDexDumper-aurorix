@@ -177,7 +177,7 @@ mod android {
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use winit::platform::android::activity::AndroidApp;
 
     const RUNNER_ASSET: &str = "eBPFDexDumper";
@@ -290,7 +290,8 @@ mod android {
                 match self.messages.recv_timeout(Duration::from_millis(100)) {
                     Ok(ProcessMessage::Stdout(line)) => {
                         if let Some(event) = ProtocolEvent::parse_jsonl(&line) {
-                            if event.event == "progress" && event.stage.as_deref() == Some("ready") {
+                            if event.event == "progress" && event.stage.as_deref() == Some("ready")
+                            {
                                 self.ready = true;
                             }
                         }
@@ -830,6 +831,10 @@ mod android {
 
         fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
             self.poll_runner();
+            let has_focus = ctx.input(|input| input.focused);
+            if !has_focus && self.runner.is_some() && !self.stop_requested {
+                self.request_stop();
+            }
             let background = Color32::from_rgb(9, 13, 22);
             let surface = Color32::from_rgb(18, 25, 39);
             let text = Color32::from_rgb(236, 242, 252);
