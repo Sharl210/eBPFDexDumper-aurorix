@@ -634,6 +634,10 @@ pub struct DumpConfig {
     /// fast when it is absent. The APK host uses this: it launches the target
     /// itself, so the process appears shortly after the run starts.
     pub wait_for_target: bool,
+    /// Drive the target with synthetic input so lazily-decrypted method bodies
+    /// actually run. Extraction packers only restore a method's bytecode when it
+    /// is about to execute, so untouched methods stay empty without this.
+    pub auto_trigger: bool,
     pub probe_mode: ProbeMode,
     pub libc: Option<PathBuf>,
 }
@@ -2100,6 +2104,18 @@ mod imp {
         if config.maps_scan {
             let _ = state.spawn_maps_scan(config.uid, config.pid);
         }
+        if config.auto_trigger {
+            if let Some(package) = config.package_name.clone() {
+                spawn_auto_trigger(package, config.trace);
+                super::emit_jsonl_event(
+                    "progress",
+                    serde_json::json!({
+                        "stage": "auto_trigger",
+                        "message": "driving the target with synthetic input"
+                    }),
+                );
+            }
+        }
 
         let mut events =
             RingBuf::try_from(ebpf.take_map("events").context("events map not found")?)?;
@@ -3010,6 +3026,61 @@ mod imp {
             }
         }
         Ok(pids)
+    }
+
+    /// Drives the target with synthetic input while the dump is live.
+    ///
+    /// Extraction packers restore a method's bytecode only when it is about to
+    /// execute, so a dump that only observes startup sees empty bodies for
+    /// everything the user never touches. `monkey` injects taps and swipes as
+    /// root without any accessibility service, which is the only mechanism
+    /// available to an external observer. It raises coverage; it cannot
+    /// guarantee that every method runs.
+    fn spawn_auto_trigger(package_name: String, trace: bool) {
+        thread::spawn(move || {
+            // Give the app a moment to finish its first screen before input.
+            for _ in 0..20 {
+                if !shutdown::keep_running() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+            let mut round = 0u32;
+            while shutdown::keep_running() {
+                round += 1;
+                let script = format!(
+                    "monkey -p {pkg} --throttle 120 --pct-touch 70 --pct-syskeys 0 \
+                     --pct-appswitch 0 --pct-anyevent 0 -v {count}",
+                    pkg = package_name,
+                    count = 60
+                );
+                if trace {
+                    println!("[trigger] round {round}: {script}");
+                }
+                match std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&script)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        if trace {
+                            println!("[trigger] monkey exited with {status}");
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        if trace {
+                            println!("[trigger] cannot run monkey: {error}");
+                        }
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_secs(3));
+            }
+        });
     }
 
     /// Ticks the target may stay absent before the run ends by itself (about 6 s).

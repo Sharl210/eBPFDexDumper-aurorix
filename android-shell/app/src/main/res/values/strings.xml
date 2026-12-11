@@ -36,6 +36,9 @@
     <string name="opt_elf">顺带抓应用自己带的 .so 库</string>
     <string name="opt_elf_desc">只能抓到一部分：代码是动态生成、或者加载后马上从内存里抹掉的，抓不到。文件可能很大。这一项还在早期，结果需要自己核对。</string>
 
+    <string name="opt_trigger">自动翻动目标应用</string>
+    <string name="opt_trigger_desc">对应 CLI 的 --auto-trigger。采集开始后，自动对目标应用注入点击和滑动（用系统自带的 monkey，不需要无障碍授权），让那些「执行到才解密」的方法跑起来。抽取壳的字节码大多要靠这一步才能拿到。代价是它属于随机游走，能提高覆盖率但不能保证全部跑到；不想被翻动就关掉。</string>
+
     <string name="output_title">结果放在哪</string>
     <string name="output_hint">采集出来的文件都放这里。下面「明细」页只显示这个目录里的东西，换目录之后原来的结果不会消失。</string>
 

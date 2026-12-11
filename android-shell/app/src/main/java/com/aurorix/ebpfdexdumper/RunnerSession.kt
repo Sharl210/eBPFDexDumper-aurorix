@@ -62,6 +62,7 @@ class RunnerSession(
         trace: Boolean,
         autoFix: Boolean,
         nativeElf: Boolean,
+        autoTrigger: Boolean = true,
         coldStart: Boolean = true,
         listener: RunnerListener,
     ) {
@@ -90,6 +91,7 @@ class RunnerSession(
             if (trace) add("--trace")
             if (!autoFix) add("--no-auto-fix")
             if (nativeElf) add("--native-elf-scan")
+            if (!autoTrigger) add("--no-auto-trigger")
         }
 
         // `su -c` runs one command line; every argv element is quoted so a package

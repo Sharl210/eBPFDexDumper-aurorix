@@ -57,6 +57,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var traceSwitch: SwitchCompat
     private lateinit var fixSwitch: SwitchCompat
     private lateinit var elfSwitch: SwitchCompat
+    private lateinit var triggerSwitch: SwitchCompat
 
     private var selected: InstalledApp? = null
     private var rootGranted = false
@@ -105,6 +106,7 @@ class MainActivity : AppCompatActivity() {
         traceSwitch = findViewById(R.id.traceSwitch)
         fixSwitch = findViewById(R.id.fixSwitch)
         elfSwitch = findViewById(R.id.elfSwitch)
+        triggerSwitch = findViewById(R.id.triggerSwitch)
 
         findViewById<View>(R.id.targetRow).setOnClickListener { pickTarget.launch(Intent(this, AppPickerActivity::class.java)) }
         findViewById<Button>(R.id.rootCheckButton).setOnClickListener { checkRoot() }
@@ -120,6 +122,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         fixSwitch.isChecked = true
+        triggerSwitch.isChecked = true
         statusText.text = getString(R.string.status_ready)
         renderOutputPath()
 
@@ -251,6 +254,7 @@ class MainActivity : AppCompatActivity() {
             trace = traceSwitch.isChecked,
             autoFix = fixSwitch.isChecked,
             nativeElf = elfSwitch.isChecked,
+            autoTrigger = triggerSwitch.isChecked,
             listener = object : RunnerListener {
                 override fun onEvent(event: RunnerEvent) {
                     main.post { applyEvent(event) }
