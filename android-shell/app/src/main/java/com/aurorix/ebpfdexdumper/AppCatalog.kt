@@ -88,10 +88,12 @@ object AppCatalog {
     /**
      * Collects packages of one profile.
      *
-     * `createPackageContextAsUser` / `createContextAsUser` need INTERACT_ACROSS_USERS
-     * on modern Android, so the per-user listing falls back to reading the
-     * package manager of a user context when available and to the current profile
-     * otherwise.
+     * The owner profile is read through PackageManager, which resolves labels.
+     * Cloned profiles additionally come from `pm list packages --user N` executed
+     * as root: the app process cannot enumerate another profile on modern Android
+     * (INTERACT_ACROSS_USERS is not grantable), but the privileged runner can, and
+     * the UID it reports is exactly what the dump targets. Clone rows therefore
+     * show the package name as their label until the user picks them.
      */
     private fun collectForUser(
         context: Context,
@@ -99,29 +101,70 @@ object AppCatalog {
         includeSystem: Boolean,
         rows: MutableMap<String, InstalledApp>,
     ) {
-        val userContext = runCatching { context.createPackageContextAsUser(context.packageName, 0, user) }
-            .getOrNull()
-        val source = userContext ?: if (user == Process.myUserHandle()) context else return
-        val manager = source.packageManager
+        val own = user == Process.myUserHandle()
+        val manager = context.packageManager
         @Suppress("DEPRECATION")
         val packages = runCatching { manager.getInstalledPackages(0) }.getOrDefault(emptyList())
-        for (info in packages) {
-            val appInfo: ApplicationInfo = info.applicationInfo ?: continue
-            val label = runCatching { manager.getApplicationLabel(appInfo).toString() }
-                .getOrDefault(info.packageName)
-            val clone = user != Process.myUserHandle()
+        if (own) {
+            for (info in packages) {
+                val appInfo: ApplicationInfo = info.applicationInfo ?: continue
+                val label = runCatching { manager.getApplicationLabel(appInfo).toString() }
+                    .getOrDefault(info.packageName)
+                val entry = InstalledApp(
+                    packageName = info.packageName,
+                    label = label.ifBlank { info.packageName },
+                    versionName = info.versionName,
+                    uid = appInfo.uid,
+                    isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+                )
+                rows[entry.key] = entry
+            }
+            return
+        }
+        val userId = userIdOf(user)
+        for ((pkg, uid) in queryPackagesAsRoot(userId)) {
+            if (!includeSystem && isSystemPackage(pkg)) continue
             val entry = InstalledApp(
-                packageName = info.packageName,
-                label = label.ifBlank { info.packageName },
-                versionName = info.versionName,
-                uid = appInfo.uid,
-                isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
-                userId = userIdOf(user),
-                isClone = clone,
+                packageName = pkg,
+                label = labelForClone(pkg),
+                versionName = null,
+                uid = uid,
+                isSystem = isSystemPackage(pkg),
+                userId = userId,
+                isClone = true,
             )
             rows[entry.key] = entry
         }
     }
+
+    /** Reads `pm list packages -U --user N` through su. Returns (package, uid). */
+    private fun queryPackagesAsRoot(userId: Int): List<Pair<String, Int>> {
+        val output = runCatching {
+            val process = ProcessBuilder(
+                "su", "-c", "pm list packages -U --user $userId"
+            ).redirectErrorStream(true).start()
+            val text = process.inputStream.bufferedReader().use { it.readText() }
+            process.waitFor()
+            text
+        }.getOrDefault("")
+        val rows = ArrayList<Pair<String, Int>>()
+        for (line in output.lineSequence()) {
+            val pkg = line.substringAfter("package:", "").substringBefore(" uid:").trim()
+            val uid = line.substringAfter("uid:", "").trim().toIntOrNull()
+            if (pkg.isNotEmpty() && uid != null) rows += pkg to uid
+        }
+        return rows
+    }
+
+    /** System packages share the 10000..10999 app range differently; ask pm. */
+    private fun isSystemPackage(packageName: String): Boolean = runCatching {
+        val process = ProcessBuilder("su", "-c", "pm path $packageName").redirectErrorStream(true).start()
+        val path = process.inputStream.bufferedReader().use { it.readText() }
+        process.waitFor()
+        path.contains("/system/") || path.contains("/apex/") || path.contains("/product/")
+    }.getOrDefault(false)
+
+    private fun labelForClone(packageName: String): String = packageName
 
     @Suppress("DEPRECATION")
     private fun userIdOf(user: UserHandle): Int = runCatching {

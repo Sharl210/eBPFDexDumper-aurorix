@@ -44,17 +44,17 @@ object OutputLayout {
 }
 
 /** Persists the user's choice of output root. */
-class OutputPreference(context: Context) {
-    private val prefs = context.getSharedPreferences("aurorix", Context.MODE_PRIVATE)
+class OutputPreference(private val appContext: Context) {
+    private val prefs = appContext.getSharedPreferences("aurorix", Context.MODE_PRIVATE)
 
     var root: String
-        get() = prefs.getString(KEY_ROOT, null) ?: OutputLayout.defaultRoot(context).absolutePath
+        get() = prefs.getString(KEY_ROOT, null) ?: OutputLayout.defaultRoot(appContext).absolutePath
         set(value) {
             prefs.edit().putString(KEY_ROOT, value).apply()
         }
 
-    fun isDefault(context: Context): Boolean =
-        File(root).absolutePath == OutputLayout.defaultRoot(context).absolutePath
+    fun isDefault(): Boolean =
+        File(root).absolutePath == OutputLayout.defaultRoot(appContext).absolutePath
 
     private companion object {
         const val KEY_ROOT = "output_root"

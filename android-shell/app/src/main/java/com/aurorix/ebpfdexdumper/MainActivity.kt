@@ -342,7 +342,7 @@ class MainActivity : AppCompatActivity() {
     private fun renderOutputPath() {
         findViewById<TextView>(R.id.outputPath).text = prefs.root
         findViewById<TextView>(R.id.outputPathHint).text = getString(
-            if (prefs.isDefault(this)) R.string.output_hint else R.string.output_hint_custom
+            if (prefs.isDefault()) R.string.output_hint else R.string.output_hint_custom
         )
     }
 
