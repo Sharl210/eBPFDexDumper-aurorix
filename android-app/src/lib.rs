@@ -477,8 +477,8 @@ mod android {
         }
 
         fn start_run(&mut self) {
-            let package = self.package.trim();
-            if !is_valid_package_name(package) {
+            let package = self.package.trim().to_owned();
+            if !is_valid_package_name(&package) {
                 self.status = "Check package name".into();
                 self.push_log("Enter a valid Android package name.");
                 return;
@@ -491,7 +491,7 @@ mod android {
             let mode = ["full", "lifecycle", "maps-only"][self.mode];
             self.status = "Starting runner".into();
             self.push_log("Preparing the verified runner…");
-            match RunnerSession::spawn(&self.app, package, &output, self.trace, mode) {
+            match RunnerSession::spawn(&self.app, &package, &output, self.trace, mode) {
                 Ok(runner) => {
                     self.runner = Some(runner);
                     self.stop_requested = false;
@@ -856,7 +856,7 @@ mod android {
                 style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(39, 53, 79);
                 style.visuals.selection.bg_fill = Color32::from_rgb(72, 103, 231);
                 style.visuals.widgets.noninteractive.bg_stroke =
-                    Stroke::new(0.0, Color32::TRANSPARENT);
+                    Stroke::new(0.0_f32, Color32::TRANSPARENT);
                 style.spacing.item_spacing = Vec2::new(10.0, 9.0);
             });
 
@@ -929,7 +929,7 @@ mod android {
     fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
         egui::Frame::new()
             .fill(Color32::from_rgb(18, 25, 39))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(34, 46, 68)))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 46, 68)))
             .corner_radius(egui::CornerRadius::same(16))
             .inner_margin(egui::Margin::same(15))
             .show(ui, body);

@@ -288,6 +288,7 @@ fn main() -> Result<()> {
         .arg_required_else_help(true)
         .try_get_matches_from(std::env::args_os())?;
     let cli = Cli::from_arg_matches(&matches)?;
+    let jsonl = cli.jsonl;
     let command = cli.command.as_ref().map(command_name).unwrap_or("help");
     if jsonl {
         dump::configure_jsonl_stdout()?;
