@@ -143,15 +143,6 @@ struct DumpArgs {
     #[arg(long)]
     wait_for_target: bool,
 
-    /// Drive the target with synthetic input so lazily-decrypted method bodies
-    /// run. Extraction packers only restore bytecode when a method executes.
-    #[arg(long, default_value_t = true)]
-    auto_trigger: bool,
-
-    /// Do not drive the target; observe only.
-    #[arg(long)]
-    no_auto_trigger: bool,
-
     /// Path to libc.so used for native buffer probes.
     #[arg(long)]
     libc: Option<PathBuf>,
@@ -579,7 +570,6 @@ fn dispatch(cli: Cli) -> Result<()> {
                 native_elf_scan: args.native_elf_scan,
                 auto_stop: args.auto_stop && !args.no_auto_stop,
                 wait_for_target: args.wait_for_target,
-                auto_trigger: args.auto_trigger && !args.no_auto_trigger,
                 probe_mode: args.probe_mode.into(),
                 libc: args.libc,
             };
