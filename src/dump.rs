@@ -2942,10 +2942,14 @@ mod imp {
         fn incomplete_read_is_written_only_as_partial_with_manifest() {
             let dir = tempfile::tempdir().unwrap();
             let state = DumpState::new(dir.path().into(), false, false, false);
-            let read = MemoryRead::new((0u8..12).collect(), vec![0..4, 8..12]);
-            state.save_dex_read(Some(101), 0x1000, 12, Some(4), read);
+            // A capture smaller than a DEX header is quarantined as an invalid
+            // identity, so use a realistic length for the coverage assertion.
+            let size = 0x80u32;
+            let read =
+                MemoryRead::new((0u8..size as usize).collect(), vec![0..4, 8..size as usize]);
+            state.save_dex_read(Some(101), 0x1000, size, Some(4), read);
 
-            assert!(!dir.path().join("dex_65_1000_c.dex").exists());
+            assert!(!dir.path().join("dex_65_1000_80.dex").exists());
             assert!(state.dex_cache.read().unwrap().is_empty());
             let partial_dir = dir.path().join("partial");
             let mut entries = fs::read_dir(&partial_dir)
@@ -2965,10 +2969,10 @@ mod imp {
             let bytes = fs::read(data_path).unwrap();
             let manifest: serde_json::Value =
                 serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
-            assert_eq!(manifest["expected_size"], 12);
+            assert_eq!(manifest["expected_size"], size);
             assert_eq!(
                 manifest["present_ranges"],
-                serde_json::json!([[0, 4], [8, 12]])
+                serde_json::json!([[0, 4], [8, 128]])
             );
             assert_eq!(manifest["missing_ranges"], serde_json::json!([[4, 8]]));
             assert_eq!(manifest["sha256"], super::super::sha256_hex(&bytes));
