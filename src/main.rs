@@ -23,6 +23,12 @@ struct Cli {
     #[arg(long, global = true, value_name = "FD")]
     events_fd: Option<i32>,
 
+    /// Write length-prefixed JSON event frames into this file instead of stdout.
+    /// Preferred by the APK host: Android's `su` does not forward extra
+    /// descriptors, and a shared stdout lets the shell corrupt the frames.
+    #[arg(long, global = true, value_name = "PATH")]
+    events_file: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -296,8 +302,16 @@ fn main() -> Result<()> {
     let cli = Cli::from_arg_matches(&matches)?;
     let jsonl = cli.jsonl;
     let command = cli.command.as_ref().map(command_name).unwrap_or("help");
-    let fd_sink = match cli.events_fd {
-        Some(fd) if fd >= 0 => {
+    let file_sink = match cli.events_file.as_deref() {
+        Some(path) => Some(std::sync::Arc::new(
+            dump::FileEventSink::create(path).map_err(|error| {
+                anyhow::anyhow!("cannot open event file {}: {error}", path.display())
+            })?,
+        )),
+        None => None,
+    };
+    let fd_sink = match (cli.events_fd, file_sink.is_some()) {
+        (Some(fd), false) if fd >= 0 => {
             let sink = std::sync::Arc::new(dump::FdEventSink::from_raw_fd(fd));
             let forwarded = std::sync::Arc::clone(&sink);
             dump::install_event_sink(Box::new(ForwardSink { inner: forwarded }));
@@ -305,7 +319,12 @@ fn main() -> Result<()> {
         }
         _ => None,
     };
-    let emit_events = jsonl || fd_sink.is_some();
+    if let Some(sink) = file_sink.as_ref() {
+        dump::install_event_sink(Box::new(FileForwardSink {
+            inner: std::sync::Arc::clone(sink),
+        }));
+    }
+    let emit_events = jsonl || fd_sink.is_some() || file_sink.is_some();
     if jsonl {
         dump::configure_jsonl_stdout()?;
     }
@@ -340,7 +359,22 @@ fn main() -> Result<()> {
     if let Some(sink) = fd_sink {
         sink.close_with_end_marker();
     }
+    if let Some(sink) = file_sink {
+        sink.close_with_end_marker();
+    }
     result
+}
+
+/// Adapter so `FileEventSink` can share the process-wide sink slot while `main`
+/// keeps a handle for the end-of-stream marker.
+struct FileForwardSink {
+    inner: std::sync::Arc<dump::FileEventSink>,
+}
+
+impl dump::EventSink for FileForwardSink {
+    fn on_event(&self, event: &str, run_id: &str, fields: &serde_json::Value) {
+        self.inner.on_event(event, run_id, fields);
+    }
 }
 
 /// Adapter so `FdEventSink` can be shared with the process-wide sink slot while

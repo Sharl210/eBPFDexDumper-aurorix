@@ -44,6 +44,54 @@ impl FdEventSink {
     }
 }
 
+/// Sink that appends frames to a file, flushing after each one.
+///
+/// A file is used instead of an inherited descriptor because Android's `su` does
+/// not forward arbitrary descriptors, and sharing stdout with the shell lets its
+/// own messages corrupt the frame stream. The host tails this file while the run
+/// is live.
+pub struct FileEventSink {
+    writer: Mutex<std::fs::File>,
+}
+
+impl FileEventSink {
+    pub fn create(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        Ok(Self {
+            writer: Mutex::new(file),
+        })
+    }
+
+    /// Writes the zero-length terminator that marks an orderly end of stream.
+    pub fn close_with_end_marker(&self) {
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = crate::frame::write_frame(&mut *writer, &[]);
+        }
+    }
+}
+
+impl EventSink for FileEventSink {
+    fn on_event(&self, event: &str, run_id: &str, fields: &serde_json::Value) {
+        let mut frame = fields.clone();
+        let Some(object) = frame.as_object_mut() else {
+            return;
+        };
+        object.insert("schema_version".into(), serde_json::json!(1));
+        object.insert("run_id".into(), serde_json::json!(run_id));
+        object.insert("event".into(), serde_json::json!(event));
+        let Ok(payload) = serde_json::to_vec(&frame) else {
+            return;
+        };
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = crate::frame::write_frame(&mut *writer, &payload);
+        }
+    }
+}
+
 impl EventSink for FdEventSink {
     fn on_event(&self, event: &str, run_id: &str, fields: &serde_json::Value) {
         let mut frame = fields.clone();

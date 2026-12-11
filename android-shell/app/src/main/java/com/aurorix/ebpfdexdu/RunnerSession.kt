@@ -6,7 +6,7 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStream
 import java.io.InputStreamReader
-import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -46,6 +46,7 @@ interface RunnerListener {
 class RunnerSession(
     private val context: Context,
     private val binary: File,
+    private val eventFile: File = File(context.filesDir, "runner/events.bin"),
 ) {
     private var process: Process? = null
     private var reader: Thread? = null
@@ -68,19 +69,23 @@ class RunnerSession(
             add("-n"); add(packageName)
             add("-o"); add(outputDir)
             add("--probe-mode"); add(probeMode)
-            // Events travel on stdout as length-prefixed frames; stderr keeps the
-            // human-readable diagnostics. fd 1 is what `su -c` reliably forwards.
-            add("--events-fd"); add("1")
+            // Events go to a file the host tails. Android's `su` does not forward
+            // extra descriptors, and sharing stdout with the shell lets its own
+            // output corrupt the frame stream.
+            add("--events-file"); add(eventFile.absolutePath)
             if (trace) add("--trace")
             if (!autoFix) add("--no-auto-fix")
             if (nativeElf) add("--native-elf-scan")
         }
 
-        // `su -c` runs one command line; the binary path is already absolute and
-        // shell-quoted below so package names cannot inject arguments.
+        // `su -c` runs one command line; every argv element is quoted so a package
+        // name cannot inject arguments. The runner writes the event file as root,
+        // which is fine because it lives under the app's own data directory.
         val shellLine = command.joinToString(" ") { ShellQuote.of(it) }
         Log.i(TAG, "starting runner: $shellLine")
 
+        eventFile.parentFile?.mkdirs()
+        runCatching { eventFile.delete() }
         val builder = ProcessBuilder("su", "-c", "exec $shellLine")
             .redirectErrorStream(false)
         val proc = builder.start()
@@ -91,8 +96,9 @@ class RunnerSession(
         // it, and leaving it open would keep the process alive after exit.
         runCatching { proc.outputStream.close() }
 
-        pump(proc.errorStream, listener, diagnostic = true)
-        pump(proc.inputStream, listener, diagnostic = false)
+        pump(proc.errorStream, listener)
+        pump(proc.inputStream, listener)
+        tailEvents(listener)
 
         reader = Thread {
             val code = try {
@@ -107,29 +113,99 @@ class RunnerSession(
     }
 
     /**
-     * Reads one stream to completion.
+     * Forwards one diagnostic stream line by line.
      *
-     * Frames come on stdout and diagnostics on stderr. Anything that is not a
-     * well-formed frame is surfaced as a diagnostic instead of being dropped, so
-     * a protocol mistake stays visible during development.
+     * Both stdout and stderr are diagnostics now: the runner's events go to the
+     * event file, so nothing on these streams is a frame.
      */
-    private fun pump(stream: InputStream, listener: RunnerListener, diagnostic: Boolean) {
+    private fun pump(stream: InputStream, listener: RunnerListener) {
         Thread {
-            if (diagnostic) {
-                BufferedReader(InputStreamReader(stream)).useLines { lines ->
-                    lines.forEach { line -> if (line.isNotBlank()) listener.onDiagnostic(line) }
-                }
-            } else {
-                FrameReader(stream).use { frames ->
-                    while (true) {
-                        val frame = frames.nextFrame() ?: break
-                        val text = String(frame, Charsets.UTF_8)
-                        val event = RunnerEventParser.parse(text)
-                        if (event != null) listener.onEvent(event) else listener.onDiagnostic(text)
-                    }
-                }
+            BufferedReader(InputStreamReader(stream)).useLines { lines ->
+                lines.forEach { line -> if (line.isNotBlank()) listener.onDiagnostic(line) }
             }
         }.apply { isDaemon = true }.start()
+    }
+
+    /**
+     * Tails the event file while the run is live.
+     *
+     * The runner appends length-prefixed frames and flushes each one, so reading
+     * incrementally avoids buffering a whole run in memory. A zero-length frame
+     * ends the stream.
+     */
+    private fun tailEvents(listener: RunnerListener) {
+        Thread {
+            var offset = 0L
+            val header = ByteArray(4)
+            val buffer = ByteArray(64 * 1024)
+            var pending = ByteArray(0)
+            while (true) {
+                val alive = process?.isAlive == true
+                val channel = runCatching { RandomAccessFile(eventFile, "r") }.getOrNull()
+                if (channel != null) {
+                    channel.use { file ->
+                        val length = file.length()
+                        if (length > offset) {
+                            file.seek(offset)
+                            val wanted = (length - offset).coerceAtMost(buffer.size.toLong()).toInt()
+                            val read = file.read(buffer, 0, wanted)
+                            if (read > 0) {
+                                offset += read
+                                pending += buffer.copyOf(read)
+                                pending = drainFrames(pending, listener)
+                            }
+                        }
+                    }
+                }
+                if (!alive) {
+                    // One final read catches frames flushed right before exit.
+                    val last = runCatching { RandomAccessFile(eventFile, "r") }.getOrNull()
+                    if (last != null) {
+                        last.use { file ->
+                            val length = file.length()
+                            if (length > offset) {
+                                file.seek(offset)
+                                val wanted = (length - offset).coerceAtMost(buffer.size.toLong()).toInt()
+                                val read = file.read(buffer, 0, wanted)
+                                if (read > 0) {
+                                    offset += read
+                                    pending += buffer.copyOf(read)
+                                    pending = drainFrames(pending, listener)
+                                }
+                            }
+                        }
+                    }
+                    // The process is gone, so no further bytes can arrive; stop.
+                    if (pending.isNotEmpty()) {
+                        listener.onDiagnostic("事件流末尾有 ${pending.size} 字节不完整的帧，已忽略")
+                    }
+                    break
+                }
+                Thread.sleep(120)
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    /** Decodes every complete frame in [data] and returns the unconsumed tail. */
+    private fun drainFrames(data: ByteArray, listener: RunnerListener): ByteArray {
+        var index = 0
+        while (index + 4 <= data.size) {
+            val length = (data[index].toInt() and 0xFF) or
+                ((data[index + 1].toInt() and 0xFF) shl 8) or
+                ((data[index + 2].toInt() and 0xFF) shl 16) or
+                ((data[index + 3].toInt() and 0xFF) shl 24)
+            if (length == 0) return ByteArray(0)
+            if (length < 0 || length > MAX_FRAME_BYTES) {
+                listener.onDiagnostic("事件流出现异常长度 $length，已停止解析")
+                return ByteArray(0)
+            }
+            if (index + 4 + length > data.size) break
+            val text = String(data, index + 4, length, Charsets.UTF_8)
+            val event = RunnerEventParser.parse(text)
+            if (event != null) listener.onEvent(event) else listener.onDiagnostic(text)
+            index += 4 + length
+        }
+        return data.copyOfRange(index, data.size)
     }
 
     /** Sends SIGTERM, which the core turns into its own detach-and-drain shutdown. */
@@ -162,6 +238,7 @@ class RunnerSession(
 
     companion object {
         private const val TAG = "AurorixRunner"
+        private const val MAX_FRAME_BYTES = 8 * 1024 * 1024
         const val ASSET_BINARY = "eBPFDexDumper"
         const val ASSET_CHECKSUM = "eBPFDexDumper.sha256"
 
@@ -215,43 +292,6 @@ class RunnerSession(
 /** Quotes one argv element for a POSIX shell. */
 object ShellQuote {
     fun of(value: String): String = "'" + value.replace("'", "'\\''") + "'"
-}
-
-/** Minimal length-prefixed frame reader matching the core's wire format. */
-class FrameReader(private val input: InputStream) : AutoCloseable {
-    fun nextFrame(): ByteArray? {
-        val header = ByteArray(4)
-        if (!readFully(header)) return null
-        val length = (header[0].toInt() and 0xFF) or
-            ((header[1].toInt() and 0xFF) shl 8) or
-            ((header[2].toInt() and 0xFF) shl 16) or
-            ((header[3].toInt() and 0xFF) shl 24)
-        if (length == 0) return null
-        if (length < 0 || length > MAX_FRAME) {
-            error("事件帧长度异常：$length")
-        }
-        val payload = ByteArray(length)
-        if (!readFully(payload)) error("事件帧被截断")
-        return payload
-    }
-
-    private fun readFully(buffer: ByteArray): Boolean {
-        var offset = 0
-        while (offset < buffer.size) {
-            val read = input.read(buffer, offset, buffer.size - offset)
-            if (read < 0) return offset == 0 && buffer.size != 4
-            offset += read
-        }
-        return true
-    }
-
-    override fun close() {
-        runCatching { input.close() }
-    }
-
-    private companion object {
-        const val MAX_FRAME = 8 * 1024 * 1024
-    }
 }
 
 object PidOf {

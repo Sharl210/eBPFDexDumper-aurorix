@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Aurorix 脱壳</string>
+    <string name="app_name">Aurorix eBPF脱壳</string>
     <string name="pick_app">选择要脱壳的应用</string>
 
-    <string name="title">脱壳</string>
+    <string name="title">Aurorix eBPF脱壳</string>
     <string name="choose_app">要脱壳的应用</string>
     <string name="choose_app_empty">从已安装应用里选</string>
     <string name="choose_app_hint">只能选已经装在手机上的应用。脱壳读的是正在运行的进程，光有安装包文件读不到。</string>

@@ -29,6 +29,12 @@
             android:label="@string/pick_app"
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
+        <activity
+            android:name=".FilesActivity"
+            android:exported="false"
+            android:label="@string/files_title"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
     </application>
 
 </manifest>
