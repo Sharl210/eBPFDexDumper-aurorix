@@ -1,4 +1,4 @@
-package com.aurorix.ebpfdexdu
+package com.aurorix.ebpfdexdumper
 
 import android.content.Intent
 import android.os.Bundle

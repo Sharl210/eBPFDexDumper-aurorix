@@ -73,7 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           APK=$(ls dist/*.apk | head -1)
-          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" | grep -F "package: name='com.aurorix.ebpfdexdu'"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" | grep -F "package: name='com.aurorix.ebpfdexdumper'"
           ./scripts/check-identifiers.sh
           ./scripts/check-env-safety.sh
       - uses: actions/upload-artifact@v4

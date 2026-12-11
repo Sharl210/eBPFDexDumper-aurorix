@@ -57,7 +57,7 @@ cp "$APK_SRC" "$OUT"
 
 BT="$ANDROID_HOME/build-tools/36.0.0"
 "$BT/apksigner" verify --verbose "$OUT"
-"$BT/aapt2" dump badging "$OUT" | grep -F "package: name='com.aurorix.ebpfdexdu'" >/dev/null
+"$BT/aapt2" dump badging "$OUT" | grep -F "package: name='com.aurorix.ebpfdexdumper'" >/dev/null
 "$BT/apksigner" verify --print-certs "$OUT" | tee dist/apk-cert.txt
 
 EXPECTED_FINGERPRINT="${EXPECTED_CERT_SHA256:?EXPECTED_CERT_SHA256 is required}"

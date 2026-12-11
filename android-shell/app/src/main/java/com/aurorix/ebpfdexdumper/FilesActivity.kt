@@ -1,4 +1,4 @@
-package com.aurorix.ebpfdexdu
+package com.aurorix.ebpfdexdumper
 
 import android.os.Bundle
 import android.view.LayoutInflater

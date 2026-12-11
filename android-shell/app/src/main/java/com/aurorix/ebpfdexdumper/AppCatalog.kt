@@ -1,4 +1,4 @@
-package com.aurorix.ebpfdexdu
+package com.aurorix.ebpfdexdumper
 
 import android.content.Context
 import android.content.pm.ApplicationInfo

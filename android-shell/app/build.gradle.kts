@@ -4,15 +4,15 @@ plugins {
 }
 
 android {
-    namespace = "com.aurorix.ebpfdexdu"
+    namespace = "com.aurorix.ebpfdexdumper"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.aurorix.ebpfdexdu"
+        applicationId = "com.aurorix.ebpfdexdumper"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.1.1"
+        versionCode = 7
+        versionName = "1.1.2"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
