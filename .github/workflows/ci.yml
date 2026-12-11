@@ -27,11 +27,17 @@ jobs:
       - name: Install host LLVM with BPF target
         run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18
       - name: Formatting
-        run: cargo fmt -p ebpf-dex-dumper-aurorix -- --check
+        run: cargo fmt --all -- --check
       - name: Core unit tests
         run: cargo test -p ebpf-dex-dumper-aurorix --locked
+      # The APK crate keeps its pure-Rust picker rules host-testable, so they run
+      # here without an Android target or NDK linker.
+      - name: APK crate host tests
+        run: cargo test -p ebpfdexdumper-aurorix-android --locked
       - name: Clippy
         run: cargo clippy -p ebpf-dex-dumper-aurorix --all-targets --locked -- -D warnings
+      - name: Clippy (APK crate)
+        run: cargo clippy -p ebpfdexdumper-aurorix-android --all-targets --locked -- -D warnings
       - name: Legacy identity scan
         run: ./scripts/check-identifiers.sh
       - name: Environment safety static guard

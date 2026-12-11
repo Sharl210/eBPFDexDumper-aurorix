@@ -17,6 +17,12 @@ struct Cli {
     #[arg(long, global = true)]
     jsonl: bool,
 
+    /// Write length-prefixed JSON event frames into this inherited descriptor
+    /// instead of stdout. Used by the APK host, which keeps stdout for
+    /// diagnostics and needs no text parsing.
+    #[arg(long, global = true, value_name = "FD")]
+    events_fd: Option<i32>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -290,8 +296,20 @@ fn main() -> Result<()> {
     let cli = Cli::from_arg_matches(&matches)?;
     let jsonl = cli.jsonl;
     let command = cli.command.as_ref().map(command_name).unwrap_or("help");
+    let fd_sink = match cli.events_fd {
+        Some(fd) if fd >= 0 => {
+            let sink = std::sync::Arc::new(dump::FdEventSink::from_raw_fd(fd));
+            let forwarded = std::sync::Arc::clone(&sink);
+            dump::install_event_sink(Box::new(ForwardSink { inner: forwarded }));
+            Some(sink)
+        }
+        _ => None,
+    };
+    let emit_events = jsonl || fd_sink.is_some();
     if jsonl {
         dump::configure_jsonl_stdout()?;
+    }
+    if emit_events {
         dump::emit_jsonl_event("run_started", serde_json::json!({"command": command}));
         dump::emit_jsonl_event(
             "phase",
@@ -303,7 +321,7 @@ fn main() -> Result<()> {
         );
     }
     let result = dispatch(cli);
-    if jsonl {
+    if emit_events {
         if let Err(err) = &result {
             dump::emit_jsonl_event("error", serde_json::json!({"message": format!("{err:#}")}));
         }
@@ -319,7 +337,22 @@ fn main() -> Result<()> {
             serde_json::json!({"success": result.is_ok()}),
         );
     }
+    if let Some(sink) = fd_sink {
+        sink.close_with_end_marker();
+    }
     result
+}
+
+/// Adapter so `FdEventSink` can be shared with the process-wide sink slot while
+/// `main` keeps a handle for the end-of-stream marker.
+struct ForwardSink {
+    inner: std::sync::Arc<dump::FdEventSink>,
+}
+
+impl dump::EventSink for ForwardSink {
+    fn on_event(&self, event: &str, run_id: &str, fields: &serde_json::Value) {
+        self.inner.on_event(event, run_id, fields);
+    }
 }
 
 fn command_name(command: &Command) -> &'static str {

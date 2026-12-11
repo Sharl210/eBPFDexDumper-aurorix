@@ -3,6 +3,7 @@ pub mod bytecode;
 pub mod dex;
 pub mod dump;
 pub mod fix;
+pub mod frame;
 pub mod platform;
 pub mod shutdown;
 pub mod so;

@@ -4,9 +4,90 @@ use std::sync::{Mutex, OnceLock};
 
 static JSONL_WRITER: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
 static JSONL_RUN_ID: OnceLock<String> = OnceLock::new();
+static EVENT_SINK: OnceLock<Mutex<Option<Box<dyn EventSink>>>> = OnceLock::new();
 static ATOMIC_WRITE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(any(target_os = "android", target_os = "linux"))]
 static REMOTE_PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+
+/// Consumer for run events when the core is driven as a library instead of a CLI.
+///
+/// The CLI keeps emitting newline-delimited JSON on the reserved stdout stream;
+/// an in-process caller instead installs a sink and receives the same `Value`
+/// before serialization, so no pipe, parsing or process boundary is involved.
+pub trait EventSink: Send + 'static {
+    fn on_event(&self, event: &str, run_id: &str, fields: &serde_json::Value);
+}
+
+/// Sink that writes length-prefixed JSON frames into an inherited file
+/// descriptor, so the caller reads structured events without reserving stdout.
+pub struct FdEventSink {
+    writer: Mutex<std::fs::File>,
+}
+
+impl FdEventSink {
+    /// Takes ownership of `fd`. The descriptor stays open for the process
+    /// lifetime; a zero-length frame is written only by `close_with_end_marker`.
+    pub fn from_raw_fd(fd: std::os::fd::RawFd) -> Self {
+        use std::os::fd::FromRawFd;
+        // SAFETY: the caller passes a writable descriptor it owns and grants to us.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        Self {
+            writer: Mutex::new(file),
+        }
+    }
+
+    /// Writes the zero-length terminator that marks an orderly end of stream.
+    pub fn close_with_end_marker(&self) {
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = crate::frame::write_frame(&mut *writer, &[]);
+        }
+    }
+}
+
+impl EventSink for FdEventSink {
+    fn on_event(&self, event: &str, run_id: &str, fields: &serde_json::Value) {
+        let mut frame = fields.clone();
+        let Some(object) = frame.as_object_mut() else {
+            return;
+        };
+        object.insert("schema_version".into(), serde_json::json!(1));
+        object.insert("run_id".into(), serde_json::json!(run_id));
+        object.insert("event".into(), serde_json::json!(event));
+        let Ok(payload) = serde_json::to_vec(&frame) else {
+            return;
+        };
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = crate::frame::write_frame(&mut *writer, &payload);
+        }
+    }
+}
+
+/// Install the in-process event sink. Call once, before starting a run.
+///
+/// Installing a sink does not redirect fd 1: a library caller keeps normal stdout
+/// for diagnostics, while the CLI's `configure_jsonl_stdout` remains the only
+/// path that reserves fd 1 for JSONL.
+pub fn install_event_sink(sink: Box<dyn EventSink>) {
+    let slot = EVENT_SINK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(sink);
+    }
+    assign_run_id();
+}
+
+/// Assign the run identifier shared by the CLI writer and the in-process sink.
+///
+/// Idempotent: the first caller wins, so a caller may install a sink or configure
+/// JSONL in either order.
+pub fn assign_run_id() -> &'static str {
+    JSONL_RUN_ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        format!("{}-{nanos:x}", std::process::id())
+    })
+}
 
 /// Redirect ordinary stdout diagnostics to stderr and reserve the original
 /// stdout stream for JSONL events. Call once, before starting a run.
@@ -30,28 +111,33 @@ pub fn configure_jsonl_stdout() -> anyhow::Result<()> {
     #[cfg(not(unix))]
     anyhow::bail!("JSONL stdout separation is supported only on Unix platforms");
 
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let run_id = format!("{}-{nanos:x}", std::process::id());
-    let _ = JSONL_RUN_ID.set(run_id);
+    assign_run_id();
     Ok(())
 }
 
 pub fn emit_jsonl_event(event: &str, mut fields: serde_json::Value) {
-    let (Some(writer), Some(run_id)) = (JSONL_WRITER.get(), JSONL_RUN_ID.get()) else {
-        return;
-    };
     if !fields.is_object() {
         fields = serde_json::json!({"data": fields});
     }
     let Some(object) = fields.as_object_mut() else {
         return;
     };
+    let run_id = assign_run_id();
     object.insert("schema_version".into(), serde_json::json!(1));
     object.insert("run_id".into(), serde_json::json!(run_id));
     object.insert("event".into(), serde_json::json!(event));
+
+    if let Some(sink) = EVENT_SINK.get() {
+        if let Ok(guard) = sink.lock() {
+            if let Some(sink) = guard.as_ref() {
+                sink.on_event(event, run_id, &fields);
+            }
+        }
+    }
+
+    let Some(writer) = JSONL_WRITER.get() else {
+        return;
+    };
     if let Ok(mut writer) = writer.lock() {
         if serde_json::to_writer(&mut *writer, &fields).is_ok() {
             let _ = writer.write_all(b"\n");
