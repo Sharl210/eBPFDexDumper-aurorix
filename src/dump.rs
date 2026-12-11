@@ -630,6 +630,10 @@ pub struct DumpConfig {
     pub native_elf_scan: bool,
     /// End the run automatically once the target process exits.
     pub auto_stop: bool,
+    /// Wait for the target process before attaching probes, instead of failing
+    /// fast when it is absent. The APK host uses this: it launches the target
+    /// itself, so the process appears shortly after the run starts.
+    pub wait_for_target: bool,
     pub probe_mode: ProbeMode,
     pub libc: Option<PathBuf>,
 }
@@ -1894,10 +1898,16 @@ mod imp {
         if config.probe_mode.uses_bpf() {
             let target_pid = match config.pid {
                 Some(pid) => {
-                    wait_for_process(pid, config.package_name.as_deref());
+                    if config.wait_for_target {
+                        wait_for_process(pid, config.package_name.as_deref());
+                    }
                     Some(pid as i32)
                 }
-                None => match wait_for_uid(config.uid, Some(&config.package_name)) {
+                None => match wait_for_uid(
+                    config.uid,
+                    Some(&config.package_name),
+                    config.wait_for_target,
+                ) {
                     Some(pids) => {
                         println!("[+] Target process detected: pid {pids:?}");
                         // Scope probes to the app's main process: its UID's
@@ -3033,8 +3043,13 @@ mod imp {
     }
 
     /// Blocks until at least one process of `uid` exists, returning its pids.
-    fn wait_for_uid(uid: u32, package_name: Option<&Option<String>>) -> Option<Vec<u32>> {
-        for _ in 0..WAIT_TICKS {
+    fn wait_for_uid(
+        uid: u32,
+        package_name: Option<&Option<String>>,
+        wait: bool,
+    ) -> Option<Vec<u32>> {
+        let ticks = if wait { WAIT_TICKS } else { 1 };
+        for _ in 0..ticks {
             if !shutdown::keep_running() {
                 return None;
             }

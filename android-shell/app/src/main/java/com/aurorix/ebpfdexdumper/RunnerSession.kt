@@ -62,6 +62,7 @@ class RunnerSession(
         trace: Boolean,
         autoFix: Boolean,
         nativeElf: Boolean,
+        coldStart: Boolean = true,
         listener: RunnerListener,
     ) {
         val command = buildList {
@@ -83,6 +84,9 @@ class RunnerSession(
             add("--events-file"); add(eventFile.absolutePath)
             // End by itself once the target exits; the UI mirrors that reason.
             add("--auto-stop")
+            // Wait for the target process to exist before attaching: probes are
+            // pid-scoped now, so they cannot help a process that is not there yet.
+            add("--wait-for-target")
             if (trace) add("--trace")
             if (!autoFix) add("--no-auto-fix")
             if (nativeElf) add("--native-elf-scan")

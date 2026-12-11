@@ -346,16 +346,32 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /** Opens the target app so its process exists when probes attach. */
+    /**
+     * Starts the target so it decrypts from scratch.
+     *
+     * A packer only decrypts once, at startup. If the app is already running, the
+     * real DEX is already in memory and the run captures the current state — fine
+     * — but a process left over from an earlier session may have been killed
+     * mid-load. Force-stopping first makes every run a cold start, which is the
+     * only way to observe the whole decrypt path. The stop needs root and is done
+     * through the same su channel the runner uses.
+     */
     private fun launchTarget(packageName: String) {
-        val launch = packageManager.getLaunchIntentForPackage(packageName)
-        if (launch == null) {
-            appendLog("这个应用没有可打开的界面，可能需要在系统里先启动它。")
-            return
-        }
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { startActivity(launch) }
-            .onFailure { appendLog("无法自动打开目标应用：${it.message}") }
+        Thread {
+            runCatching {
+                ProcessBuilder("su", "-c", "am force-stop $packageName").start().waitFor()
+            }
+            val launch = packageManager.getLaunchIntentForPackage(packageName)
+            if (launch == null) {
+                main.post { appendLog("这个应用没有可打开的界面，请手动打开它。") }
+                return@Thread
+            }
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            main.post {
+                runCatching { startActivity(launch) }
+                    .onFailure { appendLog("无法自动打开目标应用：${it.message}") }
+            }
+        }.start()
     }
 
     private fun applyEvent(event: RunnerEvent) {

@@ -138,6 +138,11 @@ struct DumpArgs {
     #[arg(long)]
     no_auto_stop: bool,
 
+    /// Wait for the target process instead of failing when it is not running.
+    /// The APK host launches the target itself and relies on this.
+    #[arg(long)]
+    wait_for_target: bool,
+
     /// Path to libc.so used for native buffer probes.
     #[arg(long)]
     libc: Option<PathBuf>,
@@ -564,6 +569,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 native_buffer_scan: !args.no_native_buffer_scan,
                 native_elf_scan: args.native_elf_scan,
                 auto_stop: args.auto_stop && !args.no_auto_stop,
+                wait_for_target: args.wait_for_target,
                 probe_mode: args.probe_mode.into(),
                 libc: args.libc,
             };
