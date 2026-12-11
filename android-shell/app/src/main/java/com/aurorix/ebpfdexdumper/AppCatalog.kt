@@ -3,16 +3,32 @@ package com.aurorix.ebpfdexdumper
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.os.Process
+import android.os.UserHandle
+import android.os.UserManager
 
-/** One installed package, as shown in the target picker. */
+/**
+ * One installed package *instance*, as shown in the target picker.
+ *
+ * A package can exist several times on one device: the owner profile plus any
+ * clone created by app-cloning features. Those clones live under another Android
+ * user with their own UID, so `packageName` alone is not a unique key — `uid`
+ * and `userId` are, and the dump targets the UID.
+ */
 data class InstalledApp(
     val packageName: String,
     val label: String,
     val versionName: String?,
     val uid: Int,
     val isSystem: Boolean,
+    /** Android user (profile) that owns this instance; 0 is the owner. */
+    val userId: Int = 0,
+    /** True when this instance belongs to a cloned/secondary profile. */
+    val isClone: Boolean = false,
 ) {
-    /** Case-insensitive match used by the picker search field. */
+    /** Stable key for one package instance. */
+    val key: String get() = "$packageName@$uid"
+
     fun matches(query: String): Boolean {
         val needle = query.trim()
         if (needle.isEmpty()) return true
@@ -24,46 +40,101 @@ data class InstalledApp(
         append(packageName)
         versionName?.takeIf { it.isNotBlank() }?.let { append(" · ").append(it) }
         append(" · UID ").append(uid)
+        if (isClone) append(" · 分身（用户 ").append(userId).append("）")
     }
 }
 
 object AppCatalog {
     /**
-     * Lists installed packages. PackageManager is the only source for labels:
-     * `pm list packages` exposes names, paths and UIDs but never the resolved
-     * label, because that needs resource lookup per APK.
+     * Lists every package instance visible to the app, one row per profile.
+     *
+     * PackageManager only reports the profile it is called for, so a cloned app
+     * (a second WeChat under user 999, for example) never appears in the owner
+     * listing. Each profile is queried separately and tagged, which is the only
+     * way the picker can offer both instances.
      */
     fun load(context: Context, includeSystem: Boolean): List<InstalledApp> {
-        val manager = context.packageManager
+        val rows = LinkedHashMap<String, InstalledApp>()
+        for (user in profiles(context)) {
+            collectForUser(context, user, includeSystem, rows)
+        }
+        val filtered = rows.values.filter { includeSystem || !it.isSystem }
+        return filtered.sortedWith(
+            compareBy<InstalledApp> { it.isSystem }
+                .thenBy { it.label.lowercase() }
+                .thenBy { it.packageName }
+                .thenBy { it.uid }
+        )
+    }
+
+    /**
+     * Profiles this process may enumerate.
+     *
+     * `UserManager.getUserProfiles()` returns the owner plus every profile the
+     * caller can see; on devices with app cloning the clone shows up as a
+     * `MultiApp` user. A failure degrades to the current user instead of an empty
+     * list, so the picker never silently shows nothing.
+     */
+    private fun profiles(context: Context): List<UserHandle> {
+        val manager = context.getSystemService(UserManager::class.java)
+        val visible = runCatching { manager?.userProfiles }.getOrNull().orEmpty()
+        if (visible.isEmpty()) {
+            @Suppress("DEPRECATION")
+            return listOf(Process.myUserHandle())
+        }
+        return visible.sortedBy { it.hashCode() }
+    }
+
+    /**
+     * Collects packages of one profile.
+     *
+     * `createPackageContextAsUser` / `createContextAsUser` need INTERACT_ACROSS_USERS
+     * on modern Android, so the per-user listing falls back to reading the
+     * package manager of a user context when available and to the current profile
+     * otherwise.
+     */
+    private fun collectForUser(
+        context: Context,
+        user: UserHandle,
+        includeSystem: Boolean,
+        rows: MutableMap<String, InstalledApp>,
+    ) {
+        val userContext = runCatching { context.createPackageContextAsUser(context.packageName, 0, user) }
+            .getOrNull()
+        val source = userContext ?: if (user == Process.myUserHandle()) context else return
+        val manager = source.packageManager
         @Suppress("DEPRECATION")
-        val packages = manager.getInstalledPackages(0)
-        val rows = ArrayList<InstalledApp>(packages.size)
+        val packages = runCatching { manager.getInstalledPackages(0) }.getOrDefault(emptyList())
         for (info in packages) {
             val appInfo: ApplicationInfo = info.applicationInfo ?: continue
             val label = runCatching { manager.getApplicationLabel(appInfo).toString() }
                 .getOrDefault(info.packageName)
-            rows += InstalledApp(
+            val clone = user != Process.myUserHandle()
+            val entry = InstalledApp(
                 packageName = info.packageName,
                 label = label.ifBlank { info.packageName },
                 versionName = info.versionName,
                 uid = appInfo.uid,
                 isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+                userId = userIdOf(user),
+                isClone = clone,
             )
+            rows[entry.key] = entry
         }
-        val filtered = if (includeSystem) rows else rows.filter { !it.isSystem }
-        return filtered.sortedWith(
-            compareBy<InstalledApp> { it.isSystem }
-                .thenBy { it.label.lowercase() }
-                .thenBy { it.packageName }
-        )
     }
 
-    /** Resolves the UID of a package name on Android versions without appInfo.uid. */
+    @Suppress("DEPRECATION")
+    private fun userIdOf(user: UserHandle): Int = runCatching {
+        val field = UserHandle::class.java.getDeclaredField("id")
+        field.isAccessible = true
+        field.getInt(user)
+    }.getOrDefault(0)
+
+    /** Resolves the UID of a package on the current profile. */
     fun uidOf(context: Context, packageName: String): Int {
-        val manager = context.packageManager
         @Suppress("DEPRECATION")
         return runCatching {
-            manager.getApplicationInfo(packageName, 0).uid
+            context.packageManager.getApplicationInfo(packageName, 0).uid
         }.getOrDefault(-1)
     }
 }

@@ -130,6 +130,14 @@ struct DumpArgs {
     #[arg(long, value_enum, default_value_t = ProbeModeArg::Full)]
     probe_mode: ProbeModeArg,
 
+    /// End the run by itself once the target process exits.
+    #[arg(long, default_value_t = true)]
+    auto_stop: bool,
+
+    /// Keep dumping after the target exits (for --watch style use).
+    #[arg(long)]
+    no_auto_stop: bool,
+
     /// Path to libc.so used for native buffer probes.
     #[arg(long)]
     libc: Option<PathBuf>,
@@ -555,6 +563,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 maps_scan: !args.no_maps_scan,
                 native_buffer_scan: !args.no_native_buffer_scan,
                 native_elf_scan: args.native_elf_scan,
+                auto_stop: args.auto_stop && !args.no_auto_stop,
                 probe_mode: args.probe_mode.into(),
                 libc: args.libc,
             };

@@ -102,7 +102,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="Root 授权"
+                            android:text="@string/root_title"
                             android:textColor="@color/ink"
                             android:textSize="15sp"
                             android:textStyle="bold" />
@@ -241,7 +241,7 @@
                 android:orientation="vertical"
                 android:padding="16dp">
 
-                <Switch
+                <androidx.appcompat.widget.SwitchCompat
                     android:id="@+id/traceSwitch"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -258,7 +258,7 @@
                     android:textColor="@color/muted"
                     android:textSize="12sp" />
 
-                <Switch
+                <androidx.appcompat.widget.SwitchCompat
                     android:id="@+id/fixSwitch"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -275,7 +275,7 @@
                     android:textColor="@color/muted"
                     android:textSize="12sp" />
 
-                <Switch
+                <androidx.appcompat.widget.SwitchCompat
                     android:id="@+id/elfSwitch"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -308,6 +308,40 @@
                 android:text="@string/output_hint"
                 android:textColor="@color/muted"
                 android:textSize="12sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/card"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <TextView
+                    android:id="@+id/outputPath"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:textColor="@color/ink"
+                    android:textSize="11.5sp" />
+
+                <TextView
+                    android:id="@+id/outputPathHint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:textColor="@color/muted"
+                    android:textSize="11.5sp" />
+
+                <Button
+                    android:id="@+id/pickPathButton"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:paddingHorizontal="0dp"
+                    android:text="@string/change_path" />
+            </LinearLayout>
 
             <LinearLayout
                 android:layout_width="match_parent"

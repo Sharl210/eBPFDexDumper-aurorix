@@ -5,6 +5,7 @@ use std::sync::{Mutex, OnceLock};
 static JSONL_WRITER: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
 static JSONL_RUN_ID: OnceLock<String> = OnceLock::new();
 static EVENT_SINK: OnceLock<Mutex<Option<Box<dyn EventSink>>>> = OnceLock::new();
+static RUN_LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
 static ATOMIC_WRITE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(any(target_os = "android", target_os = "linux"))]
 static REMOTE_PAGE_SIZE: OnceLock<usize> = OnceLock::new();
@@ -163,10 +164,52 @@ pub fn configure_jsonl_stdout() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Opens `<output>/run.log` and enables a plain-text archive of the run.
+///
+/// The JSONL stream is machine-facing and bounded by what the UI shows; this log
+/// is the record a user keeps after the run, so it uses readable lines instead of
+/// frames and is written for every event the core emits.
+pub fn open_run_log(dir: &std::path::Path) -> std::io::Result<()> {
+    let path = dir.join("run.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    let slot = RUN_LOG.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(file);
+    }
+    Ok(())
+}
+
+/// Appends one human-readable line to the run log when it is open.
+fn append_run_log(line: &str) {
+    let Some(slot) = RUN_LOG.get() else {
+        return;
+    };
+    if let Ok(mut guard) = slot.lock() {
+        if let Some(file) = guard.as_mut() {
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
+        }
+    }
+}
+
 pub fn emit_jsonl_event(event: &str, mut fields: serde_json::Value) {
     if !fields.is_object() {
         fields = serde_json::json!({"data": fields});
     }
+    // Read the summary before mutating the object: an immutable borrow cannot
+    // coexist with the mutable one taken below.
+    let summary = fields
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| fields.get("path").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .unwrap_or_default();
+    append_run_log(&format!("{event}\t{summary}"));
+
     let Some(object) = fields.as_object_mut() else {
         return;
     };
@@ -585,6 +628,8 @@ pub struct DumpConfig {
     pub maps_scan: bool,
     pub native_buffer_scan: bool,
     pub native_elf_scan: bool,
+    /// End the run automatically once the target process exits.
+    pub auto_stop: bool,
     pub probe_mode: ProbeMode,
     pub libc: Option<PathBuf>,
 }
@@ -1694,6 +1739,12 @@ mod imp {
         fs::create_dir_all(&config.out).with_context(|| {
             format!("failed to create output directory {}", config.out.display())
         })?;
+        // Archive every event into the run's own directory so the record survives
+        // after the UI is closed. Failure to open is not fatal: the dump itself
+        // still works without a log.
+        if let Err(error) = super::open_run_log(&config.out) {
+            eprintln!("[!] 无法写入运行日志：{error}");
+        }
         super::emit_jsonl_event(
             "phase",
             serde_json::json!({"name":"initialize","status":"started"}),
@@ -1833,6 +1884,48 @@ mod imp {
             )?;
         layout_map.insert(0, runtime_layout, 0)?;
         println!("[+] Filtering on uid {}", config.uid);
+
+        // A uprobe on libart.so is process-wide once attached: every app that
+        // starts afterwards runs through the instrumented interpreter while the
+        // probe is live. Attaching before the target process exists therefore
+        // instruments unrelated apps, which can crash them and slow the device.
+        // Wait for the target to be running so the probe footprint stays bounded
+        // to that one process.
+        if config.probe_mode.uses_bpf() {
+            let target_pid = match config.pid {
+                Some(pid) => {
+                    wait_for_process(pid, config.package_name.as_deref());
+                    Some(pid as i32)
+                }
+                None => match wait_for_uid(config.uid, Some(&config.package_name)) {
+                    Some(pids) => {
+                        println!("[+] Target process detected: pid {pids:?}");
+                        // Scope probes to the app's main process: its UID's
+                        // lowest pid, which is the one ART initialises first.
+                        pids.iter().min().map(|pid| *pid as i32)
+                    }
+                    None => {
+                        println!(
+                            "[!] 目标应用还没在运行：先打开它，再回来点开始。没有目标进程时不会挂探针，避免影响其他应用。"
+                        );
+                        None
+                    }
+                },
+            };
+            match target_pid {
+                Some(pid) => {
+                    PROBE_TARGET_PID.store(pid, std::sync::atomic::Ordering::Release);
+                    println!("[+] 探针只作用于 pid {pid}");
+                }
+                None => {
+                    anyhow::bail!(
+                        "目标应用没有在运行：{}\
+                         请先在手机上打开要脱壳的应用，再回来点开始采集。",
+                        config.package_name.as_deref().unwrap_or("（未知包名）")
+                    );
+                }
+            }
+        }
 
         let mut attached_art = 0usize;
         if config.probe_mode.attaches_interpreter() {
@@ -2034,6 +2127,9 @@ mod imp {
             "progress",
             serde_json::json!({"stage":"capturing","success":true}),
         );
+        // Tracks consecutive ticks with no target process, so a restart or a
+        // short-lived helper process does not end the run immediately.
+        let mut idle_ticks: u32 = 0;
         while shutdown::keep_running() {
             drain_ring(&mut events, |data| state.handle_dex_event(data));
             drain_ring(&mut method_events, |data| state.handle_method_event(data));
@@ -2056,6 +2152,28 @@ mod imp {
                 let removed = before - pending.len();
                 if removed > 0 && state.trace {
                     println!("[pending-dex] cleaned up {} stale entries", removed);
+                }
+            }
+            // Stop on its own once the target is gone: a finished dump should
+            // not require the user to guess when to press stop. A short grace
+            // window absorbs restarts and multi-process apps.
+            if config.auto_stop {
+                match target_still_running(config.uid, config.pid) {
+                    true => idle_ticks = 0,
+                    false => {
+                        idle_ticks += 1;
+                        if idle_ticks == AUTO_STOP_GRACE_TICKS {
+                            println!("[+] 目标应用已经退出，采集到此结束，正在收尾…");
+                            super::emit_jsonl_event(
+                                "progress",
+                                serde_json::json!({
+                                    "stage": "draining",
+                                    "message": "target exited; draining events"
+                                }),
+                            );
+                            break;
+                        }
+                    }
                 }
             }
             thread::sleep(Duration::from_millis(50));
@@ -2100,6 +2218,21 @@ mod imp {
         Ok(())
     }
 
+    /// Target process for uprobes attached during this run.
+    ///
+    /// A uprobe on libart.so is otherwise process-wide: every app that starts
+    /// while it is attached runs through the instrumented interpreter, which can
+    /// crash unrelated apps and slow the whole device. Scoping the probe to the
+    /// target pid keeps the instrumentation local to the app being dumped.
+    static PROBE_TARGET_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+    fn probe_scope_pid() -> Option<i32> {
+        match PROBE_TARGET_PID.load(std::sync::atomic::Ordering::Acquire) {
+            pid if pid > 0 => Some(pid),
+            _ => None,
+        }
+    }
+
     fn attach_probe(
         ebpf: &mut aya::Ebpf,
         program_name: &str,
@@ -2114,7 +2247,7 @@ mod imp {
             Ok(()) | Err(ProgramError::AlreadyLoaded) => {}
             Err(err) => return Err(err.into()),
         }
-        program.attach(None, offset, target, None)?;
+        program.attach(None, offset, target, probe_scope_pid())?;
         Ok(())
     }
 
@@ -2845,6 +2978,12 @@ mod imp {
         Ok(found)
     }
 
+    /// How long to wait for the target process before attaching probes anyway.
+    /// 30 ticks of 500 ms keeps the worst case at 15 s while staying short
+    /// enough that the user does not stare at a frozen screen.
+    const WAIT_TICKS: u32 = 30;
+    const WAIT_STEP: Duration = Duration::from_millis(500);
+
     fn pids_for_uid(uid: u32) -> Result<Vec<u32>> {
         let mut pids = Vec::new();
         for entry in fs::read_dir("/proc").context("read /proc")? {
@@ -2861,6 +3000,55 @@ mod imp {
             }
         }
         Ok(pids)
+    }
+
+    /// Ticks the target may stay absent before the run ends by itself (about 6 s).
+    const AUTO_STOP_GRACE_TICKS: u32 = 12;
+
+    /// Reports whether the target process (by pid, or any process of the uid) is alive.
+    fn target_still_running(uid: u32, pid: Option<u32>) -> bool {
+        match pid {
+            Some(pid) => std::path::Path::new(&format!("/proc/{pid}")).is_dir(),
+            None => pids_for_uid(uid)
+                .map(|pids| !pids.is_empty())
+                .unwrap_or(true),
+        }
+    }
+
+    /// Blocks until a process with `pid` exists, or the run is asked to stop.
+    fn wait_for_process(pid: u32, package_name: Option<&str>) {
+        for _ in 0..WAIT_TICKS {
+            if !shutdown::keep_running() {
+                return;
+            }
+            if std::path::Path::new(&format!("/proc/{pid}/status")).is_file() {
+                println!("[+] Target process {pid} is running");
+                return;
+            }
+            thread::sleep(WAIT_STEP);
+        }
+        if let Some(name) = package_name {
+            println!("[!] 进程 {pid}（{name}）在等待窗口内没有出现");
+        }
+    }
+
+    /// Blocks until at least one process of `uid` exists, returning its pids.
+    fn wait_for_uid(uid: u32, package_name: Option<&Option<String>>) -> Option<Vec<u32>> {
+        for _ in 0..WAIT_TICKS {
+            if !shutdown::keep_running() {
+                return None;
+            }
+            if let Ok(pids) = pids_for_uid(uid) {
+                if !pids.is_empty() {
+                    return Some(pids);
+                }
+            }
+            thread::sleep(WAIT_STEP);
+        }
+        if let Some(Some(name)) = package_name {
+            println!("[!] {name} 在等待窗口内没有启动");
+        }
+        None
     }
 
     fn uid_line_matches(line: &str, uid: u32) -> bool {

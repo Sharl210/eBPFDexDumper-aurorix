@@ -1,21 +1,25 @@
 package com.aurorix.ebpfdexdumper
 
+import android.Manifest
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.View
-import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.RadioGroup
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import java.io.BufferedReader
 import java.io.File
@@ -31,6 +35,14 @@ import java.io.InputStreamReader
 class MainActivity : AppCompatActivity() {
 
     private lateinit var session: RunnerSession
+    private lateinit var prefs: OutputPreference
+
+    private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+        if (granted.values.any { !it }) {
+            appendLog("有些权限没有授予。采集仍然可以跑，但屏幕关掉后更容易被系统冻结。")
+        }
+        requestOverlay()
+    }
     private lateinit var binary: File
     private val main = Handler(Looper.getMainLooper())
 
@@ -42,14 +54,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var logView: TextView
     private lateinit var startButton: Button
     private lateinit var modeGroup: RadioGroup
-    private lateinit var traceSwitch: Switch
-    private lateinit var fixSwitch: Switch
-    private lateinit var elfSwitch: Switch
+    private lateinit var traceSwitch: SwitchCompat
+    private lateinit var fixSwitch: SwitchCompat
+    private lateinit var elfSwitch: SwitchCompat
 
     private var selected: InstalledApp? = null
     private var rootGranted = false
     private var running = false
-    private val logLines = ArrayList<String>()
+    // Bounded buffer: a long run emits thousands of events, and an unbounded
+    // list is the easiest way for this screen to grow without limit.
+    private val logLines = ArrayList<String>(LOG_CAP)
+    private var logDirty = false
+    private val logFlush = Runnable {
+        if (logDirty) {
+            logDirty = false
+            logView.text = logLines.joinToString("\n")
+        }
+    }
 
     private val pickTarget = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode != RESULT_OK) return@registerForActivityResult
@@ -58,7 +79,9 @@ class MainActivity : AppCompatActivity() {
         val label = data.getStringExtra(AppPickerActivity.EXTRA_LABEL).orEmpty()
         val version = data.getStringExtra(AppPickerActivity.EXTRA_VERSION)
         val uid = data.getIntExtra(AppPickerActivity.EXTRA_UID, -1)
-        selected = InstalledApp(pkg, label.ifBlank { pkg }, version, uid, false)
+        val user = data.getIntExtra(AppPickerActivity.EXTRA_USER, 0)
+        val clone = data.getBooleanExtra(AppPickerActivity.EXTRA_CLONE, false)
+        selected = InstalledApp(pkg, label.ifBlank { pkg }, version, uid, false, user, clone)
         renderTarget()
     }
 
@@ -70,6 +93,7 @@ class MainActivity : AppCompatActivity() {
         setSupportActionBar(toolbar)
         supportActionBar?.title = getString(R.string.title)
 
+        prefs = OutputPreference(this)
         targetName = findViewById(R.id.targetName)
         targetSub = findViewById(R.id.targetSub)
         rootState = findViewById(R.id.rootState)
@@ -84,13 +108,24 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<View>(R.id.targetRow).setOnClickListener { pickTarget.launch(Intent(this, AppPickerActivity::class.java)) }
         findViewById<Button>(R.id.rootCheckButton).setOnClickListener { checkRoot() }
+        findViewById<Button>(R.id.pickPathButton).setOnClickListener { pickOutputPath() }
         startButton.setOnClickListener { if (running) stopRun() else startRun() }
         findViewById<Button>(R.id.detailsButton).setOnClickListener {
-            startActivity(Intent(this, FilesActivity::class.java).putExtra(FilesActivity.EXTRA_DIR, outputDir().absolutePath))
+            val packageName = selected?.packageName
+            startActivity(
+                Intent(this, FilesActivity::class.java)
+                    .putExtra(FilesActivity.EXTRA_ROOT, prefs.root)
+                    .putExtra(FilesActivity.EXTRA_PACKAGE, packageName)
+            )
         }
 
         fixSwitch.isChecked = true
         statusText.text = getString(R.string.status_ready)
+        renderOutputPath()
+
+        // Permissions the run actually depends on. Each is requested with the
+        // reason shown inline, not as an unexplained system dialog.
+        requestRuntimePermissions()
 
         Thread {
             val result = runCatching { RunnerSession.materialize(this) }
@@ -107,7 +142,13 @@ class MainActivity : AppCompatActivity() {
         checkRootQuietly()
     }
 
-    private fun outputDir(): File = File(getExternalFilesDir(null) ?: filesDir, "dumps").apply { mkdirs() }
+    /**
+     * Directory for the current run: the user's chosen root plus package and
+     * timestamp. The core creates it as root, which is why the path is passed
+     * down instead of being prepared here.
+     */
+    private fun runDirectory(packageName: String): File =
+        OutputLayout.runDirectory(File(prefs.root), packageName)
 
     private fun renderTarget() {
         val app = selected
@@ -181,6 +222,8 @@ class MainActivity : AppCompatActivity() {
         if (!::binary.isInitialized) {
             toast(getString(R.string.status_starting)); return
         }
+        // A new run starts from an empty log so old lines are never mistaken for
+        // the current run's progress.
         logLines.clear()
         logView.text = ""
         running = true
@@ -189,10 +232,21 @@ class MainActivity : AppCompatActivity() {
         statusText.text = getString(R.string.status_starting)
         statusBar.isIndeterminate = true
 
+        // Start the foreground service before the runner: it owns the silent
+        // audio stream and the ongoing notification that keep the run from being
+        // frozen when the screen turns off.
+        CaptureService.start(this, getString(R.string.status_starting))
+
+        // Bring the target to the foreground. Probes are process-wide once
+        // attached, so the target must already be running; launching it here
+        // removes the guesswork about ordering.
+        launchTarget(app.packageName)
+
         session = RunnerSession(this, binary)
         session.start(
             packageName = app.packageName,
-            outputDir = outputDir().absolutePath,
+            uid = app.uid,
+            outputDir = runDirectory(app.packageName).absolutePath,
             probeMode = selectedMode(),
             trace = traceSwitch.isChecked,
             autoFix = fixSwitch.isChecked,
@@ -213,6 +267,97 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    /**
+     * Asks for the permissions the capture path needs.
+     *
+     * Notification permission keeps the ongoing run notification visible; storage
+     * lets the file browser read results under Downloads; the overlay permission
+     * is what a floating status panel needs. All three are optional refinements —
+     * the run itself only requires root.
+     */
+    private fun requestRuntimePermissions() {
+        val wanted = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (!Environment.isExternalStorageManager()) {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:$packageName"),
+                        )
+                    )
+                }
+            } else {
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        }
+        if (wanted.isNotEmpty()) {
+            permissionLauncher.launch(wanted.toTypedArray())
+        }
+    }
+
+    /**
+     * Lets the user choose the output root.
+     *
+     * An editable dialog is offered instead of the system folder picker because
+     * the runner writes as root: any absolute path is usable, including ones the
+     * picker would not expose.
+     */
+    private fun pickOutputPath() {
+        val input = android.widget.EditText(this).apply {
+            setText(prefs.root)
+            setSelection(text.length)
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.change_path)
+            .setMessage(R.string.change_path_hint)
+            .setView(input)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val value = input.text.toString().trim()
+                if (value.isNotEmpty()) {
+                    prefs.root = value
+                    renderOutputPath()
+                }
+            }
+            .setNeutralButton(R.string.use_default) { _, _ ->
+                prefs.root = OutputLayout.defaultRoot(this).absolutePath
+                renderOutputPath()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun requestOverlay() {
+        if (!Settings.canDrawOverlays(this)) {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                )
+            }
+        }
+    }
+
+    private fun renderOutputPath() {
+        findViewById<TextView>(R.id.outputPath).text = prefs.root
+        findViewById<TextView>(R.id.outputPathHint).text = getString(
+            if (prefs.isDefault(this)) R.string.output_hint else R.string.output_hint_custom
+        )
+    }
+
+    /** Opens the target app so its process exists when probes attach. */
+    private fun launchTarget(packageName: String) {
+        val launch = packageManager.getLaunchIntentForPackage(packageName)
+        if (launch == null) {
+            appendLog("这个应用没有可打开的界面，可能需要在系统里先启动它。")
+            return
+        }
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(launch) }
+            .onFailure { appendLog("无法自动打开目标应用：${it.message}") }
+    }
+
     private fun applyEvent(event: RunnerEvent) {
         appendLog("${eventLabel(event.event)}  ${event.message ?: event.stage ?: event.path ?: ""}".trim())
         when {
@@ -228,8 +373,16 @@ class MainActivity : AppCompatActivity() {
     private fun appendLog(line: String) {
         if (line.isBlank()) return
         logLines.add(line)
-        while (logLines.size > 300) logLines.removeAt(0)
-        logView.text = logLines.joinToString("\n")
+        if (logLines.size > LOG_CAP) {
+            logLines.subList(0, logLines.size - LOG_CAP).clear()
+        }
+        // Coalesce redraws: rebuilding the whole text view per event is what
+        // makes a busy run feel slow. At most one rebuild per 200 ms.
+        if (!logDirty) {
+            logDirty = true
+            main.removeCallbacks(logFlush)
+            main.postDelayed(logFlush, 200)
+        }
     }
 
     private fun stopRun() {
@@ -244,6 +397,7 @@ class MainActivity : AppCompatActivity() {
         startButton.text = getString(R.string.start)
         statusBar.visibility = View.GONE
         runCatching { session.destroy() }
+        CaptureService.stop(this)
         if (statusText.text != getString(R.string.status_done)) {
             statusText.text = getString(if (code == 0) R.string.status_done else R.string.status_failed)
         }
@@ -254,8 +408,16 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
+    private companion object {
+        /** Keeps the on-screen log bounded; older lines are dropped first. */
+        const val LOG_CAP = 200
+    }
+
     override fun onDestroy() {
         super.onDestroy()
-        if (running) runCatching { session.destroy() }
+        if (running) {
+            runCatching { session.destroy() }
+            CaptureService.stop(this)
+        }
     }
 }

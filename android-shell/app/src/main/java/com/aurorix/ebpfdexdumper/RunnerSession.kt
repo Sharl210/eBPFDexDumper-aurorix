@@ -56,6 +56,7 @@ class RunnerSession(
 
     fun start(
         packageName: String,
+        uid: Int,
         outputDir: String,
         probeMode: String,
         trace: Boolean,
@@ -66,13 +67,22 @@ class RunnerSession(
         val command = buildList {
             add(binary.absolutePath)
             add("dump")
-            add("-n"); add(packageName)
+            // A cloned app shares the package name with its owner but has its own
+            // UID, so the UID is what actually selects the instance. Pass it when
+            // known and keep the name only as a human-readable hint.
+            if (uid > 0) {
+                add("--uid"); add(uid.toString())
+            } else {
+                add("-n"); add(packageName)
+            }
             add("-o"); add(outputDir)
             add("--probe-mode"); add(probeMode)
             // Events go to a file the host tails. Android's `su` does not forward
             // extra descriptors, and sharing stdout with the shell lets its own
             // output corrupt the frame stream.
             add("--events-file"); add(eventFile.absolutePath)
+            // End by itself once the target exits; the UI mirrors that reason.
+            add("--auto-stop")
             if (trace) add("--trace")
             if (!autoFix) add("--no-auto-fix")
             if (nativeElf) add("--native-elf-scan")

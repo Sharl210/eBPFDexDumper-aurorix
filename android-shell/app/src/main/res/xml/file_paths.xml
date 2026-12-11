@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Results live under Downloads/Aurorix eBPF脱壳, which the app cannot read
+         directly on modern Android; the provider exposes them read-only so the
+         system open-with sheet can hand a file to another app. -->
+    <external-path name="downloads" path="Download/Aurorix eBPF脱壳/" />
+    <external-files-path name="app_files" path="." />
+    <files-path name="internal" path="." />
+</paths>

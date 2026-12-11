@@ -11,7 +11,7 @@ import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.ListView
 import android.widget.ProgressBar
-import android.widget.Switch
+import androidx.appcompat.widget.SwitchCompat
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
@@ -51,7 +51,7 @@ class AppPickerActivity : AppCompatActivity() {
             }
         })
 
-        val systemSwitch: Switch = findViewById(R.id.systemSwitch)
+        val systemSwitch: SwitchCompat = findViewById(R.id.systemSwitch)
         systemSwitch.setOnCheckedChangeListener { _, checked ->
             includeSystem = checked
             load()
@@ -64,6 +64,8 @@ class AppPickerActivity : AppCompatActivity() {
                 .putExtra(EXTRA_LABEL, app.label)
                 .putExtra(EXTRA_VERSION, app.versionName)
                 .putExtra(EXTRA_UID, app.uid)
+                .putExtra(EXTRA_USER, app.userId)
+                .putExtra(EXTRA_CLONE, app.isClone)
             setResult(RESULT_OK, data)
             finish()
         }
@@ -112,5 +114,7 @@ class AppPickerActivity : AppCompatActivity() {
         const val EXTRA_LABEL = "label"
         const val EXTRA_VERSION = "version"
         const val EXTRA_UID = "uid"
+        const val EXTRA_USER = "user"
+        const val EXTRA_CLONE = "clone"
     }
 }
