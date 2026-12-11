@@ -58,10 +58,14 @@ jobs:
       - name: Gate - environment safety
         run: ./scripts/check-env-safety.sh
 
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Build and sign APK
         env:
           AURORIX_KEYSTORE_PASSWORD: aurorix-release-key-v1
-        run: ./scripts/build-apk-actions.sh
+          EXPECTED_CERT_SHA256: f54b5680672c2c6df6725af8f22a5859d9d1872009edbefdd7939ec5286f4b77
+        run: ./scripts/build-shell-apk.sh
 
       - name: Publish release assets
         env:

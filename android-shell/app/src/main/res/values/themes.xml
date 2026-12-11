@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Aurorix" parent="Theme.Material3.Light.NoActionBar">
+        <item name="colorPrimary">#A44B12</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">#8B603D</item>
+        <item name="android:colorBackground">#FBF7F3</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#FBF7F3</item>
+        <item name="android:navigationBarColor">#FBF7F3</item>
+    </style>
+</resources>

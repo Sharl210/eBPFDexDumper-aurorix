@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Aurorix 脱壳</string>
+    <string name="pick_app">选择要脱壳的应用</string>
+
+    <string name="title">脱壳</string>
+    <string name="choose_app">要脱壳的应用</string>
+    <string name="choose_app_empty">从已安装应用里选</string>
+    <string name="choose_app_hint">只能选已经装在手机上的应用。脱壳读的是正在运行的进程，光有安装包文件读不到。</string>
+
+    <string name="root_checking">正在检查授权</string>
+    <string name="root_granted">已获得 root 权限</string>
+    <string name="root_denied">没有 root 权限</string>
+    <string name="root_check">检查授权</string>
+    <string name="root_hint">脱壳需要读目标应用的内存，这一步必须由 root 完成。点检查授权会弹出系统的超级用户请求，选允许即可。拒绝的话，采集不会启动，也不会留下半成品。</string>
+
+    <string name="mode_title">采集方式</string>
+    <string name="mode_hint">三种方式抓到的内容不一样，越往下越安静，也越容易漏。</string>
+    <string name="mode_full">完整采集</string>
+    <string name="mode_full_desc">从方法执行、类加载和内存分配三个入口同时抓。抓到的代码最全，也最容易被检测到。</string>
+    <string name="mode_lifecycle">只看类加载</string>
+    <string name="mode_lifecycle_desc">只在应用加载新类的时候抓。比完整模式安静一些，但漏掉的会多一些。</string>
+    <string name="mode_maps">只翻内存，不挂钩子</string>
+    <string name="mode_maps_desc">不往应用里插任何东西，只读它的内存快照。最不容易被发现，但拿到的通常是已经解密过的残片。</string>
+
+    <string name="options_title">记录与整理</string>
+    <string name="opt_trace">记录执行过哪些方法</string>
+    <string name="opt_trace_desc">每次方法调用都要记一条，长时间跑会让日志涨得很快，也会拖慢应用。排查「代码在哪跑的」时才需要开。</string>
+    <string name="opt_fix">采完自动整理成能打开的文件</string>
+    <string name="opt_fix_desc">多花一点时间。关掉的话，拿到的原始数据要另外跑一次整理，遇到结构损坏也不会自动处理。</string>
+    <string name="opt_elf">顺带抓应用自己带的 .so 库</string>
+    <string name="opt_elf_desc">只能抓到一部分：代码是动态生成、或者加载后马上从内存里抹掉的，抓不到。文件可能很大。这一项还在早期，结果需要自己核对。</string>
+
+    <string name="output_title">结果放在哪</string>
+    <string name="output_hint">采集出来的文件都放这里。下面「明细」页只显示这个目录里的东西，换目录之后原来的结果不会消失。</string>
+
+    <string name="start">开始采集</string>
+    <string name="stop">停止采集</string>
+    <string name="details">查看明细</string>
+    <string name="running">正在采集</string>
+    <string name="idle">空闲</string>
+    <string name="not_selected">还没选应用</string>
+
+    <string name="tab_work">采集</string>
+    <string name="tab_files">明细</string>
+    <string name="tab_settings">设置</string>
+
+    <string name="search_hint">搜索应用名或包名</string>
+    <string name="show_system">系统自带的应用也列出来</string>
+    <string name="show_system_desc">默认不列。系统应用一般不建议动，列出来只会让列表变长。</string>
+    <string name="refresh_apps">刷新列表</string>
+    <string name="apps_loading">正在读取已安装应用…</string>
+    <string name="apps_empty">没有读到已安装应用。</string>
+    <string name="apps_no_match">没有匹配的应用。</string>
+    <string name="apps_count">%1$d 个应用</string>
+
+    <string name="files_title">采集出来的文件</string>
+    <string name="files_hint">这里列的都是真实存在的文件，没有占位。没抓全的会单独放一组，不会混进正常的里面充数。</string>
+    <string name="files_empty">还没有文件。开始一次采集就会出现。</string>
+    <string name="files_incomplete">这份没抓全，中间有读不到的地方。它不能当成完整的文件用。</string>
+    <string name="copy_path">复制路径</string>
+    <string name="rescan">重新扫描</string>
+
+    <string name="device_title">现在的设备</string>
+    <string name="device_safe">这个工具不会修改系统的安全策略，不挂载分区，也不删除应用的原始文件。</string>
+
+    <string name="status_ready">准备就绪</string>
+    <string name="status_starting">正在启动采集程序</string>
+    <string name="status_capturing">正在采集</string>
+    <string name="status_stopping">正在停止</string>
+    <string name="status_done">采集完成</string>
+    <string name="status_failed">采集失败</string>
+    <string name="need_app">先选一个应用</string>
+    <string name="need_root">先取得 root 权限</string>
+</resources>

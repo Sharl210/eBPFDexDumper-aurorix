@@ -30,14 +30,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Core unit tests
         run: cargo test -p ebpf-dex-dumper-aurorix --locked
-      # The APK crate keeps its pure-Rust picker rules host-testable, so they run
-      # here without an Android target or NDK linker.
-      - name: APK crate host tests
-        run: cargo test -p ebpfdexdumper-aurorix-android --locked
       - name: Clippy
         run: cargo clippy -p ebpf-dex-dumper-aurorix --all-targets --locked -- -D warnings
-      - name: Clippy (APK crate)
-        run: cargo clippy -p ebpfdexdumper-aurorix-android --all-targets --locked -- -D warnings
       - name: Legacy identity scan
         run: ./scripts/check-identifiers.sh
       - name: Environment safety static guard
@@ -67,15 +61,19 @@ jobs:
           "$SDKMANAGER" --install "ndk;27.2.12479018" "build-tools;36.0.0" "platforms;android-35"
       - name: Install host LLVM with BPF target
         run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Build and sign APK
         env:
           AURORIX_KEYSTORE_PASSWORD: aurorix-release-key-v1
-        run: ./scripts/build-apk-actions.sh
+          EXPECTED_CERT_SHA256: f54b5680672c2c6df6725af8f22a5859d9d1872009edbefdd7939ec5286f4b77
+        run: ./scripts/build-shell-apk.sh
       - name: Verify APK identity and signature
         run: |
           set -euo pipefail
           APK=$(ls dist/*.apk | head -1)
-          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" | grep -F "package: name='com.aurorix.ebpfdexdumper'"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" | grep -F "package: name='com.aurorix.ebpfdexdu'"
           ./scripts/check-identifiers.sh
           ./scripts/check-env-safety.sh
       - uses: actions/upload-artifact@v4

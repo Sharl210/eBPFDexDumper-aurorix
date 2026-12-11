@@ -6,6 +6,11 @@ __pycache__/
 so/
 .claude
 
-# Runner binary is produced by CI from the core crate; never commit it.
-android-app/assets/eBPFDexDumper
-android-app/assets/eBPFDexDumper.sha256
+# Kotlin shell build outputs and the runner copied in by the build script.
+android-shell/.gradle/
+android-shell/build/
+android-shell/app/build/
+android-shell/local.properties
+android-shell/app/src/main/assets/eBPFDexDumper
+android-shell/app/src/main/assets/eBPFDexDumper.sha256
+ux-review/

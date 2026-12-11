@@ -1,0 +1,116 @@
+package com.aurorix.ebpfdexdu
+
+import android.content.Intent
+import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.BaseAdapter
+import android.widget.EditText
+import android.widget.ListView
+import android.widget.ProgressBar
+import android.widget.Switch
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.Toolbar
+
+/** Lists installed packages so the user picks a running app instead of an APK file. */
+class AppPickerActivity : AppCompatActivity() {
+
+    private lateinit var list: ListView
+    private lateinit var progress: ProgressBar
+    private lateinit var empty: TextView
+    private var all: List<InstalledApp> = emptyList()
+    private var shown: List<InstalledApp> = emptyList()
+    private var query: String = ""
+    private var includeSystem = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_app_picker)
+
+        val toolbar: Toolbar = findViewById(R.id.toolbar)
+        setSupportActionBar(toolbar)
+        supportActionBar?.title = getString(R.string.pick_app)
+        supportActionBar?.setDisplayHomeAsUpEnabled(true)
+        toolbar.setNavigationOnClickListener { finish() }
+
+        list = findViewById(R.id.appList)
+        progress = findViewById(R.id.appsProgress)
+        empty = findViewById(R.id.appsEmpty)
+
+        val search: EditText = findViewById(R.id.searchField)
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                query = s?.toString().orEmpty()
+                render()
+            }
+        })
+
+        val systemSwitch: Switch = findViewById(R.id.systemSwitch)
+        systemSwitch.setOnCheckedChangeListener { _, checked ->
+            includeSystem = checked
+            load()
+        }
+
+        list.setOnItemClickListener { _, _, position, _ ->
+            val app = shown.getOrNull(position) ?: return@setOnItemClickListener
+            val data = Intent()
+                .putExtra(EXTRA_PACKAGE, app.packageName)
+                .putExtra(EXTRA_LABEL, app.label)
+                .putExtra(EXTRA_VERSION, app.versionName)
+                .putExtra(EXTRA_UID, app.uid)
+            setResult(RESULT_OK, data)
+            finish()
+        }
+
+        load()
+    }
+
+    private fun load() {
+        progress.visibility = View.VISIBLE
+        empty.visibility = View.GONE
+        list.adapter = null
+        Thread {
+            val apps = runCatching { AppCatalog.load(this, includeSystem) }.getOrDefault(emptyList())
+            runOnUiThread {
+                all = apps
+                progress.visibility = View.GONE
+                render()
+            }
+        }.start()
+    }
+
+    private fun render() {
+        shown = all.filter { it.matches(query) }
+        empty.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
+        empty.text = getString(if (all.isEmpty()) R.string.apps_empty else R.string.apps_no_match)
+        list.adapter = AppAdapter(shown)
+    }
+
+    private inner class AppAdapter(private val rows: List<InstalledApp>) : BaseAdapter() {
+        override fun getCount(): Int = rows.size
+        override fun getItem(position: Int): Any = rows[position]
+        override fun getItemId(position: Int): Long = rows[position].packageName.hashCode().toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val view = convertView ?: LayoutInflater.from(this@AppPickerActivity)
+                .inflate(R.layout.item_app, parent, false)
+            val app = rows[position]
+            view.findViewById<TextView>(R.id.appLabel).text = app.label
+            view.findViewById<TextView>(R.id.appSub).text = app.subtitle()
+            return view
+        }
+    }
+
+    companion object {
+        const val EXTRA_PACKAGE = "package"
+        const val EXTRA_LABEL = "label"
+        const val EXTRA_VERSION = "version"
+        const val EXTRA_UID = "uid"
+    }
+}
