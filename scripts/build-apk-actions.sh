@@ -36,7 +36,9 @@ cp "$RUNNER" android-app/assets/eBPFDexDumper
 sha256sum android-app/assets/eBPFDexDumper | awk '{print $1}' > android-app/assets/eBPFDexDumper.sha256
 
 # 2. APK: cargo-apk builds, aligns and signs in one step.
-cargo apk build --release --locked --package ebpfdexdumper-aurorix-android --target "$TRIPLE"
+# cargo-apk's CLI has no --locked flag: verify the lockfile explicitly, then build.
+cargo metadata --locked --format-version 1 --no-deps >/dev/null
+cargo apk build --release --package ebpfdexdumper-aurorix-android --target "$TRIPLE"
 
 # cargo-apk writes the aligned, signed artifact in this release build directory.
 # Use nullglob so a missing artifact is an explicit count failure, not a literal glob.
