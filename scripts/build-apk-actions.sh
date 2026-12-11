@@ -73,7 +73,13 @@ cp "$APK" "$OUT"
 "$BT/apksigner" verify --verbose "$OUT"
 "$BT/aapt2" dump badging "$OUT" | grep -F "package: name='com.aurorix.ebpfdexdumper'" >/dev/null
 "$BT/apksigner" verify --print-certs "$OUT" | tee dist/apk-cert.txt
-grep -F "F5:4B:56:80:67:2C:2C:6D:F6:72:5A:F8:F2:2A:58:59:D9:D1:87:20:09:ED:BE:FD:D7:93:9E:C5:28:6F:4B:77" dist/apk-cert.txt >/dev/null
+EXPECTED_FINGERPRINT="f54b5680672c2c6df6725af8f22a5859d9d1872009edbefdd7939ec5286f4b77"
+ACTUAL_FINGERPRINT="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' dist/apk-cert.txt | tr -d ':' | tr 'A-F' 'a-f' | tr -d '[:space:]')"
+if [[ "$ACTUAL_FINGERPRINT" != "$EXPECTED_FINGERPRINT" ]]; then
+  echo "release certificate mismatch: $ACTUAL_FINGERPRINT" >&2
+  exit 1
+fi
+echo "release certificate: $ACTUAL_FINGERPRINT"
 
 sha256sum "$OUT" > "$OUT.sha256"
 echo "APK: $OUT"
