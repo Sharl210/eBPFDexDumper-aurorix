@@ -46,9 +46,16 @@ cargo apk build --release --package ebpfdexdumper-aurorix-android --target "$TRI
 # cargo-apk writes the aligned, signed artifact in this release build directory.
 # Use nullglob so a missing artifact is an explicit count failure, not a literal glob.
 shopt -s nullglob
-apk_candidates=(target/"$TRIPLE"/release/apk/*.apk target/release/apk/*.apk)
+# cargo-apk writes both NAME-unaligned.apk and the signed NAME.apk into
+# target/<target>/release/apk when --target is used, else target/release/apk.
+apk_candidates=()
+for candidate in target/"$TRIPLE"/release/apk/*.apk target/release/apk/*.apk; do
+  [[ -f "$candidate" ]] || continue
+  [[ "$candidate" == *-unaligned.apk ]] && continue
+  apk_candidates+=("$candidate")
+done
 if [[ ${#apk_candidates[@]} -eq 0 ]]; then
-  echo "cargo-apk produced no APK" >&2
+  echo "cargo-apk produced no signed APK" >&2
   exit 1
 fi
 APK="$(ls -t "${apk_candidates[@]}" | head -1)"
