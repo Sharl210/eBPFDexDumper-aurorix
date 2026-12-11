@@ -1,9 +1,14 @@
+[workspace]
+members = ["android-app"]
+default-members = ["."]
+resolver = "2"
+
 [package]
-name = "ebpf-dex-dumper-rs"
-version = "0.2.5"
+name = "ebpf-dex-dumper-aurorix"
+version = "1.0.0"
 edition = "2021"
-description = "Android eBPF DEX dumper and repair utilities"
-repository = "https://github.com/chinleez/eBPFDexDumper-rs"
+description = "Aurorix Android eBPF DEX dumper and repair toolkit"
+repository = "https://github.com/Sharl210/eBPFDexDumper-aurorix"
 license = "GPL-3.0-or-later"
 
 [[bin]]

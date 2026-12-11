@@ -2,81 +2,73 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
-    paths-ignore:
-      - "README.md"
-      - "docs/**"
-      - "CONTRIBUTING.md"
-      - "SECURITY.md"
+    branches: [main]
   pull_request:
-    branches: [main, master]
-    paths-ignore:
-      - "README.md"
-      - "docs/**"
-      - "CONTRIBUTING.md"
-      - "SECURITY.md"
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  CLANG: /usr/bin/clang-18
+  CARGO_TERM_COLOR: always
+
 jobs:
+  # Host-only checks: core CLI compiles and its unit tests run without any
+  # Android runtime. This job never produces an APK.
   test:
-    name: Format and Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        run: |
-          git init .
-          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
-          git checkout --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.1
+        with:
+          components: rustfmt, clippy
+      - name: Install host LLVM with BPF target
+        run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18
+      - name: Formatting
+        run: cargo fmt -p ebpf-dex-dumper-aurorix -- --check
+      - name: Core unit tests
+        run: cargo test -p ebpf-dex-dumper-aurorix --locked
+      - name: Clippy
+        run: cargo clippy -p ebpf-dex-dumper-aurorix --all-targets --locked -- -D warnings
+      - name: Legacy identity scan
+        run: ./scripts/check-identifiers.sh
+      - name: Environment safety static guard
+        run: ./scripts/check-env-safety.sh
 
-      - name: Install LLVM clang
-        run: sudo apt-get update && sudo apt-get install -y clang llvm
-
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt
-          rustup default stable
-
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Run tests
-        run: cargo test --locked
-
-  android:
-    name: Android ARM64 Build
-    runs-on: ubuntu-latest
+  # Android IPK build. APK packaging and signing happen ONLY here.
+  apk:
+    runs-on: ubuntu-24.04
+    needs: test
     steps:
-      - name: Checkout
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: aarch64-linux-android
+          components: rustfmt
+      - uses: android-actions/setup-android@v3
+      - name: Install pinned Android SDK/NDK
+        run: sdkmanager --install "ndk;27.2.12479018" "build-tools;36.0.0" "platforms;android-35"
+      - name: Install host LLVM with BPF target
+        run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18
+      - name: Build and sign APK
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+          AURORIX_KEYSTORE_PASSWORD: aurorix-release-key-v1
+        run: ./scripts/build-apk-actions.sh
+      - name: Verify APK identity and signature
         run: |
-          git init .
-          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
-          git checkout --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-
-      - name: Install LLVM clang
-        run: sudo apt-get update && sudo apt-get install -y clang llvm
-
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt
-          rustup default stable
-
-      - name: Install Android target
-        run: rustup target add aarch64-linux-android
-
-      - name: Install Android NDK
-        run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018"
-
-      - name: Configure Android linker
-        run: |
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${ANDROID_HOME}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android23-clang" >> "$GITHUB_ENV"
-
-      - name: Build Android release
-        run: ./build_android.sh
+          set -euo pipefail
+          APK=$(ls dist/*.apk | head -1)
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" | grep -F "package: name='com.aurorix.ebpfdexdumper'"
+          ./scripts/check-identifiers.sh
+          ./scripts/check-env-safety.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eBPFDexDumper-aurorix-apk
+          path: |
+            dist/*.apk
+            dist/*.sha256
+            dist/apk-cert.txt
+          if-no-files-found: error

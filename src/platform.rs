@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn is_system_dex_path(path: &str) -> bool {
@@ -78,89 +77,6 @@ pub fn lookup_uid_by_package_name(pkg: &str) -> Result<u32> {
     anyhow::bail!("failed to resolve uid for package {pkg:?}")
 }
 
-pub fn lookup_packages_by_uid(uid: u32) -> Result<Vec<String>> {
-    if let Ok(contents) = fs::read_to_string("/data/system/packages.list") {
-        let packages = parse_packages_list_for_uid(&contents, uid);
-        if !packages.is_empty() {
-            return Ok(packages);
-        }
-    }
-
-    if let Ok(output) = run_command("cmd", &["package", "list", "packages", "-U"]) {
-        let packages = parse_cmd_package_list_for_uid(&output, uid);
-        if !packages.is_empty() {
-            return Ok(packages);
-        }
-    }
-
-    anyhow::bail!("no packages found for uid {uid}")
-}
-
-pub fn remove_oat_dirs_for_package(pkg: &str) {
-    if !is_valid_android_package_name(pkg) {
-        println!("[oat-clean] rejecting suspicious package name: {pkg:?}");
-        return;
-    }
-    match pm_paths_for_package(pkg) {
-        Ok(paths) => {
-            let mut seen = Vec::<PathBuf>::new();
-            for apk_path in paths {
-                let Some(base_dir) = apk_path.parent() else {
-                    continue;
-                };
-                if base_dir == Path::new("/") {
-                    continue;
-                }
-                let oat_dir = base_dir.join("oat");
-                if seen.iter().any(|p| p == &oat_dir) {
-                    continue;
-                }
-                seen.push(oat_dir.clone());
-                match fs::metadata(&oat_dir) {
-                    Ok(metadata) if metadata.is_dir() => match fs::remove_dir_all(&oat_dir) {
-                        Ok(()) => println!("[oat-clean] removed {}", oat_dir.display()),
-                        Err(err) => {
-                            println!("[oat-clean] failed to remove {}: {err}", oat_dir.display())
-                        }
-                    },
-                    _ => println!("[oat-clean] skip, not found: {}", oat_dir.display()),
-                }
-            }
-        }
-        Err(err) => println!("[oat-clean] pm path error for {pkg}: {err:#}"),
-    }
-}
-
-pub fn remove_oat_dirs_by_uid(uid: u32) {
-    match lookup_packages_by_uid(uid) {
-        Ok(packages) => {
-            for pkg in packages {
-                remove_oat_dirs_for_package(&pkg);
-            }
-        }
-        Err(err) => println!("[oat-clean] resolve packages by uid {uid} failed: {err:#}"),
-    }
-}
-
-fn pm_paths_for_package(pkg: &str) -> Result<Vec<PathBuf>> {
-    if !is_valid_android_package_name(pkg) {
-        anyhow::bail!("rejecting suspicious package name: {pkg:?}");
-    }
-    let output =
-        run_command("pm", &["path", pkg]).with_context(|| format!("pm path failed for {pkg}"))?;
-    let paths: Vec<PathBuf> = output
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("package:"))
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .collect();
-
-    if paths.is_empty() {
-        anyhow::bail!("no package paths reported for {pkg}");
-    }
-    Ok(paths)
-}
-
 fn run_command(program: &str, args: &[&str]) -> Result<String> {
     let output = Command::new(program)
         .args(args)
@@ -196,22 +112,6 @@ fn parse_packages_list_for_pkg(contents: &str, pkg: &str) -> Option<u32> {
     })
 }
 
-fn parse_packages_list_for_uid(contents: &str, uid: u32) -> Vec<String> {
-    contents
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return None;
-            }
-            let mut fields = line.split_whitespace();
-            let name = fields.next()?;
-            let parsed_uid: u32 = fields.next()?.parse().ok()?;
-            (parsed_uid == uid).then(|| name.to_string())
-        })
-        .collect()
-}
-
 fn parse_cmd_package_list_for_pkg(contents: &str, pkg: &str) -> Option<u32> {
     contents.lines().find_map(|line| {
         let line = line.trim();
@@ -229,28 +129,6 @@ fn parse_cmd_package_list_for_pkg(contents: &str, pkg: &str) -> Option<u32> {
         }
         (package_name == Some(pkg)).then_some(uid).flatten()
     })
-}
-
-fn parse_cmd_package_list_for_uid(contents: &str, uid: u32) -> Vec<String> {
-    contents
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if !line.starts_with("package:") || !line.contains("uid:") {
-                return None;
-            }
-            let mut package_name = None;
-            let mut parsed_uid = None;
-            for part in line.split_whitespace() {
-                if let Some(value) = part.strip_prefix("package:") {
-                    package_name = Some(value.to_string());
-                } else if let Some(value) = part.strip_prefix("uid:") {
-                    parsed_uid = value.parse::<u32>().ok();
-                }
-            }
-            (parsed_uid == Some(uid)).then_some(package_name).flatten()
-        })
-        .collect()
 }
 
 fn parse_dumpsys_user_id(contents: &str) -> Option<u32> {
@@ -271,10 +149,6 @@ mod tests {
             parse_packages_list_for_pkg(data, "com.example.app"),
             Some(10244)
         );
-        assert_eq!(
-            parse_packages_list_for_uid(data, 10244),
-            vec!["com.example.app"]
-        );
     }
 
     #[test]
@@ -283,10 +157,6 @@ mod tests {
         assert_eq!(
             parse_cmd_package_list_for_pkg(data, "com.example.two"),
             Some(10002)
-        );
-        assert_eq!(
-            parse_cmd_package_list_for_uid(data, 10001),
-            vec!["com.example.one"]
         );
     }
 

@@ -1,4 +1,191 @@
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+static JSONL_WRITER: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+static JSONL_RUN_ID: OnceLock<String> = OnceLock::new();
+static ATOMIC_WRITE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(target_os = "android", target_os = "linux"))]
+static REMOTE_PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+
+/// Redirect ordinary stdout diagnostics to stderr and reserve the original
+/// stdout stream for JSONL events. Call once, before starting a run.
+pub fn configure_jsonl_stdout() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        std::io::stdout().flush()?;
+        let event_fd = unsafe { libc::dup(libc::STDOUT_FILENO) };
+        if event_fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(event_fd) };
+            return Err(err.into());
+        }
+        let writer = unsafe { std::fs::File::from_raw_fd(event_fd) };
+        let _ = JSONL_WRITER.set(Mutex::new(writer));
+    }
+    #[cfg(not(unix))]
+    anyhow::bail!("JSONL stdout separation is supported only on Unix platforms");
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let run_id = format!("{}-{nanos:x}", std::process::id());
+    let _ = JSONL_RUN_ID.set(run_id);
+    Ok(())
+}
+
+pub fn emit_jsonl_event(event: &str, mut fields: serde_json::Value) {
+    let (Some(writer), Some(run_id)) = (JSONL_WRITER.get(), JSONL_RUN_ID.get()) else {
+        return;
+    };
+    if !fields.is_object() {
+        fields = serde_json::json!({"data": fields});
+    }
+    let Some(object) = fields.as_object_mut() else {
+        return;
+    };
+    object.insert("schema_version".into(), serde_json::json!(1));
+    object.insert("run_id".into(), serde_json::json!(run_id));
+    object.insert("event".into(), serde_json::json!(event));
+    if let Ok(mut writer) = writer.lock() {
+        if serde_json::to_writer(&mut *writer, &fields).is_ok() {
+            let _ = writer.write_all(b"\n");
+            let _ = writer.flush();
+        }
+    }
+}
+
+fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h = [
+        0x6a09e667u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let remainder = input.chunks_exact(64).remainder();
+    let mut tail = [0u8; 128];
+    tail[..remainder.len()].copy_from_slice(remainder);
+    tail[remainder.len()] = 0x80;
+    let padded_len = if remainder.len() + 1 + 8 <= 64 {
+        64
+    } else {
+        128
+    };
+    tail[padded_len - 8..padded_len].copy_from_slice(&bit_len.to_be_bytes());
+    for block in input
+        .chunks_exact(64)
+        .chain(tail[..padded_len].chunks_exact(64))
+    {
+        let mut w = [0u32; 64];
+        for (idx, word) in block.chunks_exact(4).take(16).enumerate() {
+            w[idx] = u32::from_be_bytes(word.try_into().expect("4-byte word"));
+        }
+        for idx in 16..64 {
+            let s0 =
+                w[idx - 15].rotate_right(7) ^ w[idx - 15].rotate_right(18) ^ (w[idx - 15] >> 3);
+            let s1 = w[idx - 2].rotate_right(17) ^ w[idx - 2].rotate_right(19) ^ (w[idx - 2] >> 10);
+            w[idx] = w[idx - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[idx - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for idx in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choice = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(choice)
+                .wrapping_add(K[idx])
+                .wrapping_add(w[idx]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(majority);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, value) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(value);
+        }
+    }
+    let mut result = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(result, "{word:08x}");
+    }
+    result
+}
+
+fn write_atomically(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        ATOMIC_WRITE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let result = (|| {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod sha256_tests {
+    #[test]
+    fn sha256_known_vectors() {
+        assert_eq!(
+            super::sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            super::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            super::sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+}
 
 #[cfg(any(test, target_os = "android", target_os = "linux"))]
 fn drain_until_idle(
@@ -10,6 +197,55 @@ fn drain_until_idle(
 
 #[cfg(test)]
 mod finalization_tests {
+    use super::MemoryRead;
+
+    #[test]
+    fn memory_read_preserves_hole_ranges_and_merges_adjacent_reads() {
+        let mut read = MemoryRead::zeroed(16);
+        read.record(0..4);
+        read.record(8..16);
+        assert!(!read.is_complete());
+        assert!(read.range_is_covered(0..4));
+        assert!(!read.range_is_covered(0..12));
+        assert_eq!(read.contiguous_prefix_len(), 4);
+        read.record(4..8);
+        assert!(read.is_complete());
+        assert_eq!(read.ranges, vec![0..16]);
+    }
+
+    #[test]
+    fn memory_read_merges_overlapping_ranges_in_sorted_order() {
+        let mut read = MemoryRead::zeroed(32);
+        read.record(12..20);
+        read.record(0..8);
+        read.record(6..14);
+        read.record(24..32);
+        read.record(20..24);
+        assert_eq!(read.ranges, vec![0..32]);
+        assert!(read.is_complete());
+    }
+
+    #[test]
+    fn memory_read_truncate_clips_coverage_and_slice_rebases_ranges() {
+        let mut read = MemoryRead::new((0u8..16).collect(), vec![0..5, 8..16]);
+        read.truncate(10);
+        assert_eq!(read.bytes.len(), 10);
+        assert_eq!(read.ranges, vec![0..5, 8..10]);
+        let slice = read.slice(2..9);
+        assert_eq!(slice.bytes, vec![2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(slice.ranges, vec![0..3, 6..7]);
+        assert!(!slice.is_complete());
+    }
+
+    #[test]
+    fn memory_read_append_offsets_coverage_without_filling_prior_hole() {
+        let mut read = MemoryRead::new(vec![1, 2, 0, 0], vec![0..2]);
+        read.append(MemoryRead::new(vec![5, 6], vec![0..2]));
+        assert_eq!(read.bytes, vec![1, 2, 0, 0, 5, 6]);
+        assert_eq!(read.ranges, vec![0..2, 4..6]);
+        assert!(!read.is_complete());
+    }
+
     #[test]
     fn final_drain_consumes_more_than_one_batch() {
         let mut queued = 5000;
@@ -37,6 +273,161 @@ mod finalization_tests {
             || false,
         );
         assert_eq!(consumed, 0);
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct MemoryRead {
+    bytes: Vec<u8>,
+    /// Sorted, non-overlapping half-open byte intervals successfully read.
+    ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl MemoryRead {
+    fn empty() -> Self {
+        Self {
+            bytes: Vec::new(),
+            ranges: Vec::new(),
+        }
+    }
+
+    fn zeroed(len: usize) -> Self {
+        Self {
+            bytes: vec![0; len],
+            ranges: Vec::new(),
+        }
+    }
+
+    fn complete(bytes: Vec<u8>) -> Self {
+        let len = bytes.len();
+        Self {
+            bytes,
+            ranges: (len > 0).then_some(0..len).into_iter().collect(),
+        }
+    }
+
+    fn new(bytes: Vec<u8>, ranges: Vec<std::ops::Range<usize>>) -> Self {
+        let mut read = Self {
+            bytes,
+            ranges: Vec::new(),
+        };
+        for range in ranges {
+            read.record(range);
+        }
+        read
+    }
+
+    fn is_complete(&self) -> bool {
+        self.bytes.is_empty()
+            || (self.ranges.len() == 1
+                && self.ranges[0].start == 0
+                && self.ranges[0].end == self.bytes.len())
+    }
+
+    fn range_is_covered(&self, wanted: std::ops::Range<usize>) -> bool {
+        if wanted.start > wanted.end || wanted.end > self.bytes.len() {
+            return false;
+        }
+        wanted.start == wanted.end
+            || self
+                .ranges
+                .iter()
+                .any(|r| r.start <= wanted.start && r.end >= wanted.end)
+    }
+
+    fn contiguous_prefix_len(&self) -> usize {
+        self.ranges
+            .first()
+            .filter(|r| r.start == 0)
+            .map_or(0, |r| r.end)
+    }
+
+    fn record(&mut self, range: std::ops::Range<usize>) {
+        let start = range.start.min(self.bytes.len());
+        let end = range.end.min(self.bytes.len());
+        if start >= end {
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.ranges.len() + 1);
+        let mut current = start..end;
+        let mut inserted = false;
+        for existing in self.ranges.drain(..) {
+            if existing.end < current.start {
+                merged.push(existing);
+            } else if current.end < existing.start {
+                if !inserted {
+                    merged.push(current.clone());
+                    inserted = true;
+                }
+                merged.push(existing);
+            } else {
+                current.start = current.start.min(existing.start);
+                current.end = current.end.max(existing.end);
+            }
+        }
+        if !inserted {
+            merged.push(current);
+        }
+        self.ranges = merged;
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.bytes.truncate(len);
+        self.ranges = self
+            .ranges
+            .iter()
+            .filter_map(|r| {
+                let start = r.start.min(len);
+                let end = r.end.min(len);
+                (start < end).then_some(start..end)
+            })
+            .collect();
+    }
+
+    fn resize_to(&mut self, len: usize) {
+        if len < self.bytes.len() {
+            self.truncate(len);
+        } else {
+            self.bytes.resize(len, 0);
+        }
+    }
+
+    fn slice(&self, range: std::ops::Range<usize>) -> Self {
+        let start = range.start.min(self.bytes.len());
+        let end = range.end.min(self.bytes.len()).max(start);
+        let mut out = Self::zeroed(end - start);
+        out.bytes.copy_from_slice(&self.bytes[start..end]);
+        for covered in &self.ranges {
+            let lo = covered.start.max(start);
+            let hi = covered.end.min(end);
+            if lo < hi {
+                out.record(lo - start..hi - start);
+            }
+        }
+        out
+    }
+
+    fn append(&mut self, other: Self) {
+        let base = self.bytes.len();
+        self.bytes.extend_from_slice(&other.bytes);
+        for range in other.ranges {
+            self.record(base + range.start..base + range.end);
+        }
+    }
+
+    fn missing_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        let mut missing = Vec::new();
+        let mut cursor = 0;
+        for range in &self.ranges {
+            if cursor < range.start {
+                missing.push(cursor..range.start);
+            }
+            cursor = range.end;
+        }
+        if cursor < self.bytes.len() {
+            missing.push(cursor..self.bytes.len());
+        }
+        missing
     }
 }
 
@@ -97,7 +488,7 @@ impl ProbeMode {
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
 mod imp {
-    use super::DumpConfig;
+    use super::{sha256_hex, write_atomically, DumpConfig, MemoryRead};
     use crate::{
         art,
         dex::{DexError, DexParser},
@@ -131,7 +522,6 @@ mod imp {
     const DEX_HEADER_SIZE: u32 = 0x70;
     const DEX_ENDIAN_CONSTANT: u32 = 0x1234_5678;
     const MAX_DEX_FILE_SIZE: u32 = 0x4000_0000;
-    const DEX_READ_CHUNK: usize = 4096;
     const ELF64_HEADER_SIZE: u32 = 0x40;
     const ELF64_PROGRAM_HEADER_SIZE: u16 = 0x38;
     const ELF_ET_DYN: u16 = 3;
@@ -437,7 +827,7 @@ mod imp {
             };
 
             if let Some((begin, size, bytes)) = maybe_complete {
-                self.save_dex(Some(hdr.pid), begin, size, bytes);
+                self.save_dex(Some(hdr.pid), begin, size, MemoryRead::complete(bytes));
             }
         }
 
@@ -541,46 +931,164 @@ mod imp {
                     evt.failed_offset, evt.pid
                 );
             }
-            let (mut buf, got) = read_remote_range(evt.pid, begin, evt.size);
-            if got == 0 {
-                eprintln!(
-                    "process_vm_readv failed for dex 0x{begin:x} (pid={}, size={})",
-                    evt.pid, evt.size
-                );
-                return;
-            }
-            if (got as u32) < evt.size {
-                eprintln!(
-                    "[dex-fallback] partial dex 0x{begin:x}: {got}/{} bytes (pid={})",
-                    evt.size, evt.pid
-                );
-                buf.truncate(got);
-            }
-            // Prefer the DEX header's file_size once a valid magic is present, so
-            // the dumped length matches what tools expect even when the event
-            // size was off.
-            let mut out_size = buf.len() as u32;
-            if buf.len() >= DEX_HEADER_SIZE_OFFSET && buf.starts_with(b"dex\n") {
-                if let Some(hdr_size) = le32(&buf, DEX_HEADER_FILE_SIZE_OFFSET) {
-                    if (DEX_HEADER_SIZE..=MAX_DEX_FILE_SIZE).contains(&hdr_size) {
-                        if hdr_size <= buf.len() as u32 {
-                            buf.truncate(hdr_size as usize);
-                            out_size = hdr_size;
+            let mut read = read_remote_range(evt.pid, begin, evt.size);
+            let mut out_size = evt.size;
+            // Trust header sizing only when its whole prefix is readable.
+            if read.range_is_covered(0..DEX_HEADER_FILE_SIZE_OFFSET + 4)
+                && read.bytes.starts_with(b"dex\n")
+            {
+                if let Some(header_size) = le32(&read.bytes, DEX_HEADER_FILE_SIZE_OFFSET) {
+                    if (DEX_HEADER_SIZE..=MAX_DEX_FILE_SIZE).contains(&header_size) {
+                        if header_size as usize <= read.bytes.len() {
+                            read = read.slice(0..header_size as usize);
+                            out_size = header_size;
                         } else {
-                            // Header claims more than we read; try to extend.
-                            let need = hdr_size as usize - buf.len();
-                            let (extra, extra_got) =
-                                read_remote_range(evt.pid, begin + buf.len() as u64, need as u32);
-                            if extra_got >= need {
-                                buf.extend_from_slice(&extra[..need]);
-                                out_size = hdr_size;
-                            }
+                            let old_len = read.bytes.len();
+                            let extra = read_remote_range(
+                                evt.pid,
+                                begin.saturating_add(old_len as u64),
+                                header_size - old_len as u32,
+                            );
+                            read.append(extra);
+                            out_size = header_size;
                         }
                     }
                 }
             }
-            self.pending_dex.write().unwrap().remove(&(evt.pid, begin));
-            self.save_dex(Some(evt.pid), begin, out_size, buf);
+            self.save_dex_read(
+                Some(evt.pid),
+                begin,
+                out_size,
+                Some(evt.failed_offset),
+                read,
+            );
+        }
+
+        fn save_dex_read(
+            &self,
+            pid: Option<u32>,
+            begin: u64,
+            size: u32,
+            failed_offset: Option<u32>,
+            read: MemoryRead,
+        ) {
+            if *self.captures_sealed.lock().unwrap() {
+                return;
+            }
+            if read.is_complete() && read.bytes.len() == size as usize {
+                self.save_dex(pid, begin, size, read);
+            } else if let Some(pid) = pid {
+                self.observe_dex(pid, begin, size);
+                let key = (pid, begin);
+                if self.ambiguous_dex.read().unwrap().contains(&key)
+                    || self.dex_cache.read().unwrap().contains_key(&key)
+                {
+                    return;
+                }
+                if self.should_skip_system(pid, begin, size).is_some() {
+                    return;
+                }
+                self.save_partial_dex(pid, begin, size, failed_offset, read);
+            }
+        }
+
+        fn save_partial_dex(
+            &self,
+            pid: u32,
+            begin: u64,
+            size: u32,
+            failed_offset: Option<u32>,
+            mut read: MemoryRead,
+        ) {
+            read.resize_to(size as usize);
+            let dir = self.output_dir.join("partial");
+            if let Err(err) = fs::create_dir_all(&dir) {
+                eprintln!("[partial] create {} failed: {err}", dir.display());
+                return;
+            }
+            let hash = sha256_hex(&read.bytes);
+            let coverage = read
+                .ranges
+                .iter()
+                .map(|range| format!("{}-{}", range.start, range.end))
+                .collect::<Vec<_>>()
+                .join("_");
+            let coverage_hash = sha256_hex(coverage.as_bytes());
+            let stem = format!("dex_{pid:x}_{begin:x}_{size:x}_{hash}_{coverage_hash}");
+            let data_path = dir.join(format!("{stem}.partial"));
+            let meta_path = dir.join(format!("{stem}.json"));
+            let manifest_existed = meta_path.is_file();
+
+            #[derive(Serialize)]
+            struct PartialManifest {
+                schema_version: u32,
+                pid: u32,
+                begin: String,
+                expected_size: u32,
+                captured_size: usize,
+                failed_offset: Option<u32>,
+                present_ranges: Vec<(usize, usize)>,
+                missing_ranges: Vec<(usize, usize)>,
+                sha256: String,
+            }
+
+            let manifest = PartialManifest {
+                schema_version: 1,
+                pid,
+                begin: format!("0x{begin:x}"),
+                expected_size: size,
+                captured_size: read
+                    .ranges
+                    .iter()
+                    .map(|range| range.end - range.start)
+                    .sum(),
+                failed_offset,
+                present_ranges: read.ranges.iter().map(|r| (r.start, r.end)).collect(),
+                missing_ranges: read
+                    .missing_ranges()
+                    .iter()
+                    .map(|r| (r.start, r.end))
+                    .collect(),
+                sha256: hash,
+            };
+            let manifest_bytes = match serde_json::to_vec_pretty(&manifest) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    eprintln!(
+                        "[partial] serialize manifest for {} failed: {err}",
+                        data_path.display()
+                    );
+                    return;
+                }
+            };
+            if let Err(err) = write_atomically(&data_path, &read.bytes) {
+                eprintln!("[partial] write {} failed: {err}", data_path.display());
+                return;
+            }
+            if let Err(err) = write_atomically(&meta_path, &manifest_bytes) {
+                eprintln!(
+                    "[partial] write manifest {} failed: {err}",
+                    meta_path.display()
+                );
+                if !manifest_existed {
+                    let _ = fs::remove_file(&data_path);
+                }
+                return;
+            }
+            super::emit_jsonl_event(
+                "warning",
+                serde_json::json!({
+                    "message":"incomplete DEX preserved outside the complete-artifact directory",
+                    "path":data_path.display().to_string(),
+                    "manifest":meta_path.display().to_string(),
+                    "kind":"dex-partial"
+                }),
+            );
+            eprintln!(
+                "[partial] preserved incomplete DEX data={} manifest={}",
+                data_path.display(),
+                meta_path.display()
+            );
         }
 
         fn handle_layout_debug_event(&self, data: &[u8]) {
@@ -622,7 +1130,9 @@ mod imp {
                 return;
             }
             match dump_dex_from_code_item(evt.pid, evt.code_item_ptr) {
-                Ok(Some((begin, size, bytes))) => self.save_dex(Some(evt.pid), begin, size, bytes),
+                Ok(Some((begin, size, read))) => {
+                    self.save_dex_read(Some(evt.pid), begin, size, None, read)
+                }
                 Ok(None) => {
                     if self.trace {
                         eprintln!(
@@ -670,8 +1180,8 @@ mod imp {
             if self.native_buffer_scan {
                 match dump_dex_from_native_buffer(evt.pid, evt.addr, evt.size) {
                     Ok(found) => {
-                        for (begin, size, bytes) in found {
-                            self.save_dex(Some(evt.pid), begin, size, bytes);
+                        for (begin, size, read) in found {
+                            self.save_dex_read(Some(evt.pid), begin, size, None, read);
                         }
                     }
                     Err(err) => {
@@ -716,10 +1226,23 @@ mod imp {
             }
             let file_name = dir.join(format!("elf_pid{pid}_{base:x}_{size:x}.so"));
             match fs::write(&file_name, &bytes) {
-                Ok(()) => println!(
-                    "[+] native ELF candidate saved: {} (base=0x{base:x}, size=0x{size:x})",
-                    file_name.display()
-                ),
+                Ok(()) => {
+                    println!(
+                        "[+] native ELF candidate saved: {} (base=0x{base:x}, size=0x{size:x})",
+                        file_name.display()
+                    );
+                    super::emit_jsonl_event(
+                        "artifact",
+                        serde_json::json!({
+                            "kind":"native-elf",
+                            "path":file_name.display().to_string(),
+                            "bytes":size,
+                            "sha256":super::sha256_hex(&bytes),
+                            "validation":"ELF header and program headers",
+                            "success":true
+                        }),
+                    );
+                }
                 Err(err) => eprintln!("failed to write {}: {err}", file_name.display()),
             }
         }
@@ -747,11 +1270,18 @@ mod imp {
                 .retain(|(p, b, _), _| (*p, *b) != (pid, begin));
         }
 
-        fn save_dex(&self, pid: Option<u32>, begin: u64, size: u32, bytes: Vec<u8>) {
+        fn save_dex(&self, pid: Option<u32>, begin: u64, size: u32, read: MemoryRead) {
             let sealed = self.captures_sealed.lock().unwrap();
             if *sealed {
                 return;
             }
+            if read.bytes.len() != size as usize || !read.is_complete() {
+                if let Some(pid) = pid {
+                    self.save_partial_dex(pid, begin, size, None, read);
+                }
+                return;
+            }
+            let bytes = read.bytes;
             if let Some(pid) = pid {
                 if let Some(path) = self.should_skip_system(pid, begin, size) {
                     if self.trace {
@@ -795,6 +1325,7 @@ mod imp {
                 format!("dex_{pid:x}_{begin:x}_{size:x}")
             };
             let file_name = self.output_dir.join(format!("{stem}.dex"));
+            let sha256 = super::sha256_hex(&bytes);
             match fs::write(&file_name, &bytes) {
                 Ok(()) => {
                     self.pending_dex.write().unwrap().remove(&key);
@@ -804,6 +1335,17 @@ mod imp {
                         .retain(|(p, b, _), _| (*p, *b) != key);
                     cache.insert(key, bytes);
                     println!("Dex file saved to {}, size {}", file_name.display(), size);
+                    super::emit_jsonl_event(
+                        "artifact",
+                        serde_json::json!({
+                            "kind":"dex",
+                            "path":file_name.display().to_string(),
+                            "bytes":size,
+                            "sha256":sha256,
+                            "validation":"dex-parser",
+                            "success":true
+                        }),
+                    );
                 }
                 Err(err) => eprintln!("Write dexData failed for {}: {err}", file_name.display()),
             }
@@ -962,8 +1504,8 @@ mod imp {
             match scan_uid_maps(uid, self.trace) {
                 Ok(found) => {
                     let count = found.len();
-                    for (pid, begin, size, bytes) in found {
-                        self.save_dex(Some(pid), begin, size, bytes);
+                    for (pid, begin, size, read) in found {
+                        self.save_dex_read(Some(pid), begin, size, None, read);
                     }
                     count
                 }
@@ -976,9 +1518,9 @@ mod imp {
             }
         }
 
-        fn save_scanned_dexes(&self, pid: Option<u32>, dexes: Vec<(u64, u32, Vec<u8>)>) {
-            for (begin, size, bytes) in dexes {
-                self.save_dex(pid, begin, size, bytes);
+        fn save_scanned_dexes(&self, pid: Option<u32>, dexes: Vec<(u64, u32, MemoryRead)>) {
+            for (begin, size, read) in dexes {
+                self.save_dex_read(pid, begin, size, None, read);
             }
         }
 
@@ -1016,6 +1558,10 @@ mod imp {
         fs::create_dir_all(&config.out).with_context(|| {
             format!("failed to create output directory {}", config.out.display())
         })?;
+        super::emit_jsonl_event(
+            "phase",
+            serde_json::json!({"name":"initialize","status":"started"}),
+        );
 
         let targets =
             art::find_art_offsets(&config.libart, config.execute_offset, config.nterp_offset)
@@ -1080,6 +1626,14 @@ mod imp {
             }
             println!("[+] maps-only mode: no uprobes will be attached");
             install_signal_handlers();
+            super::emit_jsonl_event(
+                "progress",
+                serde_json::json!({"stage":"ready","message":"signal handlers installed"}),
+            );
+            super::emit_jsonl_event(
+                "phase",
+                serde_json::json!({"name":"maps_scan","status":"started"}),
+            );
             let state = DumpState::new(
                 config.out.clone(),
                 config.trace,
@@ -1285,6 +1839,14 @@ mod imp {
         }
 
         install_signal_handlers();
+        super::emit_jsonl_event(
+            "progress",
+            serde_json::json!({"stage":"ready","message":"signal handlers installed"}),
+        );
+        super::emit_jsonl_event(
+            "phase",
+            serde_json::json!({"name":"capture","status":"started"}),
+        );
 
         let state = Arc::new(DumpState::new(
             config.out.clone(),
@@ -1328,6 +1890,14 @@ mod imp {
         )?;
 
         println!("eBPF DexDumper started successfully");
+        super::emit_jsonl_event(
+            "log",
+            serde_json::json!({"level":"info","message":"eBPF DexDumper started successfully"}),
+        );
+        super::emit_jsonl_event(
+            "progress",
+            serde_json::json!({"stage":"capturing","success":true}),
+        );
         while shutdown::keep_running() {
             drain_ring(&mut events, |data| state.handle_dex_event(data));
             drain_ring(&mut method_events, |data| state.handle_method_event(data));
@@ -1356,6 +1926,10 @@ mod imp {
         }
 
         println!("Stopping eBPF DexDumper");
+        super::emit_jsonl_event(
+            "phase",
+            serde_json::json!({"name":"shutdown","status":"started"}),
+        );
         // Detach all uprobes before the post-loop drain so the ring buffers stop
         // growing. Without this, busy ART processes can refill the rings as fast
         // as we drain them, livelocking shutdown.
@@ -1485,33 +2059,67 @@ mod imp {
         None
     }
 
-    /// Reads `len` bytes at `base` from `pid`. Tries one contiguous
-    /// `process_vm_readv`; on a short read it falls back to page-sized reads so
-    /// a single unreadable hole doesn't abandon the whole DEX. Returns the
-    /// buffer (zero-filled where unread) and how many bytes were populated.
-    fn read_remote_range(pid: u32, base: u64, len: u32) -> (Vec<u8>, usize) {
+    fn remote_page_size() -> usize {
+        *super::REMOTE_PAGE_SIZE.get_or_init(|| {
+            let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            usize::try_from(size)
+                .ok()
+                .filter(|size| *size > 0)
+                .unwrap_or(4096)
+        })
+    }
+
+    /// Reads a remote range while preserving the exact byte coverage. A
+    /// successful byte-count total is not sufficient: pages on both sides of
+    /// an unreadable hole must never be concatenated or treated as contiguous.
+    fn read_remote_range(pid: u32, base: u64, len: u32) -> MemoryRead {
         if len == 0 {
-            return (Vec::new(), 0);
+            return MemoryRead::empty();
         }
         if let Ok(buf) = read_remote_mem(pid, base, len) {
             if buf.len() == len as usize {
-                return (buf, len as usize);
+                return MemoryRead::complete(buf);
             }
         }
-        let mut buf = vec![0u8; len as usize];
-        let mut total = 0;
+        let mut result = MemoryRead::zeroed(len as usize);
+        let page_size = remote_page_size();
         let mut off = 0usize;
-        while off < buf.len() {
-            let chunk = DEX_READ_CHUNK.min(buf.len() - off);
-            if let Ok(page) = read_remote_mem(pid, base + off as u64, chunk as u32) {
-                if page.len() == chunk {
-                    buf[off..off + chunk].copy_from_slice(&page);
-                    total += chunk;
+        while off < result.bytes.len() {
+            let remote = base.saturating_add(off as u64);
+            let bytes_to_page_end = page_size - (remote % page_size as u64) as usize;
+            let chunk = bytes_to_page_end.min(result.bytes.len() - off);
+            if let Ok(page) = read_remote_mem(pid, remote, chunk as u32) {
+                let got = page.len().min(chunk);
+                if got > 0 {
+                    result.bytes[off..off + got].copy_from_slice(&page[..got]);
+                    result.record(off..off + got);
                 }
             }
-            off += DEX_READ_CHUNK;
+            off += chunk;
         }
-        (buf, total)
+        result
+    }
+
+    fn find_matches_in_covered_ranges(read: &MemoryRead, needle: &[u8]) -> Vec<usize> {
+        let mut matches = Vec::new();
+        if needle.is_empty() {
+            return matches;
+        }
+        for range in &read.ranges {
+            if range.end.saturating_sub(range.start) < needle.len() {
+                continue;
+            }
+            let mut offset = range.start;
+            while offset + needle.len() <= range.end {
+                let Some(relative) = find_subslice(&read.bytes[offset..range.end], needle) else {
+                    break;
+                };
+                let found = offset + relative;
+                matches.push(found);
+                offset = found + needle.len();
+            }
+        }
+        matches
     }
 
     /// Lists the native modules mapped into `pid`, merging each library's
@@ -1814,7 +2422,7 @@ mod imp {
     fn dump_dex_from_code_item(
         pid: u32,
         code_item_ptr: u64,
-    ) -> Result<Option<(u64, u32, Vec<u8>)>> {
+    ) -> Result<Option<(u64, u32, MemoryRead)>> {
         if code_item_ptr == 0 {
             return Ok(None);
         }
@@ -1824,41 +2432,31 @@ mod imp {
             if !shutdown::keep_running() {
                 return Ok(None);
             }
-            let Ok(page) = read_remote_mem(pid, scan, CODE_ITEM_BACKSCAN_STEP as u32) else {
-                if scan < CODE_ITEM_BACKSCAN_STEP {
-                    break;
-                }
-                scan -= CODE_ITEM_BACKSCAN_STEP;
-                continue;
-            };
-            let mut off = 0usize;
-            while let Some(idx) = find_subslice(&page[off..], b"dex\n") {
-                let begin = scan + (off + idx) as u64;
+            let page = read_remote_range(pid, scan, CODE_ITEM_BACKSCAN_STEP as u32);
+            for page_off in find_matches_in_covered_ranges(&page, b"dex\n") {
+                let begin = scan + page_off as u64;
                 if begin > code_item_ptr {
-                    off += idx + 4;
-                    if off >= page.len() {
-                        break;
-                    }
                     continue;
                 }
-                let page_off = off + idx;
-                let header_in_page = page.get(page_off..page_off + DEX_HEADER_SIZE as usize);
-                let validated = match header_in_page {
-                    Some(header) => validate_dex_header_contains(header, begin, code_item_ptr),
-                    None => read_remote_mem(pid, begin, DEX_HEADER_SIZE)
-                        .ok()
-                        .and_then(|h| validate_dex_header_contains(&h, begin, code_item_ptr)),
-                };
-                if let Some(size) = validated {
-                    let bytes = read_remote_mem(pid, begin, size)
-                        .with_context(|| format!("read dex from 0x{begin:x}, size 0x{size:x}"))?;
-                    if DexParser::new(&bytes).is_ok() {
-                        return Ok(Some((begin, size, bytes)));
-                    }
+                let header_in_page = page
+                    .range_is_covered(page_off..page_off + DEX_HEADER_SIZE as usize)
+                    .then(|| page.slice(page_off..page_off + DEX_HEADER_SIZE as usize));
+                let header = header_in_page
+                    .unwrap_or_else(|| read_remote_range(pid, begin, DEX_HEADER_SIZE));
+                if !header.is_complete() {
+                    continue;
                 }
-                off += idx + 4;
-                if off >= page.len() {
-                    break;
+                let Some(size) = validate_dex_header_contains(&header.bytes, begin, code_item_ptr)
+                else {
+                    continue;
+                };
+                let read = read_remote_range(pid, begin, size);
+                if read.is_complete() {
+                    if DexParser::new(&read.bytes).is_ok() {
+                        return Ok(Some((begin, size, read)));
+                    }
+                } else {
+                    return Ok(Some((begin, size, read)));
                 }
             }
             if scan < CODE_ITEM_BACKSCAN_STEP {
@@ -1873,7 +2471,7 @@ mod imp {
         pid: u32,
         addr: u64,
         size: u64,
-    ) -> Result<Vec<(u64, u32, Vec<u8>)>> {
+    ) -> Result<Vec<(u64, u32, MemoryRead)>> {
         if addr == 0 || size == 0 {
             return Ok(Vec::new());
         }
@@ -1882,13 +2480,13 @@ mod imp {
             .context("native buffer address overflow")?;
         let mut found = Vec::new();
 
-        if let Ok(header) = read_remote_mem(pid, addr, DEX_HEADER_SIZE) {
-            if let Some(file_size) = validate_dex_header(&header) {
+        let header = read_remote_range(pid, addr, DEX_HEADER_SIZE);
+        if header.is_complete() {
+            if let Some(file_size) = validate_dex_header(&header.bytes) {
                 if addr + file_size as u64 <= end {
-                    let bytes = read_remote_mem(pid, addr, file_size)
-                        .with_context(|| format!("read native dex from 0x{addr:x}"))?;
-                    if DexParser::new(&bytes).is_ok() {
-                        found.push((addr, file_size, bytes));
+                    let read = read_remote_range(pid, addr, file_size);
+                    if !read.is_complete() || DexParser::new(&read.bytes).is_ok() {
+                        found.push((addr, file_size, read));
                         return Ok(found);
                     }
                 }
@@ -1903,39 +2501,34 @@ mod imp {
         pid: u32,
         start: u64,
         end: u64,
-        found: &mut Vec<(u64, u32, Vec<u8>)>,
+        found: &mut Vec<(u64, u32, MemoryRead)>,
     ) {
         let mut pos = start;
-        while pos + DEX_HEADER_SIZE as u64 <= end {
+        while pos.saturating_add(DEX_HEADER_SIZE as u64) <= end {
             if !shutdown::keep_running() {
                 return;
             }
             let remaining = end.saturating_sub(pos);
             let read_len = remaining.min(NATIVE_BUFFER_SCAN_STEP) as u32;
-            let Ok(page) = read_remote_mem(pid, pos, read_len) else {
-                pos = pos.saturating_add(NATIVE_BUFFER_SCAN_STEP);
-                continue;
-            };
-            let mut off = 0usize;
-            while let Some(idx) = find_subslice(&page[off..], b"dex\n") {
-                let begin = pos + (off + idx) as u64;
-                if begin + DEX_HEADER_SIZE as u64 > end {
-                    break;
+            let page = read_remote_range(pid, pos, read_len);
+            for offset in find_matches_in_covered_ranges(&page, b"dex\n") {
+                let begin = pos + offset as u64;
+                if begin.saturating_add(DEX_HEADER_SIZE as u64) > end {
+                    continue;
                 }
-                if let Ok(header) = read_remote_mem(pid, begin, DEX_HEADER_SIZE) {
-                    if let Some(size) = validate_dex_header(&header) {
-                        if begin + size as u64 <= end {
-                            if let Ok(bytes) = read_remote_mem(pid, begin, size) {
-                                if DexParser::new(&bytes).is_ok() {
-                                    found.push((begin, size, bytes));
-                                }
-                            }
-                        }
-                    }
+                let header = read_remote_range(pid, begin, DEX_HEADER_SIZE);
+                if !header.is_complete() {
+                    continue;
                 }
-                off += idx + 4;
-                if off >= page.len() {
-                    break;
+                let Some(size) = validate_dex_header(&header.bytes) else {
+                    continue;
+                };
+                if begin.saturating_add(size as u64) > end {
+                    continue;
+                }
+                let read = read_remote_range(pid, begin, size);
+                if !read.is_complete() || DexParser::new(&read.bytes).is_ok() {
+                    found.push((begin, size, read));
                 }
             }
             pos = pos.saturating_add(NATIVE_BUFFER_SCAN_STEP);
@@ -2094,7 +2687,7 @@ mod imp {
         Some(file_size)
     }
 
-    fn scan_uid_maps(uid: u32, trace: bool) -> Result<Vec<(u32, u64, u32, Vec<u8>)>> {
+    fn scan_uid_maps(uid: u32, trace: bool) -> Result<Vec<(u32, u64, u32, MemoryRead)>> {
         let mut found = Vec::new();
         for pid in pids_for_uid(uid)? {
             if !keep_running() {
@@ -2104,7 +2697,7 @@ mod imp {
                 Ok(dexes) => found.extend(
                     dexes
                         .into_iter()
-                        .map(|(begin, size, bytes)| (pid, begin, size, bytes)),
+                        .map(|(begin, size, read)| (pid, begin, size, read)),
                 ),
                 Err(err) => {
                     if trace {
@@ -2144,7 +2737,7 @@ mod imp {
             == Some(uid)
     }
 
-    fn scan_process_maps(pid: u32) -> Result<Vec<(u64, u32, Vec<u8>)>> {
+    fn scan_process_maps(pid: u32) -> Result<Vec<(u64, u32, MemoryRead)>> {
         let maps = fs::read_to_string(format!("/proc/{pid}/maps"))
             .with_context(|| format!("read /proc/{pid}/maps"))?;
         let regions: Vec<_> = maps.lines().filter_map(parse_readable_map_region).collect();
@@ -2226,40 +2819,33 @@ mod imp {
         start: u64,
         scan_end: u64,
         readable_end: u64,
-        found: &mut Vec<(u64, u32, Vec<u8>)>,
+        found: &mut Vec<(u64, u32, MemoryRead)>,
     ) {
         let mut pos = start;
         while pos < scan_end {
             if !keep_running() {
                 return;
             }
-            let chunk = CODE_ITEM_BACKSCAN_STEP.min(scan_end - pos);
-            let Ok(page) = read_remote_mem(pid, pos, chunk as u32) else {
-                pos = pos.saturating_add(CODE_ITEM_BACKSCAN_STEP);
-                continue;
-            };
-            let mut off = 0usize;
-            while let Some(idx) = find_subslice(&page[off..], b"dex\n") {
-                let begin = pos + (off + idx) as u64;
-                if begin + DEX_HEADER_SIZE as u64 > readable_end {
-                    break;
+            let chunk = CODE_ITEM_BACKSCAN_STEP.min(scan_end - pos) as u32;
+            let page = read_remote_range(pid, pos, chunk);
+            for offset in find_matches_in_covered_ranges(&page, b"dex\n") {
+                let begin = pos + offset as u64;
+                if begin.saturating_add(DEX_HEADER_SIZE as u64) > readable_end {
+                    continue;
                 }
-                let (header, header_got) = read_remote_range(pid, begin, DEX_HEADER_SIZE);
-                if header_got == DEX_HEADER_SIZE as usize {
-                    if let Some(size) = validate_dex_header(&header) {
-                        if begin + size as u64 <= readable_end {
-                            let (bytes, got) = read_remote_range(pid, begin, size);
-                            if got == size as usize {
-                                if DexParser::new(&bytes).is_ok() {
-                                    found.push((begin, size, bytes));
-                                }
-                            }
-                        }
-                    }
+                let header = read_remote_range(pid, begin, DEX_HEADER_SIZE);
+                if !header.is_complete() {
+                    continue;
                 }
-                off += idx + 4;
-                if off >= page.len() {
-                    break;
+                let Some(size) = validate_dex_header(&header.bytes) else {
+                    continue;
+                };
+                if begin.saturating_add(size as u64) > readable_end {
+                    continue;
+                }
+                let read = read_remote_range(pid, begin, size);
+                if !read.is_complete() || DexParser::new(&read.bytes).is_ok() {
+                    found.push((begin, size, read));
                 }
             }
             pos = pos.saturating_add(CODE_ITEM_BACKSCAN_STEP);
@@ -2352,6 +2938,42 @@ mod imp {
             bytes
         }
 
+        #[test]
+        fn incomplete_read_is_written_only_as_partial_with_manifest() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = DumpState::new(dir.path().into(), false, false, false);
+            let read = MemoryRead::new((0u8..12).collect(), vec![0..4, 8..12]);
+            state.save_dex_read(Some(101), 0x1000, 12, Some(4), read);
+
+            assert!(!dir.path().join("dex_65_1000_c.dex").exists());
+            assert!(state.dex_cache.read().unwrap().is_empty());
+            let partial_dir = dir.path().join("partial");
+            let mut entries = fs::read_dir(&partial_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>();
+            entries.sort();
+            assert_eq!(entries.len(), 2);
+            let data_path = entries
+                .iter()
+                .find(|path| path.extension().is_some_and(|ext| ext == "partial"))
+                .unwrap();
+            let manifest_path = entries
+                .iter()
+                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .unwrap();
+            let bytes = fs::read(data_path).unwrap();
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
+            assert_eq!(manifest["expected_size"], 12);
+            assert_eq!(
+                manifest["present_ranges"],
+                serde_json::json!([[0, 4], [8, 12]])
+            );
+            assert_eq!(manifest["missing_ranges"], serde_json::json!([[4, 8]]));
+            assert_eq!(manifest["sha256"], super::super::sha256_hex(&bytes));
+        }
+
         fn method_event(pid: u32) -> Vec<u8> {
             let mut bytes = vec![0; METHOD_EVENT_HEADER_SIZE + 2];
             bytes[..8].copy_from_slice(&0x1000u64.to_le_bytes());
@@ -2379,7 +3001,12 @@ mod imp {
             let state = DumpState::new(dir.path().into(), false, false, false);
             // Identical contents must still retain both process identities.
             for pid in [101, 202] {
-                state.save_dex(Some(pid), 0x1000, DEX_HEADER_SIZE, test_dex(1));
+                state.save_dex(
+                    Some(pid),
+                    0x1000,
+                    DEX_HEADER_SIZE,
+                    MemoryRead::complete(test_dex(1)),
+                );
                 state.handle_method_event(&method_event(pid));
             }
             assert_eq!(state.dex_cache.read().unwrap().len(), 2);
@@ -2414,9 +3041,19 @@ mod imp {
         fn changed_content_quarantines_bytecode_without_overwriting_original() {
             let dir = tempfile::tempdir().unwrap();
             let state = DumpState::new(dir.path().into(), false, false, false);
-            state.save_dex(Some(101), 0x1000, DEX_HEADER_SIZE, test_dex(1));
+            state.save_dex(
+                Some(101),
+                0x1000,
+                DEX_HEADER_SIZE,
+                MemoryRead::complete(test_dex(1)),
+            );
             state.handle_method_event(&method_event(101));
-            state.save_dex(Some(101), 0x1000, DEX_HEADER_SIZE, test_dex(2));
+            state.save_dex(
+                Some(101),
+                0x1000,
+                DEX_HEADER_SIZE,
+                MemoryRead::complete(test_dex(2)),
+            );
             state.handle_method_event(&method_event(101));
             state.flush_json().unwrap();
             assert!(state.ambiguous_dex.read().unwrap().contains(&(101, 0x1000)));

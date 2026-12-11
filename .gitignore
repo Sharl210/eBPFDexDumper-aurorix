@@ -5,3 +5,7 @@ __pycache__/
 *.py[cod]
 so/
 .claude
+
+# Runner binary is produced by CI from the core crate; never commit it.
+android-app/assets/eBPFDexDumper
+android-app/assets/eBPFDexDumper.sha256

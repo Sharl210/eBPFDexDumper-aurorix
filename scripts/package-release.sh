@@ -4,7 +4,7 @@ set -euo pipefail
 project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dist_dir="${project_dir}/dist"
 binary_name="eBPFDexDumper"
-artifact_name="eBPFDexDumper_android_arm64"
+artifact_name="eBPFDexDumper-aurorix-${VERSION:-dev}-arm64"
 
 cd "${project_dir}"
 rm -rf "${dist_dir}"

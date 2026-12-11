@@ -1,18 +1,22 @@
 use anyhow::{Context, Result};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use ebpf_dex_dumper_rs::{art, dump, fix, platform, so, so_fix};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use ebpf_dex_dumper_aurorix::{art, dump, fix, platform, so, so_fix};
 use serde::Serialize;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "eBPFDexDumper",
-    about = "Android eBPF DEX dumper",
+    about = "Aurorix Android eBPF DEX dumper and repair toolkit",
     version,
-    after_help = "Project GitHub: https://github.com/chinleez/eBPFDexDumper-rs",
+    after_help = "Project: https://github.com/Sharl210/eBPFDexDumper-aurorix",
     disable_help_subcommand = true
 )]
 struct Cli {
+    /// Emit newline-delimited JSON events on stdout for supervisor/UI integration.
+    #[arg(long, global = true)]
+    jsonl: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -65,17 +69,9 @@ struct DumpArgs {
     #[arg(short, long)]
     trace: bool,
 
-    /// Remove /data/app/.../oat folders of target app(s) before dumping.
-    #[arg(short = 'c', long, default_value_t = true)]
-    clean_oat: bool,
-
     /// Automatically fix DEX files after dumping.
     #[arg(short = 'f', long, default_value_t = true)]
     auto_fix: bool,
-
-    /// Disable automatic oat cleaning.
-    #[arg(long)]
-    no_clean_oat: bool,
 
     /// Disable automatic DEX fixing.
     #[arg(long)]
@@ -288,13 +284,57 @@ struct OffsetsJson {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
-        None => {
-            Cli::command().print_help()?;
-            println!();
-            Ok(())
+    let matches = Cli::command()
+        .arg_required_else_help(true)
+        .try_get_matches_from(std::env::args_os())?;
+    let cli = Cli::from_arg_matches(&matches)?;
+    let command = cli.command.as_ref().map(command_name).unwrap_or("help");
+    if jsonl {
+        dump::configure_jsonl_stdout()?;
+        dump::emit_jsonl_event("run_started", serde_json::json!({"command": command}));
+        dump::emit_jsonl_event(
+            "phase",
+            serde_json::json!({"name":command,"status":"started"}),
+        );
+        dump::emit_jsonl_event(
+            "log",
+            serde_json::json!({"level":"info","message":format!("Starting {command}")}),
+        );
+    }
+    let result = dispatch(cli);
+    if jsonl {
+        if let Err(err) = &result {
+            dump::emit_jsonl_event("error", serde_json::json!({"message": format!("{err:#}")}));
         }
+        dump::emit_jsonl_event(
+            "phase",
+            serde_json::json!({
+                "name": command,
+                "status": if result.is_ok() { "completed" } else { "failed" }
+            }),
+        );
+        dump::emit_jsonl_event(
+            "run_finished",
+            serde_json::json!({"success": result.is_ok()}),
+        );
+    }
+    result
+}
+
+fn command_name(command: &Command) -> &'static str {
+    match command {
+        Command::Dump(_) => "dump",
+        Command::Fix(_) => "fix",
+        Command::DumpSo(_) => "dumpso",
+        Command::FixSo(_) => "fixso",
+        Command::Repair(_) => "repair",
+        Command::Offsets(_) => "offsets",
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<()> {
+    match cli.command {
+        None => Ok(()),
         Some(Command::Fix(args)) => fix::fix_dex_directory_with(
             &args.dir,
             fix::FixOptions {
@@ -407,7 +447,6 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Dump(args)) => {
-            let clean_oat = args.clean_oat && !args.no_clean_oat;
             let auto_fix = args.auto_fix && !args.no_auto_fix;
             let uid = match (args.uid, args.name.as_deref()) {
                 (Some(uid), _) if uid != 0 => uid,
@@ -418,14 +457,6 @@ fn main() -> Result<()> {
                 }
                 _ => anyhow::bail!("either --uid or --name must be provided"),
             };
-
-            if clean_oat {
-                if let Some(pkg) = args.name.as_deref() {
-                    platform::remove_oat_dirs_for_package(pkg);
-                } else {
-                    platform::remove_oat_dirs_by_uid(uid);
-                }
-            }
 
             let subdir = if let Some(pkg) = args.name.as_deref() {
                 platform::sanitize_path_component(pkg)

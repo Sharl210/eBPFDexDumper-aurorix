@@ -1,71 +1,23 @@
-# eBPFDexDumper-rs
+# eBPFDexDumper Aurorix
 
-[![Release](https://github.com/chinleez/eBPFDexDumper-rs/actions/workflows/release.yml/badge.svg)](https://github.com/chinleez/eBPFDexDumper-rs/actions/workflows/release.yml)
-[![Downloads](https://img.shields.io/github/downloads/chinleez/eBPFDexDumper-rs/total)](https://github.com/chinleez/eBPFDexDumper-rs/releases)
-[![Latest Release](https://img.shields.io/github/v/release/chinleez/eBPFDexDumper-rs)](https://github.com/chinleez/eBPFDexDumper-rs/releases/latest)
+Rust Android ARM64 eBPF DEX capture/repair toolkit. The CLI/UI runner is a Rust `cdylib` Android NativeActivity, using egui. The APK is built and signed only by GitHub Actions.
 
-[中文](../README.md) | English
+## APK delivery
 
-Capture real DEX files from rooted Android ARM64 devices, restore executed method bytecode into dumped files. Also supports native .so memory dumps and JNI name recovery.
+No local APK build is used. Pull requests and pushes to `main` run checks, Rust tests, BPF/ARM64 builds and APK signing/verification in GitHub Actions, then upload the APK artifact. A `v*` tag publishes `eBPFDexDumper-aurorix-<version>-arm64.apk` and its SHA-256 file.
 
-## Quick start
+The release keystore and password are committed to this public repository because a fixed public signing identity was explicitly requested. Anyone can create an APK signed with that same certificate; the certificate proves continuity only, not publisher authenticity. Verify the Actions run, certificate fingerprint and SHA-256 before installing.
 
-```bash
-# Build Android ARM64 binary
-sh build_android.sh
+## Device state
 
-# Push to device and run
-adb push target/aarch64-linux-android/release/eBPFDexDumper /data/local/tmp/
-adb shell su -c '/data/local/tmp/eBPFDexDumper dump -n com.example.app -o /data/local/tmp/dex_out'
-```
+Android ARM64 with BPF ring-buffer/uprobe support and existing root access is required. The app does not change SELinux policy/enforcing state, mounts, root-hide settings, modules or system partitions. It does not delete target OAT files or app data. If policy denies an attach/read, the tool reports the original error and stops that path rather than changing device policy.
 
-The default `full` mode auto-repairs DEX on exit into `repair/`. The standalone `fix` command still writes its combined output into `final/`.
+## Integrity
 
-## Data integrity
+DEX chunks are merged by byte coverage, not maximum offset. Overlap conflicts, invalid ranges and address reuse are detected. Short `process_vm_readv` reads retain per-range coverage; a gap cannot be called a complete file. Raw, repaired and partial data are kept separately; partial data is excluded from automatic repair. Rebuilt code items cannot restore uncaptured try/catch tables or debug information, and the limitation is reported.
 
-- New captures use `dex_<pid>_<begin>_<size>.dex`, with hexadecimal fields. Offline repair also accepts the older `dex_<begin>_<size>.dex` names.
-- Capture caches isolate processes. Conflicting sizes or contents at the same process/address disable bytecode association for that address; later complete snapshots retain content-hash filenames instead of overwriting the first capture. Use a fresh output directory for each session.
-- BPF deduplication includes DEX header features or CodeItem address/length. This is not complete mapping lifecycle tracking: in-place changes with unchanged identities can still be missed.
-- Repair relocates live code_items/class_data, updates map counts/offsets, and clears retired sections and the old map for ART zero-padding requirements. Existing exception tails are preserved. Synthesized methods still lack original exception/debug metadata and use inferred register windows.
-- Output checks cover header/index bounds, live-item/map consistency, exception-tail bounds, SHA-1 and Adler-32. They are not a complete DEX or ART bytecode verifier.
-- Invalid maps, structural failures, invalid capture records and output failures cause a nonzero `repair` status. Successful files are counted separately and written atomically; original inputs remain intact. Deduplication compares both DEX content and capture records, never size alone.
-- Normal shutdown detaches probes and drains all event queues, including JNI, before writing symbols. A second stop signal can interrupt draining and leave records incomplete.
+## Lineage and acknowledgements
 
-## Validation and compatibility
+The core is based on **Praise / chinleez/eBPFDexDumper-rs**, licensed GPL-3.0-or-later. The **LLeavesG/eBPFDexDumper** project inspired independent regression requirements for chunk completeness, page reads and DEX/ELF validation; its unlicensed source files are not copied. UI visual structure was inspired by an Android native UI example supplied by the user; its code, branding, package identity, business logic and signing materials are not included.
 
-Android 15 / API 35 ARM64 emulator testing with a local two-process fixture covered process isolation, shutdown draining, repair error status, and actual ART loading/execution. Testing used `lifecycle --no-clean-oat --no-maps-scan`, not `full` mode.
-
-Automatic JNI `RegisterNatives` discovery selected an incorrect offset on this emulator. A successful attachment does not prove event capture. Use `--register-natives-offset` only with an offset verified against the current `libart.so`; offsets are not portable across builds.
-
-See the [validation record and retest procedure](DEFENSIVE_VALIDATION.md) (Chinese) and [contributor guide](../CONTRIBUTING.md).
-
-## Subcommands
-
-| Command | Purpose |
-|---------|---------|
-| `dump` | Capture DEX + method bytecode |
-| `fix` | Restore bytecode into DEX |
-| `repair` | Fix header/format/missing code_items |
-| `dumpso` | Capture native .so from memory |
-| `fixso` | Repair .so segment offsets |
-| `offsets` | Inspect ART layout |
-
-## Probe modes
-
-| Mode | Probes | Performance |
-|------|--------|-------------|
-| `full` (default) | Interpreter + lifecycle + libc | UI lag |
-| `lifecycle` | Lifecycle only | No impact |
-| `maps-only` | No uprobes | No impact |
-
-## Project skill
-
-One-click run:
-
-```bash
-./skills/android-dex-dump/scripts/run_dump.sh /path/to/app.apk
-```
-
-## License
-
-GPL-3.0-or-later
+See `THIRD_PARTY_NOTICES.md` and `LICENSE`.

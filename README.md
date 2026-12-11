@@ -1,72 +1,51 @@
-# eBPFDexDumper-rs
+# eBPFDexDumper Aurorix
 
-[![Release](https://github.com/chinleez/eBPFDexDumper-rs/actions/workflows/release.yml/badge.svg)](https://github.com/chinleez/eBPFDexDumper-rs/actions/workflows/release.yml)
-[![Downloads](https://img.shields.io/github/downloads/chinleez/eBPFDexDumper-rs/total)](https://github.com/chinleez/eBPFDexDumper-rs/releases)
-[![Latest Release](https://img.shields.io/github/v/release/chinleez/eBPFDexDumper-rs)](https://github.com/chinleez/eBPFDexDumper-rs/releases/latest)
+以 Rust 编写的 Android ARM64 eBPF DEX 采集、恢复与分析工具。核心沿用 [chinleez/eBPFDexDumper-rs](https://github.com/chinleez/eBPFDexDumper-rs) 的 GPL-3.0-or-later 实现；NativeActivity UI 用 Rust/egui 实现。
 
-[English](docs/README_EN.md) | 中文
+## 本地验证与 APK 交付
 
-从已 root 的 Android ARM64 设备上抓取 DEX 文件，并回填执行过的方法字节码。也支持 native .so dump 和 JNI 动态注册名恢复。
+本地只运行源码检查、Rust 单测和格式检查。**APK 不在本地编译或签名**，唯一的 APK 构建、签名、验证和 Release 上传路径是 GitHub Actions：
 
-## 快速开始
+1. Pull request 与 `main` 提交：Actions 运行 `cargo fmt --check`、Rust 测试、旧标识扫描、ARM64 核心构建与 Android APK 构建/签名/验证，并上传 APK artifact。
+2. 推送 `v*` tag：同一 CI gate 全部通过后，Release workflow 上传 `eBPFDexDumper-aurorix-<version>-arm64.apk` 和 SHA-256。
+3. GitHub Actions 的 signer 从仓库固定 keystore 读取签名身份；所有 release 的证书 SHA-256 必须相同。
 
-```bash
-# 构建 Android ARM64 二进制
-sh build_android.sh
+公开仓库为满足固定签名的要求，会包含 `signing/release.keystore` 和公开口令。任何人都可生成该证书签名的包，因此它用于稳定更新身份和可重复构建，**不证明 APK 来自可信发布者**。首次安装前仍应检查 Release 的 Actions 来源、证书指纹和 SHA-256。
 
-# 推到设备并运行
-adb push target/aarch64-linux-android/release/eBPFDexDumper /data/local/tmp/
-adb shell su -c '/data/local/tmp/eBPFDexDumper dump -n com.example.app -o /data/local/tmp/dex_out'
-```
+## UI
 
-默认 `full` 模式，退出时自动修复 DEX，输出在 `repair/` 目录；单独运行 `fix` 的汇总输出仍在 `final/`。
+Android 界面由 Rust NativeActivity 和 egui 绘制，参考深色底色、蓝紫强调色、渐变头部、圆角卡片与底部标签布局。应用包名为 `com.aurorix.ebpfdexdumper`。UI 目前展示采集参数、运行日志、结果状态和环境保护说明。
+
+## 设备状态与环境保护
+
+- 目标平台：Android ARM64，内核需支持 BPF ring buffer 与 uprobes；目标进程读取和 attach 需要设备已有 root 能力。
+- 工具不运行 `setenforce`、`mount`/remount、`chcon`/`restorecon`，不修改 SELinux policy、root hide/denylist、KernelSU/Magisk 模块或系统分区。
+- 工具不删除目标应用 OAT、应用数据或系统文件。旧上游的 OAT 删除入口已移除。
+- uprobe/eBPF 仅在一次采集任务期间建立；收到停止信号时先 detach，再排空事件队列并结束。策略拒绝 attach 时报告原错误，不调整系统策略重试。
+- 设备集成测试需记录运行前后的 SELinux、root 隐藏配置、模块和挂载状态。当前版本未完成真机集成验证时，Release 文案不会宣称真机脱壳已验证。
+
+## 环境约束
+
+设备安全硬性边界写在 [docs/ENVIRONMENT_SAFETY.md](docs/ENVIRONMENT_SAFETY.md)：不修改 SELinux、不挂载、不改 root 隐藏配置、不删除 OAT 或应用数据。CI 用 `scripts/check-env-safety.sh` 静态拦截这些动作。
 
 ## 数据完整性
 
-- 新抓取文件使用 `dex_<pid>_<begin>_<size>.dex`，字段均为十六进制；离线修复兼容旧的 `dex_<begin>_<size>.dex`。
-- 采集缓存按进程隔离。观察到同一进程、同一地址的大小或内容冲突后，该地址的字节码关联会被停用；后续完整快照以带内容哈希的文件名保留，不覆盖首次快照。建议每次抓取使用新的输出目录。
-- BPF 缓存同时考虑 DEX 头特征或 CodeItem 地址/长度。这是地址复用的防御措施，不是完整的映射生命周期跟踪；地址、头特征和 CodeItem 标识均未变化的原地改写仍可能漏采。
-- `repair` 重定位所有活动的 code_item/class_data 时同步更新 map 条目，清零已废弃的原区段和旧 map，满足 ART 对区段间零填充的要求；已有方法完整的异常处理尾部保持不变。仅凭捕获指令重建的方法仍缺少原始异常表和调试信息，寄存器窗口也依赖推断。
-- 修复结果执行头/索引表边界、活动 code_item/class_data 与 map 的一致性、异常尾部边界、SHA-1 和 Adler-32 检查。这不等同于完整 DEX 验证或 ART 字节码语义验证。
-- map 不可读、结构检查失败、捕获记录无效或输出失败会使 `repair` 返回非零状态；成功文件单独计数并原子替换输出，原始输入保留。缺少捕获的方法仍会单独报告。
-- 去重只跳过 DEX 内容与配套捕获记录均相同的输入，不按大小合并，也不删除原文件。
-- 正常停止时先卸载探针，再排空包括 JNI 在内的事件队列，最后写出符号文件；再次发送停止信号可中止排空，届时不保证记录完整。
+DEX 分块按实际覆盖区间合并。乱序块、重复块、重叠内容冲突、越界范围和地址复用均单独校验。页级 `process_vm_readv` 回退会保留实际成功读取的区间；中间缺页不能通过“成功字节总数”冒充完整文件。完整原始 DEX、修复 DEX 与 partial 诊断文件分开保存，partial 不进入自动 repair。
 
-## 验证与兼容性
+`repair` 在 DEX 结构验证通过后才输出修复结果。只从执行采样重建的方法无法恢复原始 try/catch 表和 debug info，产物会以诊断信息说明这些字段的局限。
 
-已在 Android 15 / API 35 ARM64 本地 root 模拟器上，用自建双进程 APK 验证进程隔离、退出队列排空、修复失败状态，以及修复 DEX 的 ART 加载和执行。验证使用 `lifecycle --no-clean-oat --no-maps-scan`，不代表 `full` 模式或所有 ART 版本均已验证。
+## 使用与源码构建
 
-该模拟器的 JNI `RegisterNatives` 自动定位存在偏移不准确的问题；探针挂载成功不等于事件已捕获。可通过 `--register-natives-offset` 指定针对当前 `libart.so` 核实的偏移，不要跨系统版本复用偏移值。
+命令行工具支持 `dump`、`fix`、`repair`、`dump-so`、`fix-so` 和 `offsets`。ARM64 runner 由 Actions 构建为 APK 内部 runner；不需要在宿主机或目标设备上安装另一个 dumper。
 
-详细结果、边界和复测步骤见[防御性修复验证](docs/DEFENSIVE_VALIDATION.md)；构建环境见[贡献指南](CONTRIBUTING.md)。
+完整命令参数、安装流程、JSONL runner 协议和输出结构见 `docs/`。
 
-## 子命令
+## 来源与致谢
 
-| 命令 | 用途 |
-|------|------|
-| `dump` | 抓取 DEX + 方法字节码 |
-| `fix` | 回填字节码到 DEX |
-| `repair` | 修复头/格式/缺失 code_item |
-| `dumpso` | 抓取 native .so |
-| `fixso` | 修复 .so 段偏移 |
-| `offsets` | 检查 ART 布局 |
-
-## 探针模式
-
-| 模式 | 探针 | 性能影响 |
-|------|------|---------|
-| `full`（默认） | 解释器 + 生命周期 + libc | 有卡顿 |
-| `lifecycle` | 仅生命周期 | 无影响 |
-| `maps-only` | 无 uprobe | 无影响 |
-
-## 项目 Skill
-
-一键运行：
-
-```bash
-./skills/android-dex-dump/scripts/run_dump.sh /path/to/app.apk
-```
+- 感谢 **Praise / chinleez** 及贡献者维护 `eBPFDexDumper-rs`，其 GPL-3.0-or-later 源码构成项目核心基线；具体条款与版权声明见 `LICENSE`、`THIRD_PARTY_NOTICES.md`。
+- 感谢 **LLeavesG** 及贡献者在原始 Go 项目和后续 DEX 分块、页级内存读取、DEX/ELF 校验改进上的工作。本仓库只依据这些公开问题与行为独立实现相应测试，没有复制该仓库未授权的源文件。
+- UI 设计参考来自用户此前提供的 Android 原生界面布局示例，不包含该项目的业务、包名、品牌、文件或签名资产。
 
 ## 许可证
 
-GPL-3.0-or-later
+GPL-3.0-or-later。第三方依赖各自许可证见 `THIRD_PARTY_NOTICES.md`。

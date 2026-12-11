@@ -42,5 +42,5 @@ else
     echo "       (or NDK_HOME), or set CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER" >&2
     exit 1
   fi
-  "${cargo_bin}" build --target aarch64-linux-android --release
+  "${cargo_bin}" build --target aarch64-linux-android --release --bin eBPFDexDumper-Aurorix
 fi
