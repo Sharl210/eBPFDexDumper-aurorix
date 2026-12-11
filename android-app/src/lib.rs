@@ -427,7 +427,7 @@ mod android {
             .collect::<Vec<_>>()
             .join(" ");
         format!(
-            "set -u\n{quoted} &\nchild=$!\n(while IFS= read -r control; do case \"$control\" in stop) kill -TERM \"$child\" 2>/dev/null || true ;; esac; done) &\nreader=$!\ntrap 'kill -TERM \"$child\" 2>/dev/null || true' HUP INT TERM\nwait \"$child\"\nstatus=$?\nkill \"$reader\" 2>/dev/null || true\nwait \"$reader\" 2>/dev/null || true\nexit $status\n"
+            "set -u\n{quoted} &\nchild=$!\n(while IFS= read -r control; do case \"$control\" in stop) kill -TERM \"$child\" 2>/dev/null || true ;; esac; done; kill -TERM \"$child\" 2>/dev/null || true) &\nreader=$!\ntrap 'kill -TERM \"$child\" 2>/dev/null || true' HUP INT TERM\nwait \"$child\"\nstatus=$?\nkill \"$reader\" 2>/dev/null || true\nwait \"$reader\" 2>/dev/null || true\nexit $status\n"
         )
     }
 

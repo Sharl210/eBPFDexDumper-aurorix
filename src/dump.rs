@@ -306,6 +306,7 @@ impl MemoryRead {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(bytes: Vec<u8>, ranges: Vec<std::ops::Range<usize>>) -> Self {
         let mut read = Self {
             bytes,
@@ -335,6 +336,7 @@ impl MemoryRead {
                 .any(|r| r.start <= wanted.start && r.end >= wanted.end)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn contiguous_prefix_len(&self) -> usize {
         self.ranges
             .first()
@@ -2945,8 +2947,10 @@ mod imp {
             // A capture smaller than a DEX header is quarantined as an invalid
             // identity, so use a realistic length for the coverage assertion.
             let size = 0x80u32;
-            let read =
-                MemoryRead::new((0u8..size as usize).collect(), vec![0..4, 8..size as usize]);
+            let read = MemoryRead::new(
+                (0..size as usize).map(|value| value as u8).collect(),
+                vec![0..4, 8..size as usize],
+            );
             state.save_dex_read(Some(101), 0x1000, size, Some(4), read);
 
             assert!(!dir.path().join("dex_65_1000_80.dex").exists());
