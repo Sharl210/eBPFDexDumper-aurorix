@@ -66,11 +66,26 @@ impl ProtocolEvent {
             .or_else(|| self.stage.clone())
             .or_else(|| self.path.clone())
             .unwrap_or_else(|| match self.event.as_str() {
-                "run_started" => "Runner started".into(),
-                "run_finished" => "Runner finished".into(),
-                "artifact" => "Artifact recorded".into(),
-                event => event.replace('_', " "),
+                "run_started" => "runner 已启动".into(),
+                "run_finished" => "runner 已结束".into(),
+                "artifact" => "已记录产物".into(),
+                event => event_label(event).into(),
             })
+    }
+}
+
+#[cfg(target_os = "android")]
+fn event_label(event: &str) -> &'static str {
+    match event {
+        "run_started" => "开始运行",
+        "run_finished" => "运行结束",
+        "progress" => "进度",
+        "log" => "日志",
+        "artifact" => "产物",
+        "warning" => "警告",
+        "error" => "错误",
+        "phase" => "阶段",
+        _ => "事件",
     }
 }
 
@@ -243,15 +258,15 @@ mod android {
             let control = child
                 .stdin
                 .take()
-                .ok_or_else(|| "Runner control channel is unavailable".to_owned())?;
+                .ok_or_else(|| "无法访问 runner 控制通道".to_owned())?;
             let stdout = child
                 .stdout
                 .take()
-                .ok_or_else(|| "Runner event stream is unavailable".to_owned())?;
+                .ok_or_else(|| "无法访问 runner 事件流".to_owned())?;
             let stderr = child
                 .stderr
                 .take()
-                .ok_or_else(|| "Runner diagnostic stream is unavailable".to_owned())?;
+                .ok_or_else(|| "无法访问 runner 诊断流".to_owned())?;
             let (sender, messages) = mpsc::channel();
             spawn_reader(stdout, sender.clone(), true);
             spawn_reader(stderr, sender, false);
@@ -321,8 +336,7 @@ mod android {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         if line.len() > MAX_EVENT_BYTES {
-                            let warning =
-                                "Runner emitted an oversized event; it was dropped.".to_owned();
+                            let warning = "runner 事件超出大小上限，已丢弃。".to_owned();
                             let _ = sender.send(ProcessMessage::Stderr(warning));
                             continue;
                         }
@@ -450,7 +464,7 @@ mod android {
             let output = app
                 .internal_data_path()
                 .map(|path| path.join("dumps").display().to_string())
-                .unwrap_or_else(|| "App-private dumps".into());
+                .unwrap_or_else(|| "应用私有目录 / dumps".into());
             Self {
                 app,
                 tab: 0,
@@ -458,8 +472,8 @@ mod android {
                 output,
                 mode: 0,
                 trace: false,
-                status: "Ready".into(),
-                logs: vec!["Connect a package name to begin a capture.".into()],
+                status: "空闲".into(),
+                logs: vec!["输入目标应用包名后开始采集。".into()],
                 artifacts: Vec::new(),
                 runner: None,
                 stop_requested: false,
@@ -470,25 +484,25 @@ mod android {
         fn start_run(&mut self) {
             let package = self.package.trim().to_owned();
             if !is_valid_package_name(&package) {
-                self.status = "Check package name".into();
-                self.push_log("Enter a valid Android package name.");
+                self.status = "包名格式有误".into();
+                self.push_log("请输入完整的 Android 包名，例如 com.example.app。");
                 return;
             }
             let output = PathBuf::from(self.output.trim());
             if output.as_os_str().is_empty() {
-                self.status = "Choose an output folder".into();
+                self.status = "请选择输出目录".into();
                 return;
             }
             let mode = ["full", "lifecycle", "maps-only"][self.mode];
-            self.status = "Starting runner".into();
-            self.push_log("Preparing the verified runner…");
+            self.status = "正在启动".into();
+            self.push_log("正在准备校验过的 runner…");
             match RunnerSession::spawn(&self.app, &package, &output, self.trace, mode) {
                 Ok(runner) => {
                     self.runner = Some(runner);
                     self.stop_requested = false;
                 }
                 Err(error) => {
-                    self.status = "Runner unavailable".into();
+                    self.status = "runner 不可用".into();
                     self.push_log(&error);
                 }
             }
@@ -498,13 +512,13 @@ mod android {
             if let Some(runner) = &mut self.runner {
                 if !runner.ready {
                     self.stop_requested = true;
-                    self.status = "Waiting for safe stop point".into();
+                    self.status = "等待安全停止点".into();
                     return;
                 }
                 match runner.request_stop() {
                     Ok(()) => {
-                        self.status = "Stopping".into();
-                        self.push_log("Stop requested; finishing and draining current events.");
+                        self.status = "正在停止".into();
+                        self.push_log("已请求停止，正在收尾并排空当前事件。");
                     }
                     Err(error) => self.push_log(&error),
                 }
@@ -544,15 +558,15 @@ mod android {
             if let Some(status) = status {
                 let success = status.success();
                 self.status = if success {
-                    "Completed"
+                    "已完成"
                 } else {
-                    "Runner stopped"
+                    "runner 已退出"
                 }
                 .into();
                 self.push_log(if success {
-                    "Runner exited successfully."
+                    "runner 正常退出。"
                 } else {
-                    "Runner exited with an error."
+                    "runner 异常退出，日志里有原始错误。"
                 });
                 self.runner.take();
             }
@@ -563,24 +577,24 @@ mod android {
                 if let Some(runner) = &mut self.runner {
                     runner.ready = true;
                 }
-                self.status = "Capturing".into();
-                self.push_log("Capture is ready.");
+                self.status = "采集中".into();
+                self.push_log("探针已就绪，开始采集。");
                 if self.stop_requested {
                     self.request_stop();
                 }
                 return;
             }
             if event.event == "run_started" {
-                self.status = "Capturing".into();
+                self.status = "采集中".into();
             }
             if event.event == "run_finished" {
                 if let Some(runner) = &mut self.runner {
                     runner.run_finished = true;
                 }
                 self.status = if event.success == Some(false) {
-                    "Finished with errors"
+                    "完成但有错误"
                 } else {
-                    "Finishing"
+                    "正在收尾"
                 }
                 .into();
             }
@@ -592,18 +606,15 @@ mod android {
                         .and_then(|name| name.to_str())
                         .unwrap_or(&path)
                         .to_owned(),
-                    kind: event.kind.clone().unwrap_or_else(|| "capture".into()),
+                    kind: event.kind.clone().unwrap_or_else(|| "采集产物".into()),
                     bytes: event.bytes,
                     sha256: event.sha256.clone(),
-                    validation: event
-                        .validation
-                        .clone()
-                        .unwrap_or_else(|| "Recorded".into()),
+                    validation: event.validation.clone().unwrap_or_else(|| "已记录".into()),
                 });
             }
             self.push_log(&format!(
                 "{} · {}",
-                event.event.replace('_', " "),
+                event_label(&event.event),
                 event.display_text()
             ));
         }
@@ -626,8 +637,12 @@ mod android {
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Capture workspace").size(19.0).strong());
-                        ui.label(RichText::new("Android · ARM64").size(12.0).color(muted));
+                        ui.label(RichText::new("目标应用").size(19.0).strong());
+                        ui.label(
+                            RichText::new("Android · ARM64 · eBPF")
+                                .size(12.0)
+                                .color(muted),
+                        );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let color = if self.runner.is_some() {
@@ -639,40 +654,34 @@ mod android {
                     });
                 });
                 ui.add_space(15.0);
-                ui.label(
-                    RichText::new("TARGET PACKAGE")
-                        .size(10.0)
-                        .strong()
-                        .color(muted),
-                );
+                ui.label(RichText::new("包名").size(11.0).strong().color(muted));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.package)
                         .hint_text("com.example.application"),
                 );
                 ui.add_space(12.0);
-                ui.label(
-                    RichText::new("PROBE PROFILE")
-                        .size(10.0)
-                        .strong()
-                        .color(muted),
-                );
+                ui.label(RichText::new("探针模式").size(11.0).strong().color(muted));
                 egui::ComboBox::from_id_salt("probe-profile")
-                    .selected_text(["Full capture", "Lifecycle", "Maps only"][self.mode])
+                    .selected_text(["完整采集", "仅生命周期", "仅内存扫描"][self.mode])
                     .width(ui.available_width())
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.mode, 0, "Full capture");
-                        ui.selectable_value(&mut self.mode, 1, "Lifecycle");
-                        ui.selectable_value(&mut self.mode, 2, "Maps only");
+                        ui.selectable_value(
+                            &mut self.mode,
+                            0,
+                            "完整采集（解释器 + 生命周期 + libc）",
+                        );
+                        ui.selectable_value(&mut self.mode, 1, "仅生命周期（DEX 装载）");
+                        ui.selectable_value(&mut self.mode, 2, "仅内存扫描（不挂 uprobe）");
                     });
-                ui.checkbox(&mut self.trace, "Include method trace");
+                ui.checkbox(&mut self.trace, "记录方法追踪");
                 ui.add_space(12.0);
                 if self.runner.is_some() {
                     let ready = self.runner.as_ref().is_some_and(|runner| runner.ready);
                     let button = egui::Button::new(
                         RichText::new(if ready {
-                            "Stop capture"
+                            "停止采集"
                         } else {
-                            "Preparing…"
+                            "正在准备…"
                         })
                         .strong(),
                     )
@@ -684,7 +693,8 @@ mod android {
                     .add_sized(
                         [ui.available_width(), 46.0],
                         egui::Button::new(
-                            RichText::new("Start capture")
+                            RichText::new("开始采集")
+                                .size(16.0)
                                 .strong()
                                 .color(Color32::WHITE),
                         )
@@ -699,35 +709,35 @@ mod android {
             ui.horizontal_wrapped(|ui| {
                 metric(
                     ui,
-                    "EVENTS",
+                    "事件",
                     &self.event_count.to_string(),
                     Color32::from_rgb(103, 151, 255),
                 );
                 metric(
                     ui,
-                    "ARTIFACTS",
+                    "产物",
                     &self.artifacts.len().to_string(),
                     Color32::from_rgb(72, 219, 174),
                 );
                 metric(
                     ui,
-                    "PROFILE",
-                    ["FULL", "LIFE", "MAPS"][self.mode],
+                    "模式",
+                    ["完整", "生命", "扫描"][self.mode],
                     Color32::from_rgb(192, 152, 255),
                 );
             });
             ui.add_space(12.0);
             card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Activity").size(15.0).strong());
+                    ui.label(RichText::new("运行日志").size(15.0).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(if self.runner.is_some() {
-                                "LIVE"
+                                "进行中"
                             } else {
-                                "READY"
+                                "待机"
                             })
-                            .size(9.0)
+                            .size(10.0)
                             .strong()
                             .color(muted),
                         );
@@ -735,7 +745,7 @@ mod android {
                 });
                 ui.add_space(8.0);
                 if self.logs.is_empty() {
-                    ui.label(RichText::new("Events will appear here.").color(muted));
+                    ui.label(RichText::new("事件会显示在这里。").color(muted));
                 } else {
                     egui::ScrollArea::vertical()
                         .max_height(210.0)
@@ -752,23 +762,26 @@ mod android {
                         });
                 }
             });
+            ui.add_space(10.0);
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new("采集只读取目标进程内存；不改 SELinux、不挂载、不清理 OAT。")
+                        .size(11.0)
+                        .color(muted),
+                );
+            });
         }
 
         fn results(&mut self, ui: &mut egui::Ui) {
+            let muted = Color32::from_rgb(146, 160, 184);
             ui.add_space(12.0);
-            ui.heading("Results");
-            ui.label(
-                RichText::new("Capture artifacts from the current workspace.")
-                    .color(Color32::from_rgb(146, 160, 184)),
-            );
+            ui.heading("采集结果");
+            ui.label(RichText::new("当前工作区已记录的产物。").color(muted));
             ui.add_space(10.0);
             if self.artifacts.is_empty() {
                 card(ui, |ui| {
-                    ui.label(RichText::new("No artifacts yet").strong());
-                    ui.label(
-                        RichText::new("Completed outputs will appear here.")
-                            .color(Color32::from_rgb(146, 160, 184)),
-                    );
+                    ui.label(RichText::new("还没有产物").strong());
+                    ui.label(RichText::new("完成的输出会出现在这里。").color(muted));
                 });
             }
             for artifact in &self.artifacts {
@@ -777,15 +790,11 @@ mod android {
                         ui.label(RichText::new("▰").color(Color32::from_rgb(93, 134, 255)));
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&artifact.name).strong());
-                            ui.label(
-                                RichText::new(&artifact.kind)
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(146, 160, 184)),
-                            );
+                            ui.label(RichText::new(&artifact.kind).size(11.0).color(muted));
                         });
                     });
                     if let Some(bytes) = artifact.bytes {
-                        ui.label(format!("{bytes} bytes · {}", artifact.validation));
+                        ui.label(format!("{bytes} 字节 · {}", artifact.validation));
                     } else {
                         ui.label(&artifact.validation);
                     }
@@ -798,21 +807,28 @@ mod android {
         }
 
         fn settings(&mut self, ui: &mut egui::Ui) {
+            let muted = Color32::from_rgb(146, 160, 184);
             ui.add_space(12.0);
-            ui.heading("Settings");
+            ui.heading("设置");
             ui.add_space(10.0);
             card(ui, |ui| {
-                ui.label(RichText::new("Output folder").strong());
+                ui.label(RichText::new("输出目录").strong());
                 ui.add(egui::TextEdit::singleline(&mut self.output));
                 ui.add_space(8.0);
-                ui.label(RichText::new("Probe profile").strong());
-                ui.label("Full, lifecycle, or maps-only probes.");
+                ui.label(RichText::new("探针模式").strong());
+                ui.label(RichText::new("完整采集 / 仅生命周期 / 仅内存扫描三档。").color(muted));
             });
             ui.add_space(10.0);
             card(ui, |ui| {
-                ui.label(RichText::new("Runner integrity").strong());
-                ui.label("The bundled runner is copied to app-private storage and SHA-256 checked before it starts.");
-                ui.label("Capture results remain in the selected output folder. The temporary runner is removed when its process exits.");
+                ui.label(RichText::new("runner 完整性").strong());
+                ui.label("随包二进制先复制到应用私有目录，校验 SHA-256 后才启动。");
+                ui.label("采集结果保留在所选输出目录；临时 runner 在进程退出后删除。");
+            });
+            ui.add_space(10.0);
+            card(ui, |ui| {
+                ui.label(RichText::new("环境").strong());
+                ui.label("不修改 SELinux、不挂载、不改 root 隐藏配置、不删除目标 OAT。");
+                ui.label("停止时只向自己的子进程发送 SIGTERM，先卸载探针再排空事件。");
             });
         }
     }
@@ -860,15 +876,22 @@ mod android {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("eBPF DEX Dumper")
-                                .font(FontId::proportional(18.0))
-                                .strong(),
-                        );
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("eBPFDexDumper")
+                                    .font(FontId::proportional(18.0))
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new("Android · ARM64 · eBPF 脱壳")
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(146, 160, 184)),
+                            );
+                        });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new("AURORIX")
-                                    .size(9.0)
+                                    .size(10.0)
                                     .strong()
                                     .color(Color32::from_rgb(144, 165, 255)),
                             );
@@ -883,12 +906,11 @@ mod android {
                 )
                 .show(ctx, |ui| {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        for (index, title) in ["Overview", "Results", "Settings"].iter().enumerate()
-                        {
+                        for (index, title) in ["仪表盘", "结果", "设置"].iter().enumerate() {
                             if ui
                                 .selectable_label(
                                     self.tab == index,
-                                    RichText::new(*title).size(13.0),
+                                    RichText::new(*title).size(13.5),
                                 )
                                 .clicked()
                             {

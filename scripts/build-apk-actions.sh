@@ -59,7 +59,7 @@ if [[ ${#apk_candidates[@]} -eq 0 ]]; then
   exit 1
 fi
 APK="$(ls -t "${apk_candidates[@]}" | head -1)"
-EXPECTED_APK="eBPFDexDumper-aurorix-1.0.0-arm64.apk"
+EXPECTED_APK="eBPFDexDumper-aurorix-1.0.1-arm64.apk"
 if [[ "$(basename "$APK")" != "$EXPECTED_APK" ]]; then
   echo "unexpected cargo-apk artifact name: $(basename "$APK") (expected $EXPECTED_APK)" >&2
   exit 1

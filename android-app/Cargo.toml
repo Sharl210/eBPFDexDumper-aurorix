@@ -1,6 +1,6 @@
 [package]
 name = "ebpfdexdumper-aurorix-android"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 publish = false
 
@@ -25,7 +25,7 @@ android-activity = "0.6"
 [package.metadata.android]
 package = "com.aurorix.ebpfdexdumper"
 label = "eBPFDexDumper Aurorix"
-apk_name = "eBPFDexDumper-aurorix-1.0.0-arm64"
+apk_name = "eBPFDexDumper-aurorix-1.0.1-arm64"
 build_targets = ["aarch64-linux-android"]
 assets = "assets"
 
