@@ -120,6 +120,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         fixSwitch.isChecked = true
+        // Native coverage is a read-only scan of memory the target already
+        // mapped, so it is on unless the user turns it off.
+        elfSwitch.isChecked = true
         statusText.text = getString(R.string.status_ready)
         renderOutputPath()
 

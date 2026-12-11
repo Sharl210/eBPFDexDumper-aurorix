@@ -1703,6 +1703,38 @@ mod imp {
             }
         }
 
+        /// Reads anonymous executable mappings of one process and saves any ELF.
+        ///
+        /// This is the file-less half of native coverage: code a packer builds
+        /// with mmap never appears in `/proc/<pid>/maps` with a path, and never
+        /// triggers a probe unless it runs. A plain read of those VMAs finds it
+        /// without executing anything in the target.
+        fn scan_anonymous_exec(&self, pid: u32) {
+            if !self.native_elf_scan {
+                return;
+            }
+            for region in anonymous_exec_regions(pid) {
+                if !keep_running() {
+                    return;
+                }
+                let size = region.end.saturating_sub(region.start);
+                if size < ELF64_HEADER_SIZE as u64 {
+                    continue;
+                }
+                match dump_native_elf_from_event(pid, region.start, size) {
+                    Ok(Some((base, elf_size, bytes))) => {
+                        self.save_native_elf(pid, base, elf_size, bytes)
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if self.trace {
+                            eprintln!("[scan] anonymous exec read failed: {err:#}");
+                        }
+                    }
+                }
+            }
+        }
+
         fn save_scanned_dexes(&self, pid: Option<u32>, dexes: Vec<(u64, u32, MemoryRead)>) {
             for (begin, size, read) in dexes {
                 self.save_dex_read(pid, begin, size, None, read);
@@ -1712,28 +1744,80 @@ mod imp {
         fn spawn_maps_scan(self: &Arc<Self>, uid: u32, pid: Option<u32>) -> thread::JoinHandle<()> {
             let state = Arc::clone(self);
             thread::spawn(move || match pid {
-                Some(pid) => match scan_process_maps(pid) {
-                    Ok(dexes) => state.save_scanned_dexes(Some(pid), dexes),
-                    Err(err) => {
-                        if state.trace {
-                            eprintln!("maps scan failed for pid {pid}: {err:#}");
+                Some(pid) => {
+                    // Same reasoning as the uid path: keep sampling while the run
+                    // is live, because the target keeps publishing DEX mappings.
+                    let mut round = 0u32;
+                    while shutdown::keep_running() {
+                        match scan_process_maps(pid) {
+                            Ok(dexes) => state.save_scanned_dexes(Some(pid), dexes),
+                            Err(err) => {
+                                if state.trace {
+                                    eprintln!("maps scan failed for pid {pid}: {err:#}");
+                                }
+                                break;
+                            }
+                        }
+                        round += 1;
+                        let wait = if round <= 10 { 2 } else { 5 };
+                        for _ in 0..wait * 4 {
+                            if !shutdown::keep_running() {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(250));
                         }
                     }
-                },
+                    if let Ok(dexes) = scan_process_maps(pid) {
+                        state.save_scanned_dexes(Some(pid), dexes);
+                    }
+                }
                 None => {
-                    // When dumping by package/UID the process often starts
-                    // after probes are attached. A single eager scan races
-                    // that cold start and can observe only the shell before
-                    // secondary DEX mappings appear. Rescan through a short
-                    // startup window; content hashes make repeats cheap to
-                    // discard at save time.
-                    for _ in 0..8 {
-                        if !shutdown::keep_running() {
-                            break;
+                    // Keep scanning for the whole run, not just the startup
+                    // window. A packer decrypts lazily: each screen the user
+                    // opens can publish new DEX mappings, so a scan that stops
+                    // after a few seconds misses everything loaded later.
+                    //
+                    // The interval starts short (the cold-start burst is the
+                    // densest) and relaxes to a steady cadence; content hashes
+                    // make repeated scans cheap to discard at save time.
+                    let mut round = 0u32;
+                    let mut scanned_pids: std::collections::HashSet<u32> =
+                        std::collections::HashSet::new();
+                    while shutdown::keep_running() {
+                        let before = state.scan_uid_maps_once(uid);
+                        // Multi-process apps (and packers that decrypt in a
+                        // helper process) publish DEX mappings under their own
+                        // pid. Scan each newly seen pid once so those files are
+                        // not missed just because the main process was scanned.
+                        if let Ok(pids) = pids_for_uid(uid) {
+                            for pid in pids {
+                                if scanned_pids.insert(pid) {
+                                    if state.trace {
+                                        println!("[scan] new process pid {pid}");
+                                    }
+                                    if let Ok(dexes) = scan_process_maps(pid) {
+                                        state.save_scanned_dexes(Some(pid), dexes);
+                                    }
+                                    state.scan_anonymous_exec(pid);
+                                }
+                            }
                         }
-                        state.scan_uid_maps_once(uid);
-                        thread::sleep(Duration::from_secs(2));
+                        round += 1;
+                        let wait = if round <= 10 { 2 } else { 5 };
+                        if state.trace && before > 0 {
+                            println!("[scan] round {round}: {before} region(s)");
+                        }
+                        // Sleep in short slices so a stop request is honoured fast.
+                        for _ in 0..wait * 4 {
+                            if !shutdown::keep_running() {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(250));
+                        }
                     }
+                    // One last pass after the stop request, to pick up files that
+                    // appeared between the previous scan and shutdown.
+                    state.scan_uid_maps_once(uid);
                 }
             })
         }
@@ -3135,6 +3219,41 @@ mod imp {
             start: u64::from_str_radix(start, 16).ok()?,
             end: u64::from_str_radix(end, 16).ok()?,
         })
+    }
+
+    /// Collects anonymous executable mappings for one process.
+    ///
+    /// Packers often build code pages with mmap/mprotect and never link them to
+    /// a file, so they have no path in `/proc/<pid>/maps`. Scanning those VMAs
+    /// directly finds them without waiting for an mmap probe event and without
+    /// touching the target app: it is a read of memory the process already
+    /// mapped.
+    fn anonymous_exec_regions(pid: u32) -> Vec<MapRegion> {
+        let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
+            return Vec::new();
+        };
+        maps.lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let range = parts.next()?;
+                let perms = parts.next()?;
+                // Executable and anonymous: no pathname component follows the
+                // inode column for these.
+                if !perms.starts_with('r') || !perms.contains('x') {
+                    return None;
+                }
+                let inode = parts.nth(2)?;
+                if inode != "0" {
+                    return None;
+                }
+                let (start, end) = range.split_once('-')?;
+                Some(MapRegion {
+                    start: u64::from_str_radix(start, 16).ok()?,
+                    end: u64::from_str_radix(end, 16).ok()?,
+                })
+            })
+            .take(64)
+            .collect()
     }
 
     fn parse_maps_entry(line: &str) -> Option<MapsEntry> {
