@@ -169,7 +169,9 @@ fn enumerate_with_env(
         if info.is_null() {
             continue;
         }
-        let package_name = string_field(env, &info, "packageName")?;
+        let Some(package_name) = string_field(env, &info, "packageName") else {
+            continue;
+        };
         if package_name.is_empty() {
             continue;
         }
@@ -184,19 +186,19 @@ fn enumerate_with_env(
             .ok()
             .and_then(|value| value.i().ok())
             .unwrap_or(0);
-        // ApplicationInfo.applicationInfo is the ApplicationInfo itself on modern
-        // Android; the label lives on PackageInfo.applicationInfo, which is what
-        // the list above already holds.
+        // `getInstalledPackages` returns PackageInfo, whose label lives on its
+        // `applicationInfo` field. Passing the PackageInfo itself would hand ART a
+        // mismatched receiver and crash inside GetObjectClass.
         let label = env
-            .call_method(
-                &manager,
-                jni_str!("getApplicationLabel"),
-                jni_sig!((info: android.content.pm.ApplicationInfo) -> java.lang.CharSequence),
-                &[JValue::Object(&info)],
+            .get_field(
+                &info,
+                jni_str!("applicationInfo"),
+                jni_sig!(android.content.pm.ApplicationInfo),
             )
             .ok()
             .and_then(|value| value.l().ok())
-            .and_then(|label| string_of_object(env, &label))
+            .filter(|application| !application.is_null())
+            .and_then(|application| resolve_label(env, &manager, &application))
             .filter(|label| !label.trim().is_empty())
             .unwrap_or_else(|| package_name.clone());
         apps.push(InstalledApp {
@@ -215,23 +217,36 @@ fn jint_of(value: i32) -> JValue<'static> {
     JValue::Int(value)
 }
 
-fn string_field(env: &mut Env, object: &JObject, name: &str) -> Result<String, String> {
-    let value = env
-        .get_field(object, JNIString::from(name), jni_sig!(java.lang.String))
-        .map_err(|error| format!("读取字段 {name} 失败：{error}"))?;
-    let value = value
+/// Resolves the display label for one `ApplicationInfo`.
+///
+/// `PackageManager.getApplicationLabel` returns a `CharSequence`, not a String,
+/// so the value is converted through `toString` after a null check: a null
+/// receiver must never reach ART.
+fn resolve_label(env: &mut Env, manager: &JObject, application: &JObject) -> Option<String> {
+    let label = env
+        .call_method(
+            manager,
+            jni_str!("getApplicationLabel"),
+            jni_sig!((info: android.content.pm.ApplicationInfo) -> java.lang.CharSequence),
+            &[JValue::Object(application)],
+        )
+        .ok()?
         .l()
-        .map_err(|error| format!("字段 {name} 类型异常：{error}"))?;
-    Ok(string_of_object(env, &value).unwrap_or_default())
+        .ok()?;
+    if label.is_null() {
+        return None;
+    }
+    char_sequence_to_string(env, &label)
 }
 
-fn string_of_object(env: &mut Env, object: &JObject) -> Option<String> {
-    if object.is_null() {
+/// Converts a non-null `CharSequence` to a Rust string via `toString`.
+fn char_sequence_to_string(env: &mut Env, sequence: &JObject) -> Option<String> {
+    if sequence.is_null() {
         return None;
     }
     let text = env
         .call_method(
-            object,
+            sequence,
             jni_str!("toString"),
             jni_sig!(() -> java.lang.String),
             &[],
@@ -239,11 +254,33 @@ fn string_of_object(env: &mut Env, object: &JObject) -> Option<String> {
         .ok()?
         .l()
         .ok()?;
-    if text.is_null() {
+    string_of_object(env, &text)
+}
+
+/// Reads a `Ljava/lang/String;` field and converts it.
+///
+/// Returns the owned Rust string; a null field yields `None` instead of an empty
+/// string, so callers can distinguish "absent" from "empty".
+fn string_field(env: &mut Env, object: &JObject, name: &str) -> Option<String> {
+    let value = env
+        .get_field(object, JNIString::from(name), jni_sig!(java.lang.String))
+        .ok()?
+        .l()
+        .ok()?;
+    string_of_object(env, &value)
+}
+
+/// Converts a reference already known to be a `java.lang.String`.
+///
+/// No method is called on the reference, so a null or non-String value can never
+/// reach ART as a bogus receiver. `try_to_string` reads the string contents
+/// directly through GetStringUTFChars.
+fn string_of_object(env: &mut Env, object: &JObject) -> Option<String> {
+    if object.is_null() {
         return None;
     }
-    // SAFETY: the method signature above declares a `java.lang.String` return,
-    // so the reference is known to be a String instance.
-    let text = unsafe { env.as_cast_unchecked::<JString>(&text) };
+    // SAFETY: every caller passes the result of a `Ljava/lang/String;` field read
+    // or a verified String-returning call, so the reference is a String instance.
+    let text = unsafe { env.as_cast_unchecked::<JString>(object) };
     text.try_to_string(env).ok()
 }
