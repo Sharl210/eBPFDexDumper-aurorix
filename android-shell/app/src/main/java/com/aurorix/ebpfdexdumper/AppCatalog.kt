@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Process
 import android.os.UserHandle
 import android.os.UserManager
+import java.util.concurrent.TimeUnit
 
 /**
  * One installed package *instance*, as shown in the target picker.
@@ -58,6 +59,35 @@ object AppCatalog {
         for (user in profiles(context)) {
             collectForUser(context, user, includeSystem, rows)
         }
+        return sortRows(rows, includeSystem)
+    }
+
+    /**
+     * Loads the owner profile only.
+     *
+     * The picker shows this list immediately and appends clones once the
+     * privileged query returns, so the screen is never empty while `su` runs.
+     */
+    fun loadOwner(context: Context, includeSystem: Boolean): List<InstalledApp> {
+        val rows = LinkedHashMap<String, InstalledApp>()
+        collectForUser(context, Process.myUserHandle(), includeSystem, rows)
+        return sortRows(rows, includeSystem)
+    }
+
+    /** Loads cloned profiles only; used to append after the owner list is shown. */
+    fun loadClones(context: Context, includeSystem: Boolean): List<InstalledApp> {
+        val rows = LinkedHashMap<String, InstalledApp>()
+        for (user in profiles(context)) {
+            if (user == Process.myUserHandle()) continue
+            collectForUser(context, user, includeSystem, rows)
+        }
+        return sortRows(rows, includeSystem)
+    }
+
+    private fun sortRows(
+        rows: LinkedHashMap<String, InstalledApp>,
+        includeSystem: Boolean,
+    ): List<InstalledApp> {
         val filtered = rows.values.filter { includeSystem || !it.isSystem }
         return filtered.sortedWith(
             compareBy<InstalledApp> { it.isSystem }
@@ -122,14 +152,14 @@ object AppCatalog {
             return
         }
         val userId = userIdOf(user)
-        for ((pkg, uid) in queryPackagesAsRoot(userId)) {
-            if (!includeSystem && isSystemPackage(pkg)) continue
+        for ((pkg, uid, system) in queryPackagesAsRoot(userId)) {
+            if (!includeSystem && system) continue
             val entry = InstalledApp(
                 packageName = pkg,
                 label = labelForClone(pkg),
                 versionName = null,
                 uid = uid,
-                isSystem = isSystemPackage(pkg),
+                isSystem = system,
                 userId = userId,
                 isClone = true,
             )
@@ -137,32 +167,41 @@ object AppCatalog {
         }
     }
 
-    /** Reads `pm list packages -U --user N` through su. Returns (package, uid). */
-    private fun queryPackagesAsRoot(userId: Int): List<Pair<String, Int>> {
+    /**
+     * Reads another profile's packages through a single `su` invocation.
+     *
+     * One `su` call costs hundreds of milliseconds, so probing each package
+     * separately made the picker take tens of seconds. `pm list packages -f -U`
+     * returns both the APK path and the UID in one pass, which is enough to
+     * classify system packages (path under /system, /apex or /product) without a
+     * second call per package.
+     *
+     * Returns (package, uid, isSystem).
+     */
+    private fun queryPackagesAsRoot(userId: Int): List<Triple<String, Int, Boolean>> {
         val output = runCatching {
             val process = ProcessBuilder(
-                "su", "-c", "pm list packages -U --user $userId"
+                "su", "-c", "pm list packages -f -U --user $userId"
             ).redirectErrorStream(true).start()
             val text = process.inputStream.bufferedReader().use { it.readText() }
-            process.waitFor()
+            process.waitFor(8, TimeUnit.SECONDS)
             text
         }.getOrDefault("")
-        val rows = ArrayList<Pair<String, Int>>()
+        val rows = ArrayList<Triple<String, Int, Boolean>>()
         for (line in output.lineSequence()) {
-            val pkg = line.substringAfter("package:", "").substringBefore(" uid:").trim()
-            val uid = line.substringAfter("uid:", "").trim().toIntOrNull()
-            if (pkg.isNotEmpty() && uid != null) rows += pkg to uid
+            val body = line.removePrefix("package:")
+            val path = body.substringBefore("=", "")
+            val pkg = body.substringAfter("=", "").substringBefore(" uid:").trim()
+            val uid = body.substringAfter("uid:", "").trim().toIntOrNull() ?: continue
+            if (pkg.isEmpty()) continue
+            val system = path.startsWith("/system/") ||
+                path.startsWith("/apex/") ||
+                path.startsWith("/product/") ||
+                path.startsWith("/vendor/")
+            rows += Triple(pkg, uid, system)
         }
         return rows
     }
-
-    /** System packages share the 10000..10999 app range differently; ask pm. */
-    private fun isSystemPackage(packageName: String): Boolean = runCatching {
-        val process = ProcessBuilder("su", "-c", "pm path $packageName").redirectErrorStream(true).start()
-        val path = process.inputStream.bufferedReader().use { it.readText() }
-        process.waitFor()
-        path.contains("/system/") || path.contains("/apex/") || path.contains("/product/")
-    }.getOrDefault(false)
 
     private fun labelForClone(packageName: String): String = packageName
 

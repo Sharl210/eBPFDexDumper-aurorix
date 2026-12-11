@@ -79,6 +79,11 @@
     <string name="copy_path">复制路径</string>
     <string name="rescan">重新扫描</string>
 
+    <string name="battery_title">让它在后台活下来</string>
+    <string name="battery_desc">采集可能要跑几分钟，屏幕一关系统就可能把它冻结。点下面的按钮，在系统弹窗里选「允许」，本应用就不会被当作耗电大户限制。之后还可以在「设置 → 电池 → 应用耗电管理」里把它设为「不限制」。</string>
+    <string name="battery_action">去设置后台运行</string>
+    <string name="battery_settings_missing">没有找到电池设置页面，请手动到系统设置里允许本应用后台运行。</string>
+
     <string name="device_title">现在的设备</string>
     <string name="device_safe">这个工具不会修改系统的安全策略，不挂载分区，也不删除应用的原始文件。</string>
 

@@ -21,6 +21,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
+import androidx.activity.enableEdgeToEdge
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -87,7 +88,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Edge-to-edge is the platform default on Android 15+, but the content
+        // must stay clear of the status bar. Padding the root by the system bar
+        // insets keeps the bar visible and reserves its space instead of letting
+        // it overlap the first card.
+        enableEdgeToEdge()
         setContentView(R.layout.activity_main)
+        findViewById<View>(R.id.rootContainer).reserveSystemBars()
 
         val toolbar: Toolbar = findViewById(R.id.toolbar)
         setSupportActionBar(toolbar)
@@ -109,6 +116,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.targetRow).setOnClickListener { pickTarget.launch(Intent(this, AppPickerActivity::class.java)) }
         findViewById<Button>(R.id.rootCheckButton).setOnClickListener { checkRoot() }
         findViewById<Button>(R.id.pickPathButton).setOnClickListener { pickOutputPath() }
+        findViewById<Button>(R.id.batteryButton).setOnClickListener { requestBatteryExemption() }
         startButton.setOnClickListener { if (running) stopRun() else startRun() }
         findViewById<Button>(R.id.detailsButton).setOnClickListener {
             val packageName = selected?.packageName
@@ -330,6 +338,29 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+    }
+
+    /**
+     * Opens the system screens that decide whether a run survives the background.
+     *
+     * OEM power managers freeze or kill long-running processes unless the app is
+     * exempted. There is no single API that grants this, so the app sends the
+     * user to the two settings that matter and explains what to pick. Ignoring
+     * the request is harmless: the capture simply gets likelier to be interrupted.
+     */
+    private fun requestBatteryExemption() {
+        val power = getSystemService(android.os.PowerManager::class.java)
+        if (power?.isIgnoringBatteryOptimizations(packageName) == true) {
+            appendLog("系统已经允许本应用在后台继续运行。")
+            return
+        }
+        val direct = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+            .setData(Uri.parse("package:$packageName"))
+        val ok = runCatching { startActivity(direct) }.isSuccess
+        if (!ok) {
+            runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                .onFailure { toast(getString(R.string.battery_settings_missing)) }
+        }
     }
 
     private fun requestOverlay() {

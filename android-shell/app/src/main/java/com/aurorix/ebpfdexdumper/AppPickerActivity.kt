@@ -13,6 +13,7 @@ import android.widget.ListView
 import android.widget.ProgressBar
 import androidx.appcompat.widget.SwitchCompat
 import android.widget.TextView
+import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 
@@ -29,7 +30,10 @@ class AppPickerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         setContentView(R.layout.activity_app_picker)
+
+        findViewById<View>(R.id.rootContainer).reserveSystemBars()
 
         val toolbar: Toolbar = findViewById(R.id.toolbar)
         setSupportActionBar(toolbar)
@@ -73,14 +77,32 @@ class AppPickerActivity : AppCompatActivity() {
         load()
     }
 
+    /**
+     * Loads the owner profile first and appends clones when they arrive.
+     *
+     * The owner list comes from PackageManager and returns in milliseconds, so
+     * the screen fills immediately. Clones need a privileged `pm` call, which is
+     * slower; showing them only after that call is what keeps the picker from
+     * looking frozen.
+     */
     private fun load() {
         progress.visibility = View.VISIBLE
         empty.visibility = View.GONE
-        list.adapter = null
+        val wanted = includeSystem
         Thread {
-            val apps = runCatching { AppCatalog.load(this, includeSystem) }.getOrDefault(emptyList())
+            val owner = runCatching { AppCatalog.loadOwner(this, wanted) }.getOrDefault(emptyList())
             runOnUiThread {
-                all = apps
+                all = owner
+                render()
+            }
+            val clones = runCatching { AppCatalog.loadClones(this, wanted) }.getOrDefault(emptyList())
+            runOnUiThread {
+                all = (owner + clones).sortedWith(
+                    compareBy<InstalledApp> { it.isSystem }
+                        .thenBy { it.label.lowercase() }
+                        .thenBy { it.packageName }
+                        .thenBy { it.uid }
+                )
                 progress.visibility = View.GONE
                 render()
             }
