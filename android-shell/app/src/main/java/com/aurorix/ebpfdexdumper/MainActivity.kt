@@ -1,6 +1,7 @@
 package com.aurorix.ebpfdexdumper
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -546,10 +547,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    override fun onDestroy() {
-        runCatching { unregisterReceiver(overlayStopReceiver) }
-        super.onDestroy()
-    }
 
     private fun stopRun() {
         statusText.text = getString(R.string.status_stopping)
@@ -604,6 +601,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(overlayStopReceiver) }
         if (running) {
             runCatching { session.destroy() }
             CaptureService.stop(this)

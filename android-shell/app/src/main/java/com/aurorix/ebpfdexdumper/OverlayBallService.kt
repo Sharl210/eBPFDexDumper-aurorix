@@ -161,11 +161,11 @@ class OverlayBallService : Service() {
         // the reference rule. `panelW` is already pixels, so no dp() here.
         fun px(ratio: Float) = (panelW * ratio).toInt()
 
-        tvTitle = Ui.text(context, getString(R.string.running), px(0.11f), Ui.INK, true).apply {
+        tvTitle = Ui.text(context, getString(R.string.running), px(0.11f).toFloat(), Ui.INK, true).apply {
             isSingleLine = true
         }
-        tvProgress = Ui.text(context, "—", px(0.16f), Ui.ACCENT, true)
-        tvSub = Ui.text(context, "—", px(0.09f), Ui.MUTED, false).apply { isSingleLine = true }
+        tvProgress = Ui.text(context, "—", px(0.16f).toFloat(), Ui.ACCENT, true)
+        tvSub = Ui.text(context, "—", px(0.09f).toFloat(), Ui.MUTED, false).apply { isSingleLine = true }
         barFill = View(context).apply { setBackgroundColor(Ui.ACCENT) }
         barTrack = Ui.col(context).apply {
             setBackgroundColor(0xFFF3E4D8.toInt())
@@ -180,7 +180,7 @@ class OverlayBallService : Service() {
             addView(tvTitle, LinearLayout.LayoutParams(0, -2, 1f))
             addView(close)
         }
-        val stop = Ui.text(context, getString(R.string.overlay_stop), px(0.11f), Color.WHITE, true)
+        val stop = Ui.text(context, getString(R.string.overlay_stop), px(0.11f).toFloat(), Color.WHITE, true)
             .apply {
                 gravity = Gravity.CENTER
                 setPadding(0, px(0.07f), 0, px(0.07f))
