@@ -82,7 +82,11 @@ pub fn fix_dex_directory_with(output_dir: &Path, options: FixOptions) -> Result<
     let pairs = find_pairs(output_dir)?;
     let dex_files = find_root_dex_files(output_dir)?;
     if dex_files.is_empty() {
-        anyhow::bail!("no dex_*.dex found in {}", output_dir.display());
+        // Nothing to repair is a normal outcome, not a failure: maps-only can
+        // legitimately produce no files for a target that never decrypted, and a
+        // run must not be reported as broken because its repair step had no input.
+        println!("[+] 没有需要整理的文件：{}", output_dir.display());
+        return Ok(());
     }
 
     let fix_dir = output_dir.join("fix");

@@ -61,6 +61,9 @@ class OverlayBallService : Service() {
 
     private var expanded = false
     private var morph = 0f
+    /** Side the panel opened on; layout.x is 0 while expanded so it cannot be
+     *  used to decide where the ball returns to. */
+    private var openedOnLeft = false
 
     private var screenW = 0
     private var screenH = 0
@@ -188,7 +191,7 @@ class OverlayBallService : Service() {
             .apply {
                 gravity = Gravity.CENTER
                 setPadding(0, Ui.dp(context, 9f), 0, Ui.dp(context, 9f))
-                background = Ui.round(Ui.ACCENT, px(0.12f).toFloat(), context)
+                background = Ui.round(Ui.ACCENT, 16f, context)
                 setOnClickListener {
                     sendBroadcast(Intent(ACTION_REQUEST_STOP).setPackage(packageName))
                 }
@@ -197,7 +200,9 @@ class OverlayBallService : Service() {
         panel = Ui.col(context).apply {
             val pad = px(0.1f)
             setPadding(pad, pad, pad, pad)
-            background = Ui.roundStroke(Ui.SHEET, px(0.12f).toFloat(), Ui.LINE, 1f, context)
+            // Corner radius is a dp value, not a width fraction: a fraction of a
+            // ~128dp panel is a few pixels and reads as a square corner.
+            background = Ui.roundStroke(Ui.SHEET, 18f, Ui.LINE, 1f, context)
             elevation = Ui.dp(context, 10f).toFloat()
             addView(header, LinearLayout.LayoutParams(-1, -2))
             addView(tvProgress, LinearLayout.LayoutParams(-2, -2).apply { topMargin = px(0.04f) })
@@ -376,6 +381,7 @@ class OverlayBallService : Service() {
         ui.removeCallbacks(fadeOnIdle)
 
         val leftSide = layout.x + ballSize / 2 < screenW / 2
+        openedOnLeft = leftSide
         layout.width = screenW
         layout.height = screenH
         layout.x = 0
@@ -407,10 +413,18 @@ class OverlayBallService : Service() {
         animateMorph(0f, panelView) {
             panelView.visibility = View.GONE
             ballView.visibility = View.VISIBLE
+            // The ball is positioned by the window, not by the frame, so its own
+            // layout params must return to the top-left anchor. Leaving them at
+            // the panel's gravity is what made the ball appear somewhere random.
+            val ballParams = ballView.layoutParams as FrameLayout.LayoutParams
+            ballParams.gravity = Gravity.TOP or Gravity.START
+            ballParams.leftMargin = 0
+            ballParams.rightMargin = 0
+            ballView.layoutParams = ballParams
+
             layout.width = ballSize
             layout.height = ballSize
-            val leftSide = layout.x + panelW / 2 < screenW / 2
-            layout.x = if (leftSide) Ui.dp(this, 6f) else screenW - ballSize - Ui.dp(this, 6f)
+            layout.x = if (openedOnLeft) Ui.dp(this, 6f) else screenW - ballSize - Ui.dp(this, 6f)
             layout.y = maxOf(Ui.dp(this, 40f), minOf(layout.y, screenH - ballSize - Ui.dp(this, 40f)))
             safeUpdate()
             scheduleIdleFade()

@@ -2160,14 +2160,38 @@ mod imp {
                 config.native_buffer_scan,
                 false,
             );
-            if let Some(pid) = config.pid {
-                match scan_process_maps(pid) {
-                    Ok(dexes) => state.save_scanned_dexes(Some(pid), dexes),
-                    Err(err) => eprintln!("maps scan failed for pid {pid}: {err:#}"),
+            // A single scan races the target's startup: a mode that only reads
+            // memory still has to wait for the process to exist and for the
+            // packer to decrypt, so it scans for as long as the capture runs.
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(MAPS_ONLY_SECS);
+            let mut rounds = 0u32;
+            while std::time::Instant::now() < deadline && shutdown::keep_running() {
+                match config.pid {
+                    Some(pid) => match scan_process_maps(pid) {
+                        Ok(dexes) => state.save_scanned_dexes(Some(pid), dexes),
+                        Err(err) => {
+                            if state.trace {
+                                eprintln!("maps scan failed for pid {pid}: {err:#}");
+                            }
+                        }
+                    },
+                    None => {
+                        state.scan_uid_maps_once(config.uid);
+                    }
                 }
-            } else {
-                state.scan_uid_maps_once(config.uid);
+                rounds += 1;
+                for _ in 0..8 {
+                    if !shutdown::keep_running() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
             }
+            println!(
+                "[+] maps-only: {rounds} 轮扫描结束，共 {} 个文件",
+                state.produced_count()
+            );
             state.flush_json()?;
             if config.auto_fix {
                 println!("[+] Auto-fixing DEX files...");
@@ -3520,6 +3544,10 @@ mod imp {
     /// Chosen above the slowest observed gap between DEX publications during a
     /// cold start, so ordinary startup pauses do not end a run early.
     const IDLE_COMPLETE_SECS: u64 = 45;
+
+    /// How long maps-only keeps scanning. Long enough for a cold start plus the
+    /// packer's decrypt, short enough that the user is not left waiting.
+    const MAPS_ONLY_SECS: u64 = 60;
 
     /// Never finish before this many seconds, so a target that produces one file
     /// and pauses during startup is not cut off.
