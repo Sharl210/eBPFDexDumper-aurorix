@@ -8,8 +8,23 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+if [[ -z "${CLANG:-}" ]]; then
+  for candidate in clang-21 clang-20 clang-19 clang-18 clang-17 clang; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      candidate_path="$(command -v "$candidate")"
+      if "$candidate_path" -print-targets 2>/dev/null | grep 'bpfel' >/dev/null; then
+        export CLANG="$candidate_path"
+        break
+      fi
+    fi
+  done
+fi
+: "${CLANG:?host clang with BPF target is required}"
+if ! "$CLANG" -print-targets 2>/dev/null | grep 'bpfel' >/dev/null; then
+  echo "CLANG=$CLANG does not provide the bpfel target" >&2
+  exit 1
+fi
 : "${ANDROID_HOME:?ANDROID_HOME is required}"
-: "${CLANG:?host clang with a BPF target is required}"
 : "${GITHUB_REF_NAME:?GITHUB_REF_NAME is required}"
 [[ -f signing/release.keystore ]] || { echo "missing signing/release.keystore" >&2; exit 1; }
 
@@ -32,7 +47,7 @@ sha256sum android-shell/app/src/main/assets/eBPFDexDumper | awk '{print $1}' \
 pushd android-shell >/dev/null
 printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
 
-GRADLE_ARGS=(--no-daemon --stacktrace ":app:assembleRelease")
+GRADLE_ARGS=(--no-daemon --stacktrace ":app:testDebugUnitTest" ":app:compileDebugKotlin" ":app:assembleDebug" ":app:assembleRelease")
 if [[ -n "${AAPT2_FROM_MAVEN:-}" ]]; then
   # CI runners ship an x86_64 SDK; use the AAPT2 that AGP downloads so the
   # build does not depend on the image's build-tools layout.
@@ -46,10 +61,19 @@ else
 fi
 popd >/dev/null
 
-APK_SRC="$(ls -t android-shell/app/build/outputs/apk/release/*.apk 2>/dev/null | head -1 || true)"
-[[ -n "$APK_SRC" && -f "$APK_SRC" ]] || { echo "gradle produced no APK" >&2; exit 1; }
+APK_SRC="android-shell/app/build/outputs/apk/release/app-release.apk"
+[[ -f "$APK_SRC" ]] || { echo "Gradle release APK not found: $APK_SRC" >&2; exit 1; }
 
-VERSION="${GITHUB_REF_NAME#v}"
+GRADLE_VERSION="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)"/\1/p' android-shell/app/build.gradle.kts)"
+if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+  VERSION="${GITHUB_REF_NAME#v}"
+  [[ "$VERSION" == "$GRADLE_VERSION" ]] || {
+    echo "release tag $VERSION does not match APK versionName $GRADLE_VERSION" >&2
+    exit 1
+  }
+else
+  VERSION="$GRADLE_VERSION"
+fi
 mkdir -p dist
 OUT="dist/eBPFDexDumper-aurorix-${VERSION}-arm64.apk"
 # Re-signing is not needed: Gradle already signed with the repo keystore.
@@ -57,7 +81,19 @@ cp "$APK_SRC" "$OUT"
 
 BT="$ANDROID_HOME/build-tools/36.0.0"
 "$BT/apksigner" verify --verbose "$OUT"
-"$BT/aapt2" dump badging "$OUT" | grep -F "package: name='com.aurorix.ebpfdexdumper'" >/dev/null
+BADGING="$("$BT/aapt2" dump badging "$OUT")"
+grep -F "package: name='com.aurorix.ebpfdexdumper'" <<<"$BADGING" >/dev/null
+APK_VERSION="$(sed -n "s/^package:.*versionName='\\([^']*\\)'.*/\\1/p" <<<"$BADGING")"
+[[ "$APK_VERSION" == "$VERSION" ]] || {
+  echo "APK versionName mismatch: $APK_VERSION (expected $VERSION)" >&2
+  exit 1
+}
+EMBEDDED_SHA="$(unzip -p "$OUT" assets/eBPFDexDumper.sha256 | awk '{print $1}')"
+RUNNER_SHA="$(unzip -p "$OUT" assets/eBPFDexDumper | sha256sum | awk '{print $1}')"
+[[ -n "$EMBEDDED_SHA" && "$EMBEDDED_SHA" == "$RUNNER_SHA" ]] || {
+  echo "runner asset/checksum mismatch inside APK" >&2
+  exit 1
+}
 "$BT/apksigner" verify --print-certs "$OUT" | tee dist/apk-cert.txt
 
 EXPECTED_FINGERPRINT="${EXPECTED_CERT_SHA256:?EXPECTED_CERT_SHA256 is required}"

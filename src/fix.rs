@@ -12,6 +12,37 @@ pub struct MethodCodeRecord {
     pub name: String,
     pub method_idx: u32,
     pub code: String,
+    /// Length declared by the live code item before any transport truncation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_code_bytes: Option<usize>,
+    /// None denotes a legacy record, whose completeness is not attested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_complete: Option<bool>,
+}
+
+impl MethodCodeRecord {
+    fn decoded(&self) -> Result<Vec<u8>> {
+        let bytes = hex::decode(&self.code).context("bytecode is not valid hex")?;
+        anyhow::ensure!(
+            !bytes.is_empty() && bytes.len() % 2 == 0,
+            "empty or unaligned bytecode"
+        );
+        anyhow::ensure!(
+            self.capture_complete != Some(false),
+            "incomplete bytecode capture"
+        );
+        if let Some(expected) = self.expected_code_bytes {
+            anyhow::ensure!(
+                bytes.len() == expected,
+                "capture length differs from live code item"
+            );
+        }
+        Ok(bytes)
+    }
+
+    fn completeness_attested(&self) -> bool {
+        self.capture_complete == Some(true) && self.expected_code_bytes.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -194,12 +225,11 @@ pub fn fix_one_dex_bytes_from_json_file(
     let parser = DexParser::new(dex_bytes)?;
     let method2off = build_method_code_off_map(&parser)?;
     let records = read_records(json_path)?;
-    let coverage = compute_coverage(&parser, &method2off, &records);
-    // `parser`'s immutable borrow of `dex_bytes` ends here under NLL, so the
-    // next line's `&mut dex_bytes` is allowed.
     let _ = parser;
-    let stats = apply_records_to_dex(dex_bytes, &method2off, &records, options)?;
+    let (stats, applied) = apply_records_tracked(dex_bytes, &method2off, &records, options)?;
     recalc_dex_header(dex_bytes);
+    let parser = DexParser::new(dex_bytes)?;
+    let coverage = coverage_from_applied(&parser, &method2off, &applied);
     Ok(FixOutcome { stats, coverage })
 }
 
@@ -211,7 +241,23 @@ pub fn compute_coverage(
     method2off: &HashMap<u32, u32>,
     records: &[MethodCodeRecord],
 ) -> CoverageReport {
-    let captured: HashSet<u32> = records.iter().map(|r| r.method_idx).collect();
+    let captured: HashSet<u32> = records
+        .iter()
+        .filter_map(|record| {
+            let code_off = *method2off.get(&record.method_idx)?;
+            let bytes = record.decoded().ok()?;
+            (code_item_insns_len(parser.data(), code_off) == Some(bytes.len()))
+                .then_some(record.method_idx)
+        })
+        .collect();
+    coverage_from_applied(parser, method2off, &captured)
+}
+
+fn coverage_from_applied(
+    parser: &DexParser<'_>,
+    method2off: &HashMap<u32, u32>,
+    captured: &HashSet<u32>,
+) -> CoverageReport {
     let mut missed = Vec::new();
     let mut total = 0usize;
     for (&method_idx, &code_off) in method2off {
@@ -245,7 +291,17 @@ pub fn apply_records_to_dex(
     records: &[MethodCodeRecord],
     options: FixOptions,
 ) -> Result<FixStats> {
+    Ok(apply_records_tracked(dex_bytes, method2off, records, options)?.0)
+}
+
+fn apply_records_tracked(
+    dex_bytes: &mut [u8],
+    method2off: &HashMap<u32, u32>,
+    records: &[MethodCodeRecord],
+    options: FixOptions,
+) -> Result<(FixStats, HashSet<u32>)> {
     let mut stats = FixStats::default();
+    let mut applied = HashSet::new();
     for record in records {
         let Some(&code_off) = method2off.get(&record.method_idx) else {
             stats.skipped += 1;
@@ -259,7 +315,7 @@ pub fn apply_records_to_dex(
         let code_off = code_off as usize;
         let insns_units = le32(&dex_bytes[code_off + 0x0c..]) as usize;
         let expected_len = insns_units.saturating_mul(2);
-        let code_bytes = match hex::decode(&record.code) {
+        let code_bytes = match record.decoded() {
             Ok(code_bytes) => code_bytes,
             Err(_) => {
                 stats.skipped += 1;
@@ -285,8 +341,9 @@ pub fn apply_records_to_dex(
             dex_bytes[insns_start + write_len..insns_end].fill(0);
         }
         stats.applied += 1;
+        applied.insert(record.method_idx);
     }
-    Ok(stats)
+    Ok((stats, applied))
 }
 
 pub fn build_method_code_off_map(parser: &DexParser<'_>) -> Result<HashMap<u32, u32>> {
@@ -713,18 +770,8 @@ fn repair_one_dex(
     stats.header_fixed = fix_header_bounds(dex_bytes);
 
     recalc_dex_header(dex_bytes);
-    // A capture that lost byte ranges cannot satisfy structural checks that
-    // assume a contiguous file — the map list may legitimately have gaps. Treat
-    // that as a recorded limitation instead of dropping the repaired file: the
-    // recovered methods are still useful, and the caller reports the file as
-    // partially validated.
-    match validate_repaired_dex(dex_bytes) {
-        Ok(()) => stats.validation_passed = true,
-        Err(error) => {
-            stats.validation_passed = false;
-            stats.validation_note = Some(format!("{error:#}"));
-        }
-    }
+    validate_repaired_dex(dex_bytes).context("repaired DEX failed structural validation")?;
+    stats.validation_passed = true;
     Ok(stats)
 }
 
@@ -861,12 +908,24 @@ fn append_missing_code_items(
                     }
                     continue;
                 };
-                // The in-place pass already wrote every capture that fits its
-                // code_item exactly; those are the only ones it accepts, so
-                // anything else is ours. A code_item that disagrees about its
-                // length is itself the corrupt part: the capture's size came
-                // from the *live* code_item ART was executing.
-                if on_disk == Some(record.code.len() / 2) {
+                let captured = match record.decoded() {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        outcome.failed += 1;
+                        outcome.first_failure.get_or_insert_with(|| {
+                            format!("method_idx {}: {err:#}", method.method_idx)
+                        });
+                        continue;
+                    }
+                };
+                if on_disk == Some(captured.len()) {
+                    continue;
+                }
+                if !record.completeness_attested() {
+                    outcome.failed += 1;
+                    outcome.first_failure.get_or_insert_with(|| {
+                        format!("method_idx {}: legacy capture has no completeness evidence for rebuilding", method.method_idx)
+                    });
                     continue;
                 }
                 match synthesize_code_item(
@@ -980,16 +1039,7 @@ fn synthesize_code_item(
     record: &MethodCodeRecord,
     options: FixOptions,
 ) -> Result<Vec<u8>> {
-    let insns = hex::decode(&record.code).context("bytecode is not valid hex")?;
-    if insns.is_empty() {
-        anyhow::bail!("record carries no bytecode");
-    }
-    if insns.len() % 2 != 0 {
-        anyhow::bail!(
-            "bytecode is {} bytes, not a whole number of code units",
-            insns.len()
-        );
-    }
+    let insns = record.decoded()?;
 
     let scan = match crate::bytecode::scan_insns(&insns) {
         Ok(scan) => scan,
@@ -1721,6 +1771,8 @@ mod tests {
             name: "void Lx;.m()".to_string(),
             method_idx: 0,
             code: "01020304".to_string(),
+            expected_code_bytes: Some(4),
+            capture_complete: Some(true),
         }];
         let report = compute_coverage(&parser, &map, &records);
         assert_eq!(report.total_methods, 1);
@@ -1815,6 +1867,8 @@ mod tests {
             name: "void Lx;.m()".to_string(),
             method_idx: 0,
             code: "01020304".to_string(),
+            expected_code_bytes: Some(4),
+            capture_complete: Some(true),
         }];
         let stats = apply_records_to_dex(&mut dex, &map, &records, FixOptions::default()).unwrap();
         assert_eq!(
@@ -1843,6 +1897,8 @@ mod tests {
             name: "void Lx;.m()".to_string(),
             method_idx: 0,
             code: "010203040506".to_string(),
+            expected_code_bytes: Some(6),
+            capture_complete: Some(true),
         }];
         let stats = apply_records_to_dex(&mut dex, &map, &records, FixOptions::default()).unwrap();
         assert_eq!(
@@ -1867,6 +1923,8 @@ mod tests {
             name: "void Lx;.m()".to_string(),
             method_idx: 0,
             code: "010203040506".to_string(),
+            expected_code_bytes: Some(6),
+            capture_complete: Some(true),
         }];
         let opts = FixOptions {
             force_mismatch: true,
@@ -1928,6 +1986,8 @@ mod tests {
             name: "void Lx;.a(long)".to_string(),
             method_idx: 0,
             code: code.to_string(),
+            expected_code_bytes: Some(code.len() / 2),
+            capture_complete: Some(true),
         }]
     }
 
@@ -2273,7 +2333,7 @@ mod tests {
         fs::write(dir.path().join("dex_1000_b0.dex"), dex_with_method(0)).unwrap();
         fs::write(
             dir.path().join("dex_1000_b0_code.json"),
-            format!(r#"[{{"name":"void Lx;.a(long)","method_idx":0,"code":"{V9_BODY}"}}]"#),
+            format!(r#"[{{"name":"void Lx;.a(long)","method_idx":0,"code":"{V9_BODY}","expected_code_bytes":4,"capture_complete":true}}]"#),
         )
         .unwrap();
 
@@ -2511,6 +2571,118 @@ mod tests {
             &intact
         );
         validate_repaired_dex(&dex).unwrap();
+    }
+
+    #[test]
+    fn noncontiguous_class_data_is_not_published_as_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dex = vec![0u8; 0xd8];
+        dex[..8].copy_from_slice(b"dex\n035\0");
+        put_u32(&mut dex, 0x24, 0x70);
+        put_u32(&mut dex, 0x28, 0x1234_5678);
+        put_u32(&mut dex, 0x58, 2);
+        put_u32(&mut dex, 0x5c, 0x70);
+        put_u32(&mut dex, 0x60, 2);
+        put_u32(&mut dex, 0x64, 0x80);
+        put_u32(&mut dex, 0x98, 0xc0);
+        put_u32(&mut dex, 0xb8, 0xd0);
+        dex[0xc0..0xc8].copy_from_slice(&[0, 0, 1, 0, 0, 0x80, 8, 0]);
+        dex[0xd0..0xd8].copy_from_slice(&[0, 0, 1, 0, 1, 0x80, 8, 0]);
+        put_u32(&mut dex, HDR_MAP_OFF, 0xd8);
+        dex.extend_from_slice(&2u32.to_le_bytes());
+        for (typ, size, off) in [(0x2000u16, 2u32, 0xc0u32), (0x1000, 1, 0xd8)] {
+            dex.extend_from_slice(&typ.to_le_bytes());
+            dex.extend_from_slice(&0u16.to_le_bytes());
+            dex.extend_from_slice(&size.to_le_bytes());
+            dex.extend_from_slice(&off.to_le_bytes());
+        }
+        let size = dex.len() as u32;
+        put_u32(&mut dex, HDR_FILE_SIZE, size);
+        fs::write(dir.path().join("dex_1_70.dex"), &dex).unwrap();
+        let err = repair_directory(dir.path(), None, FixOptions::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("noncontiguous"));
+        assert!(!dir.path().join("repair/dex_1_70.dex").exists());
+        assert_eq!(fs::read(dir.path().join("dex_1_70.dex")).unwrap(), dex);
+    }
+
+    #[test]
+    fn repair_validation_failure_does_not_publish_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dex = dex_with_method(0);
+        // The method table is absent, but class_data still references method 0.
+        put_u32(&mut dex, 0x58, 0);
+        fs::write(dir.path().join("dex_1_70.dex"), &dex).unwrap();
+        assert!(repair_directory(dir.path(), None, FixOptions::default()).is_err());
+        assert!(!dir.path().join("repair/dex_1_70.dex").exists());
+        assert_eq!(fs::read(dir.path().join("dex_1_70.dex")).unwrap(), dex);
+    }
+
+    #[test]
+    fn repair_rejects_same_length_invalid_hex_before_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dex, _) = dex_with_intact_code_item(2);
+        fs::write(dir.path().join("dex_1_70.dex"), &dex).unwrap();
+        fs::write(
+            dir.path().join("dex_1_70_code.json"),
+            r#"[{"name":"m","method_idx":0,"code":"zzzzzzzz"}]"#,
+        )
+        .unwrap();
+        assert!(repair_directory(dir.path(), None, FixOptions::default()).is_err());
+        assert!(!dir.path().join("repair/dex_1_70.dex").exists());
+    }
+
+    #[test]
+    fn skipped_records_do_not_claim_coverage() {
+        let dex = minimal_dex_with_code_item();
+        let parser = DexParser::new(&dex).unwrap();
+        let map = build_method_code_off_map(&parser).unwrap();
+        for code in ["zzzzzzzz", "0102", ""] {
+            assert_eq!(
+                compute_coverage(&parser, &map, &record(code)).captured_methods,
+                0
+            );
+        }
+        let mut incomplete = record("01020304");
+        incomplete[0].capture_complete = Some(false);
+        assert_eq!(
+            compute_coverage(&parser, &map, &incomplete).captured_methods,
+            0
+        );
+    }
+
+    #[test]
+    fn truncated_capture_is_rejected_even_at_valid_instruction_boundary() {
+        let mut dex = dex_with_method(0);
+        let mut records = record("0e00");
+        records[0].expected_code_bytes = Some(100);
+        records[0].capture_complete = Some(false);
+        let stats = repair_one_dex(&mut dex, Some(&records), FixOptions::default()).unwrap();
+        assert_eq!(stats.append_failed, 1);
+        assert_eq!(stats.appended, 0);
+        assert_eq!(method_code_off(&dex), 0);
+        let mut forced = dex_with_method(0);
+        let stats = repair_one_dex(
+            &mut forced,
+            Some(&records),
+            FixOptions {
+                force_mismatch: true,
+                dedup: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.append_failed, 1);
+        assert_eq!(stats.appended, 0);
+    }
+
+    #[test]
+    fn legacy_record_remains_readable_but_does_not_prove_rebuild_completeness() {
+        let records: Vec<MethodCodeRecord> =
+            serde_json::from_str(r#"[{"name":"m","method_idx":0,"code":"0e00"}]"#).unwrap();
+        assert_eq!(records[0].capture_complete, None);
+        let mut dex = dex_with_method(0);
+        let stats = repair_one_dex(&mut dex, Some(&records), FixOptions::default()).unwrap();
+        assert_eq!(stats.append_failed, 1);
+        assert_eq!(stats.appended, 0);
     }
 
     #[test]

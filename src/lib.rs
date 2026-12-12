@@ -1,6 +1,7 @@
 pub mod application;
 pub mod art;
 pub mod bytecode;
+pub mod compatibility;
 pub mod dex;
 pub mod dump;
 pub mod fix;

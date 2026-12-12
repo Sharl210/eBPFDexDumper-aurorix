@@ -53,6 +53,12 @@ static const struct art_layout_t default_art_layout = {
     .code_item_insns_offset = DEFAULT_CODE_ITEM_INSNS_OFFSET,
 };
 
+static __always_inline void note_capture_loss(void) {
+    u32 zero = 0;
+    u64 *count = bpf_map_lookup_elem(&capture_losses, &zero);
+    if (count) __sync_fetch_and_add(count, 1);
+}
+
 static __always_inline bool valid_uid(uid_t uid) {
 	return uid != INVALID_UID_PID;
 }
@@ -115,6 +121,7 @@ static __always_inline void submit_layout_debug_event(
     struct layout_debug_event_t *evt = (struct layout_debug_event_t *)bpf_ringbuf_reserve(
         &layout_debug_events, sizeof(struct layout_debug_event_t), 0);
     if (!evt) {
+        note_capture_loss();
         return;
     }
     evt->art_method_ptr = art_method_ptr;
@@ -208,6 +215,7 @@ static __always_inline void submit_native_buffer_event(
     struct native_buffer_event_t *evt = (struct native_buffer_event_t *)bpf_ringbuf_reserve(
         &native_buffer_events, sizeof(struct native_buffer_event_t), 0);
     if (!evt) {
+        note_capture_loss();
         return;
     }
     evt->addr = addr;
@@ -239,9 +247,10 @@ static __always_inline int read_code_item_from_art_method(
 
 static __always_inline struct capture_key_t dex_key(u32 pid, u64 begin, u32 size)
 {
-    struct capture_key_t key = { .addr = begin, .pid = pid, .size = size };
+    struct capture_key_t key = { .addr = begin, .pid = pid, .size = size, .identity = ~0ULL };
     // Checksum and signature prefix distinguish common address reuse cases.
-    bpf_probe_read_user(&key.identity, sizeof(key.identity), (void *)(begin + 8));
+    if (bpf_probe_read_user(&key.identity, sizeof(key.identity), (void *)(begin + 8)) != 0)
+        key.identity = ~0ULL;
     return key;
 }
 
@@ -264,10 +273,11 @@ static __always_inline void submit_dex_from_begin(u32 pid, u64 begin, u32 size)
         dex_evt->begin = begin;
         dex_evt->pid = pid;
         dex_evt->size = size;
+        dex_evt->identity = key.identity;
         bpf_ringbuf_submit(dex_evt, BPF_RB_FORCE_WAKEUP);
-    }
+    } else { note_capture_loss(); }
     submit_dex_chunks_partial(begin, pid, size);
-    bpf_map_update_elem(&dexFileCache_map, &key, &exist, BPF_ANY);
+    if (bpf_map_update_elem(&dexFileCache_map, &key, &exist, BPF_ANY) != 0) note_capture_loss();
 }
 
 static __always_inline int read_dex_from_art_method(
@@ -395,17 +405,6 @@ u32 read_method_bytecode(u64 art_method_ptr, u32 *codeitem_size) {
         return 0;
     }
 
-    struct capture_key_t key = {
-        .addr = art_method_ptr,
-        .identity = code_item_ptr,
-        .pid = current_tgid(),
-        .size = insns_size,
-    };
-    u32 *cached = (u32 *)bpf_map_lookup_elem(&methodCodeCache_map, &key);
-    if (cached && *cached == 1) {
-        return 0;
-    }
-    
     *codeitem_size = insns_size * 2; // Convert to bytes
     
     // Get per-CPU buffer
@@ -438,10 +437,6 @@ u32 read_method_bytecode(u64 art_method_ptr, u32 *codeitem_size) {
         return 0;
     }
     
-    // Mark this method as read
-    u32 read_flag = 1;
-    bpf_map_update_elem(&methodCodeCache_map, &key, &read_flag, BPF_ANY);
-    
     return 1;
 }
 
@@ -463,6 +458,30 @@ void submit_method_event_with_bytecode(u64 begin, u32 pid, u32 size, u64 art_met
         method_evt->art_method_ptr = art_method_ptr;
         method_evt->method_index = method_index;
         method_evt->codeitem_size = codeitem_size;
+        method_evt->thread = bpf_get_current_pid_tgid();
+        method_evt->expected_code_bytes = codeitem_size;
+        method_evt->capture_flags = 0;
+        method_evt->code_begin = 0;
+        method_evt->dex_identity = dex_key(pid, begin, size).identity;
+        u64 code_item = 0;
+        struct art_layout_t *layout = get_art_layout();
+        u32 insns = 0;
+        if (read_code_item_from_art_method(art_method_ptr, layout, &code_item)
+            && bpf_probe_read_user(&insns, sizeof(insns), (void *)(code_item + layout->code_item_insns_size_offset)) == 0
+            && insns <= 0x10000) {
+            method_evt->expected_code_bytes = insns * 2;
+            method_evt->code_begin = code_item + layout->code_item_insns_offset;
+        }
+        if (method_evt->expected_code_bytes != codeitem_size) method_evt->capture_flags = 1;
+        struct capture_key_t cache_key = { .addr = art_method_ptr, .identity = code_item,
+            .pid = pid, .size = method_evt->expected_code_bytes };
+        u64 fingerprint = 1469598103934665603ULL;
+        for (u32 i = 0; i < MAX_PERCPU_BUFSIZE - sizeof(struct method_event_data_t); i++) {
+            if (i >= codeitem_size) break;
+            fingerprint = (fingerprint ^ buf->buf[sizeof(struct method_event_data_t) + i]) * 1099511628211ULL;
+        }
+        u64 *cached = bpf_map_lookup_elem(&methodCodeCache_map, &cache_key);
+        if (!method_evt->capture_flags && cached && *cached == fingerprint) return;
         
         u32 total_size = sizeof(struct method_event_data_t) + codeitem_size;
         // Use "+r" so total_size actually picks up the clamped register —
@@ -473,7 +492,10 @@ void submit_method_event_with_bytecode(u64 begin, u32 pid, u32 size, u64 art_met
         "%[size] = %[max];\n"
         : [size] "+r"(total_size)
         : [max] "i"(MAX_PERCPU_BUFSIZE));
-        bpf_ringbuf_output(&method_events, buf->buf, total_size, BPF_RB_FORCE_WAKEUP);
+        if (bpf_ringbuf_output(&method_events, buf->buf, total_size, BPF_RB_FORCE_WAKEUP) == 0) {
+            if (!method_evt->capture_flags)
+                bpf_map_update_elem(&methodCodeCache_map, &cache_key, &fingerprint, BPF_ANY);
+        } else { note_capture_loss(); }
     } else {
         // Submit without bytecode using fixed-size structure
         struct method_event_data_t *method_evt = (struct method_event_data_t *)bpf_ringbuf_reserve(&method_events, sizeof(struct method_event_data_t), 0);
@@ -484,13 +506,28 @@ void submit_method_event_with_bytecode(u64 begin, u32 pid, u32 size, u64 art_met
             method_evt->art_method_ptr = art_method_ptr;
             method_evt->method_index = method_index;
             method_evt->codeitem_size = 0;
+            method_evt->thread = bpf_get_current_pid_tgid();
+            method_evt->expected_code_bytes = 0;
+            method_evt->capture_flags = 0;
+            method_evt->code_begin = 0;
+            method_evt->dex_identity = dex_key(pid, begin, size).identity;
+            struct art_layout_t *layout = get_art_layout();
+            u64 item = 0;
+            u32 insns = 0;
+            if (read_code_item_from_art_method(art_method_ptr, layout, &item)
+                && bpf_probe_read_user(&insns, sizeof(insns), (void *)(item + layout->code_item_insns_size_offset)) == 0
+                && insns <= 0x10000) {
+                method_evt->expected_code_bytes = insns * 2;
+                method_evt->code_begin = item + layout->code_item_insns_offset;
+                method_evt->capture_flags = insns ? 1 : 0;
+            }
             bpf_ringbuf_submit(method_evt, BPF_RB_FORCE_WAKEUP);
-        }
+        } else { note_capture_loss(); }
     }
 }
 
 // Max chunks per invocation to control runtime
-#define MAX_CHUNKS_PER_CALL 128  // Increased for faster DEX transfer
+#define MAX_CHUNKS_PER_CALL 128  // Retain the established chunk coverage per probe invocation
 
 static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 size) {
     if (size == 0) return;
@@ -528,6 +565,7 @@ static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 si
         // Reserve fixed-size space in ringbuf (use constant size for verifier)
         struct dex_chunk_event_t *evt = (struct dex_chunk_event_t *)bpf_ringbuf_reserve(&dex_chunks, RINGBUF_SIZE, 0);
         if (!evt) {
+            note_capture_loss();
             // Failed to reserve, stop processing
             // Notify user space about read failure so it can use a fallback reader.
             struct dex_read_failure_t *failure_evt = (struct dex_read_failure_t *)bpf_ringbuf_reserve(&read_failures, sizeof(struct dex_read_failure_t), 0);
@@ -536,8 +574,9 @@ static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 si
                 failure_evt->pid = pid;
                 failure_evt->size = size;
                 failure_evt->failed_offset = next_off;
+                failure_evt->identity = key.identity;
                 bpf_ringbuf_submit(failure_evt, BPF_RB_FORCE_WAKEUP);
-            }
+            } else { note_capture_loss(); }
             break;
         }
 
@@ -547,6 +586,7 @@ static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 si
         evt->size = size;
         evt->offset = next_off;
         evt->data_len = payload;
+        evt->identity = key.identity;
 
         // read user memory into buffer after header
         u32 read_size = payload;
@@ -564,9 +604,9 @@ static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 si
                 failure_evt->pid = pid;
                 failure_evt->size = size;
                 failure_evt->failed_offset = next_off;
+                failure_evt->identity = key.identity;
                 bpf_ringbuf_submit(failure_evt, BPF_RB_FORCE_WAKEUP);
-            }
-            
+            } else { note_capture_loss(); }
             break;
         }
 
@@ -577,7 +617,7 @@ static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 si
     }
 
     // store progress
-    bpf_map_update_elem(&dexProgress_map, &key, &next_off, BPF_ANY);
+    if (bpf_map_update_elem(&dexProgress_map, &key, &next_off, BPF_ANY) != 0) note_capture_loss();
 }
 
 static __always_inline int handle_art_method(struct config_t *conf, u32 pid, u64 art_method_ptr)
@@ -647,9 +687,7 @@ static __always_inline int handle_art_method(struct config_t *conf, u32 pid, u64
 static __always_inline
 bool trace_allowed(struct config_t *conf, u32 pid, u32 uid)
 {
-    if (!conf) {
-        return true;
-    }
+    if (!conf || conf->pid <= 0 || !valid_uid(conf->uid)) return false;
 
     if (valid_uid(conf->uid)) {
         if (conf->uid != uid) {
@@ -740,14 +778,16 @@ int uprobe_libc_memcpy(struct pt_regs *ctx)
     }
     u64 pid_tgid = bpf_get_current_pid_tgid();
     u64 size = (u64)PT_REGS_PARM3(ctx);
-    if (size == 0 || size > NATIVE_MAX_COPY_SIZE) {
-        return 0;
-    }
     struct native_copy_args_t args = {};
     args.dst = (u64)PT_REGS_PARM1(ctx);
     args.size = size;
     args.source = NATIVE_SOURCE_MEMCPY;
-    bpf_map_update_elem(&native_copy_args_map, &pid_tgid, &args, BPF_ANY);
+    struct native_depth_key_t depth_key = { .thread = pid_tgid, .source = NATIVE_SOURCE_MEMCPY };
+    u32 *old_depth = bpf_map_lookup_elem(&native_copy_depth, &depth_key);
+    u32 depth = old_depth ? *old_depth + 1 : 1;
+    struct native_call_key_t key = { .thread = pid_tgid, .depth = depth, .source = NATIVE_SOURCE_MEMCPY };
+    if (bpf_map_update_elem(&native_copy_depth, &depth_key, &depth, BPF_ANY)
+        || bpf_map_update_elem(&native_copy_args_map, &key, &args, BPF_ANY)) note_capture_loss();
     return 0;
 }
 
@@ -761,17 +801,24 @@ int uretprobe_libc_memcpy(struct pt_regs *ctx)
         return 0;
     }
     u64 pid_tgid = bpf_get_current_pid_tgid();
-    struct native_copy_args_t *args = (struct native_copy_args_t *)bpf_map_lookup_elem(&native_copy_args_map, &pid_tgid);
+    struct native_depth_key_t depth_key = { .thread = pid_tgid, .source = NATIVE_SOURCE_MEMCPY };
+    u32 *depth_ptr = bpf_map_lookup_elem(&native_copy_depth, &depth_key);
+    if (!depth_ptr || !*depth_ptr) return 0;
+    u32 depth = *depth_ptr;
+    struct native_call_key_t key = { .thread = pid_tgid, .depth = depth, .source = NATIVE_SOURCE_MEMCPY };
+    if (depth > 1) { depth--; if (bpf_map_update_elem(&native_copy_depth, &depth_key, &depth, BPF_ANY) != 0) note_capture_loss(); }
+    else bpf_map_delete_elem(&native_copy_depth, &depth_key);
+    struct native_copy_args_t *args = bpf_map_lookup_elem(&native_copy_args_map, &key);
     if (!args) {
         return 0;
     }
     struct art_layout_t *layout = get_art_layout();
     u32 dex_size = 0;
-    if (looks_like_dex_header(args->dst, layout->dex_header_file_size_offset, &dex_size)) {
+    if (args->size >= DEX_HEADER_SIZE && looks_like_dex_header(args->dst, layout->dex_header_file_size_offset, &dex_size) && dex_size <= args->size) {
         struct config_t *conf = get_config();
         submit_native_buffer_event(conf, (u32)(pid_tgid >> 32), args->dst, dex_size, args->source, 0, 0);
     }
-    bpf_map_delete_elem(&native_copy_args_map, &pid_tgid);
+    bpf_map_delete_elem(&native_copy_args_map, &key);
     return 0;
 }
 
@@ -785,14 +832,16 @@ int uprobe_libc_memmove(struct pt_regs *ctx)
     }
     u64 pid_tgid = bpf_get_current_pid_tgid();
     u64 size = (u64)PT_REGS_PARM3(ctx);
-    if (size == 0 || size > NATIVE_MAX_COPY_SIZE) {
-        return 0;
-    }
     struct native_copy_args_t args = {};
     args.dst = (u64)PT_REGS_PARM1(ctx);
     args.size = size;
     args.source = NATIVE_SOURCE_MEMMOVE;
-    bpf_map_update_elem(&native_copy_args_map, &pid_tgid, &args, BPF_ANY);
+    struct native_depth_key_t depth_key = { .thread = pid_tgid, .source = NATIVE_SOURCE_MEMMOVE };
+    u32 *old_depth = bpf_map_lookup_elem(&native_copy_depth, &depth_key);
+    u32 depth = old_depth ? *old_depth + 1 : 1;
+    struct native_call_key_t key = { .thread = pid_tgid, .depth = depth, .source = NATIVE_SOURCE_MEMMOVE };
+    if (bpf_map_update_elem(&native_copy_depth, &depth_key, &depth, BPF_ANY)
+        || bpf_map_update_elem(&native_copy_args_map, &key, &args, BPF_ANY)) note_capture_loss();
     return 0;
 }
 
@@ -806,17 +855,24 @@ int uretprobe_libc_memmove(struct pt_regs *ctx)
         return 0;
     }
     u64 pid_tgid = bpf_get_current_pid_tgid();
-    struct native_copy_args_t *args = (struct native_copy_args_t *)bpf_map_lookup_elem(&native_copy_args_map, &pid_tgid);
+    struct native_depth_key_t depth_key = { .thread = pid_tgid, .source = NATIVE_SOURCE_MEMMOVE };
+    u32 *depth_ptr = bpf_map_lookup_elem(&native_copy_depth, &depth_key);
+    if (!depth_ptr || !*depth_ptr) return 0;
+    u32 depth = *depth_ptr;
+    struct native_call_key_t key = { .thread = pid_tgid, .depth = depth, .source = NATIVE_SOURCE_MEMMOVE };
+    if (depth > 1) { depth--; if (bpf_map_update_elem(&native_copy_depth, &depth_key, &depth, BPF_ANY) != 0) note_capture_loss(); }
+    else bpf_map_delete_elem(&native_copy_depth, &depth_key);
+    struct native_copy_args_t *args = bpf_map_lookup_elem(&native_copy_args_map, &key);
     if (!args) {
         return 0;
     }
     struct art_layout_t *layout = get_art_layout();
     u32 dex_size = 0;
-    if (looks_like_dex_header(args->dst, layout->dex_header_file_size_offset, &dex_size)) {
+    if (args->size >= DEX_HEADER_SIZE && looks_like_dex_header(args->dst, layout->dex_header_file_size_offset, &dex_size) && dex_size <= args->size) {
         struct config_t *conf = get_config();
         submit_native_buffer_event(conf, (u32)(pid_tgid >> 32), args->dst, dex_size, args->source, 0, 0);
     }
-    bpf_map_delete_elem(&native_copy_args_map, &pid_tgid);
+    bpf_map_delete_elem(&native_copy_args_map, &key);
     return 0;
 }
 
@@ -836,7 +892,7 @@ int uprobe_libc_mmap(struct pt_regs *ctx)
     if (args.size == 0 || args.size > NATIVE_MAX_COPY_SIZE) {
         return 0;
     }
-    bpf_map_update_elem(&native_alloc_args_map, &pid_tgid, &args, BPF_ANY);
+    if (bpf_map_update_elem(&native_alloc_args_map, &pid_tgid, &args, BPF_ANY) != 0) note_capture_loss();
     return 0;
 }
 

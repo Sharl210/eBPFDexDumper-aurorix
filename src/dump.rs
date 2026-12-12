@@ -261,7 +261,7 @@ fn sha256_hex(input: &[u8]) -> String {
         0x5be0cd19,
     ];
     let bit_len = (input.len() as u64).wrapping_mul(8);
-    let remainder = input.chunks_exact(64).remainder();
+    let (input_blocks, remainder) = input.as_chunks::<64>();
     let mut tail = [0u8; 128];
     tail[..remainder.len()].copy_from_slice(remainder);
     tail[remainder.len()] = 0x80;
@@ -271,13 +271,12 @@ fn sha256_hex(input: &[u8]) -> String {
         128
     };
     tail[padded_len - 8..padded_len].copy_from_slice(&bit_len.to_be_bytes());
-    for block in input
-        .chunks_exact(64)
-        .chain(tail[..padded_len].chunks_exact(64))
-    {
+    let (padding_blocks, _) = tail[..padded_len].as_chunks::<64>();
+    for block in input_blocks.iter().chain(padding_blocks.iter()) {
         let mut w = [0u32; 64];
-        for (idx, word) in block.chunks_exact(4).take(16).enumerate() {
-            w[idx] = u32::from_be_bytes(word.try_into().expect("4-byte word"));
+        let (words, _) = block.as_chunks::<4>();
+        for (idx, word) in words.iter().take(16).enumerate() {
+            w[idx] = u32::from_be_bytes(*word);
         }
         for idx in 16..64 {
             let s0 =
@@ -475,6 +474,7 @@ impl MemoryRead {
         }
     }
 
+    #[cfg(test)]
     fn complete(bytes: Vec<u8>) -> Self {
         let len = bytes.len();
         Self {
@@ -586,6 +586,7 @@ impl MemoryRead {
         out
     }
 
+    #[cfg(test)]
     fn append(&mut self, other: Self) {
         let base = self.bytes.len();
         self.bytes.extend_from_slice(&other.bytes);
@@ -636,6 +637,25 @@ pub struct DumpConfig {
     pub wait_for_target: bool,
     pub probe_mode: ProbeMode,
     pub libc: Option<PathBuf>,
+    pub control_file: Option<PathBuf>,
+    /// Quiet observation window; zero uses consecutive stable complete scan rounds.
+    pub idle_seconds: u64,
+}
+
+/// ABI boundary for the checked-in eBPF object and ART register layout.
+/// This is deliberately explicit: no 32-bit target claim is made here.
+pub const TARGET_ELF_CLASS: &str = "ELF64";
+pub const RUNNER_ABI: &str = "aarch64-linux-android";
+pub const ABI_SCOPE: &str = "arm64-userspace-only;32-bit-target-unsupported";
+
+#[derive(Clone, Debug)]
+pub struct RunOutcome {
+    pub status: &'static str,
+    pub files: u64,
+    pub incomplete: bool,
+    pub target_elf_class: &'static str,
+    pub runner_abi: &'static str,
+    pub abi_scope: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -673,7 +693,10 @@ impl ProbeMode {
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
 mod imp {
-    use super::{sha256_hex, write_atomically, DumpConfig, MemoryRead};
+    use super::{
+        sha256_hex, write_atomically, DumpConfig, MemoryRead, RunOutcome, ABI_SCOPE, RUNNER_ABI,
+        TARGET_ELF_CLASS,
+    };
     use crate::{
         art,
         dex::{DexError, DexParser},
@@ -681,6 +704,7 @@ mod imp {
     };
     use anyhow::{Context, Result};
     use aya::maps::{HashMap as AyaHashMap, MapData, RingBuf};
+    use aya::programs::uprobe::UProbeLink;
     use aya::programs::{ProgramError, UProbe};
     use aya::{include_bytes_aligned, Btf, EbpfLoader, Pod};
     use object::Endianness;
@@ -688,6 +712,7 @@ mod imp {
     use sha1::{Digest, Sha1};
     use std::collections::{HashMap, HashSet};
     use std::fs;
+    use std::os::fd::AsRawFd;
     use std::path::PathBuf;
     use std::sync::{Arc, RwLock};
     use std::thread;
@@ -695,9 +720,9 @@ mod imp {
 
     const BPF_OBJECT: &[u8] =
         include_bytes_aligned!(concat!(env!("OUT_DIR"), "/bpf_arm64_bpfel.o"));
-    const DEX_CHUNK_HEADER_SIZE: usize = 24;
-    const METHOD_EVENT_HEADER_SIZE: usize = 40;
-    const READ_FAILURE_HEADER_SIZE: usize = 24;
+    const DEX_CHUNK_HEADER_SIZE: usize = 32;
+    const METHOD_EVENT_HEADER_SIZE: usize = 64;
+    const READ_FAILURE_HEADER_SIZE: usize = 32;
     const LAYOUT_DEBUG_EVENT_SIZE: usize = 40;
     const NATIVE_BUFFER_EVENT_SIZE: usize = 32;
     const DEX_HEADER_FILE_SIZE_OFFSET: usize = 0x20;
@@ -717,8 +742,6 @@ mod imp {
     const NATIVE_ELF_SCAN_LIMIT: u64 = 4 * 1024 * 1024;
     const CODE_ITEM_BACKSCAN_LIMIT: u64 = 64 * 1024 * 1024;
     const CODE_ITEM_BACKSCAN_STEP: u64 = 0x1000;
-    const MAPS_SCAN_MAX_REGION: u64 = 512 * 1024 * 1024;
-    const NATIVE_BUFFER_SCAN_LIMIT: u64 = 64 * 1024 * 1024;
     const NATIVE_BUFFER_SCAN_STEP: u64 = 0x1000;
     fn keep_running() -> bool {
         shutdown::keep_running()
@@ -744,6 +767,8 @@ mod imp {
         name: String,
         method_idx: u32,
         code: String,
+        expected_code_bytes: Option<usize>,
+        capture_complete: Option<bool>,
     }
 
     /// One captured RegisterNatives entry. `fn_ptr` is an absolute runtime
@@ -764,10 +789,12 @@ mod imp {
         trace: bool,
         native_buffer_scan: bool,
         native_elf_scan: bool,
-        dex_cache: RwLock<HashMap<(u32, u64), Vec<u8>>>,
+        dex_cache: RwLock<HashMap<(u32, u64), PathBuf>>,
         ambiguous_dex: RwLock<HashSet<(u32, u64)>>,
         native_elf_cache: RwLock<HashSet<(u32, u64)>>,
         dex_sizes: RwLock<HashMap<(u32, u64), u32>>,
+        dex_generations: RwLock<HashMap<(u32, u64), u64>>,
+        process_identities: RwLock<HashMap<u32, ProcessIdentity>>,
         pending_dex: RwLock<HashMap<(u32, u64), DexRecvState>>,
         method_records: RwLock<HashMap<(u32, u64), Vec<MethodCodeRecord>>>,
         method_sig_cache: RwLock<HashMap<(u32, u64, u32), String>>,
@@ -775,11 +802,12 @@ mod imp {
         layout_events_seen: RwLock<HashSet<(u32, u64, u32, u32)>>,
         jni_methods: RwLock<Vec<JniMethod>>,
         /// Native buffer event rate limiter: (count, reset_time)
-        native_buffer_budget: std::sync::Mutex<(u32, std::time::Instant)>,
+        incomplete: std::sync::atomic::AtomicBool,
         captures_sealed: std::sync::Mutex<bool>,
         /// Monotonic count of files written, plus the moment the count last
         /// changed. Used to decide that a run has finished producing output.
         produced: std::sync::atomic::AtomicU64,
+        activity: std::sync::atomic::AtomicU64,
         last_output_at: std::sync::Mutex<std::time::Instant>,
         /// Component factories whose constructor was observed running.
         factories: RwLock<Vec<crate::application::LiveComponentFactory>>,
@@ -788,8 +816,6 @@ mod imp {
         registered_dexes: RwLock<HashSet<(u32, u64)>>,
         /// Application subclasses whose constructor was actually observed.
         live_applications: RwLock<Vec<crate::application::LiveApplication>>,
-        /// Application subclasses already recorded, so repeats are not appended.
-        live_seen: RwLock<HashSet<String>>,
     }
 
     #[derive(Default, Clone, Debug)]
@@ -859,12 +885,13 @@ mod imp {
     #[derive(Clone, Debug)]
     struct DexRecvState {
         total: u32,
+        identity: u64,
         /// Sorted, non-overlapping half-open intervals `[start, end)` of bytes
         /// that have actually been received. We track real coverage instead of
         /// just `max(end)` so a tail chunk arriving without earlier ones can't
         /// be misread as completion.
         intervals: Vec<(u32, u32)>,
-        buf: Vec<u8>,
+        path: PathBuf,
         /// When the last chunk was received, for timeout-based cleanup.
         pub last_received: std::time::Instant,
     }
@@ -920,20 +947,22 @@ mod imp {
                 ambiguous_dex: RwLock::new(HashSet::new()),
                 native_elf_cache: RwLock::new(HashSet::new()),
                 dex_sizes: RwLock::new(HashMap::new()),
+                dex_generations: RwLock::new(HashMap::new()),
+                process_identities: RwLock::new(HashMap::new()),
                 pending_dex: RwLock::new(HashMap::new()),
                 method_records: RwLock::new(HashMap::new()),
                 method_sig_cache: RwLock::new(HashMap::new()),
                 maps_cache: RwLock::new(HashMap::new()),
                 layout_events_seen: RwLock::new(HashSet::new()),
                 jni_methods: RwLock::new(Vec::new()),
-                native_buffer_budget: std::sync::Mutex::new((200, std::time::Instant::now())),
+                incomplete: std::sync::atomic::AtomicBool::new(false),
                 captures_sealed: std::sync::Mutex::new(false),
                 produced: std::sync::atomic::AtomicU64::new(0),
+                activity: std::sync::atomic::AtomicU64::new(0),
                 last_output_at: std::sync::Mutex::new(std::time::Instant::now()),
                 factories: RwLock::new(Vec::new()),
                 registered_dexes: RwLock::new(HashSet::new()),
                 live_applications: RwLock::new(Vec::new()),
-                live_seen: RwLock::new(HashSet::new()),
             }
         }
 
@@ -985,12 +1014,12 @@ mod imp {
                 eprintln!("Dex event too short: {} bytes", data.len());
                 return;
             };
+            self.observe_dex_generation(evt.pid, evt.begin, evt.identity);
             self.observe_dex(evt.pid, evt.begin, evt.size);
-            // A DEX becomes visible here the moment ART registers it, which is
-            // before any of its classes run. Reading its class table now finds
-            // the Application subclass even when the constructor itself is AOT
-            // compiled and therefore never reaches the interpreter probe.
-            self.scan_application_classes(evt.pid, evt.begin, evt.size);
+            self.registered_dexes
+                .write()
+                .unwrap()
+                .insert((evt.pid, evt.begin));
         }
 
         fn handle_dex_chunk(&self, data: &[u8]) {
@@ -1008,6 +1037,7 @@ mod imp {
                 return;
             }
             let key = (hdr.pid, hdr.begin);
+            self.observe_dex_generation(hdr.pid, hdr.begin, hdr.identity);
             self.observe_dex(hdr.pid, hdr.begin, hdr.size);
             if self.ambiguous_dex.read().unwrap().contains(&key) {
                 return;
@@ -1022,32 +1052,92 @@ mod imp {
             // A fallback read may have already assembled this DEX; ignore late
             // chunks so they don't rebuild a pending entry that never
             // re-completes (and leaves a zero-filled hole).
-            let cached_match = self.dex_cache.read().unwrap().get(&key).map(|bytes| {
-                bytes.get(hdr.offset as usize..(hdr.offset + hdr.data_len) as usize)
-                    == Some(payload)
+            let cached_path = {
+                let generations = self.dex_generations.read().unwrap();
+                if generations.get(&key) == Some(&hdr.identity) {
+                    self.dex_cache.read().unwrap().get(&key).cloned()
+                } else {
+                    None
+                }
+            };
+            let cached_match = cached_path.and_then(|path| {
+                use std::os::unix::fs::FileExt;
+                let file = fs::File::open(path).ok()?;
+                let mut bytes = vec![0; payload.len()];
+                file.read_exact_at(&mut bytes, hdr.offset as u64).ok()?;
+                Some(bytes == payload)
             });
             if let Some(matches) = cached_match {
-                if !matches {
-                    self.quarantine_dex(hdr.pid, hdr.begin);
+                if matches {
+                    return;
                 }
-                return;
+                // Address reuse or in-place mutation: quarantine the old DEX,
+                // then assemble this new generation instead of dropping it.
+                self.quarantine_dex(hdr.pid, hdr.begin);
             }
 
             let maybe_complete = {
                 let mut pending = self.pending_dex.write().unwrap();
                 let state = pending.entry(key).or_insert_with(|| DexRecvState {
                     total: hdr.size,
+                    identity: hdr.identity,
                     intervals: Vec::new(),
-                    buf: vec![0; hdr.size as usize],
+                    path: {
+                        let path = self.output_dir.join(format!(
+                            ".chunks_{}_{}_{}.tmp",
+                            hdr.pid,
+                            hdr.begin,
+                            super::ATOMIC_WRITE_ID
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        ));
+                        match fs::OpenOptions::new()
+                            .create_new(true)
+                            .read(true)
+                            .write(true)
+                            .open(&path)
+                        {
+                            Ok(file) => {
+                                if let Err(error) = file.set_len(hdr.size as u64) {
+                                    self.incomplete
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                    eprintln!("[chunks] reserve {}: {error}", path.display());
+                                }
+                            }
+                            Err(error) => {
+                                self.incomplete
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                                eprintln!("[chunks] create {}: {error}", path.display());
+                            }
+                        }
+                        path
+                    },
                     last_received: std::time::Instant::now(),
                 });
 
                 let end = hdr.offset + hdr.data_len;
+                use std::os::unix::fs::FileExt;
+                let file = match fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&state.path)
+                {
+                    Ok(file) => file,
+                    Err(error) => {
+                        self.incomplete
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        eprintln!("[chunks] open {}: {error}", state.path.display());
+                        return;
+                    }
+                };
                 let conflicts = state.intervals.iter().any(|&(start, stop)| {
                     let left = start.max(hdr.offset);
                     let right = stop.min(end);
-                    left < right
-                        && state.buf[left as usize..right as usize]
+                    if left >= right {
+                        return false;
+                    }
+                    let mut existing = vec![0u8; (right - left) as usize];
+                    file.read_exact_at(&mut existing, left as u64).is_err()
+                        || existing
                             != payload[(left - hdr.offset) as usize..(right - hdr.offset) as usize]
                 });
                 if conflicts {
@@ -1057,8 +1147,14 @@ mod imp {
                 }
 
                 let end = hdr.offset.saturating_add(hdr.data_len);
-                if end as usize <= state.buf.len() {
-                    state.buf[hdr.offset as usize..end as usize].copy_from_slice(payload);
+                if end <= state.total {
+                    use std::os::unix::fs::FileExt;
+                    if let Err(error) = file.write_all_at(payload, hdr.offset as u64) {
+                        self.incomplete
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        eprintln!("[chunks] write {}: {error}", state.path.display());
+                        return;
+                    }
                     state.last_received = std::time::Instant::now();
                     state.record(hdr.offset, end);
                 }
@@ -1066,14 +1162,23 @@ mod imp {
                 if state.is_complete() {
                     pending
                         .remove(&key)
-                        .map(|state| (hdr.begin, hdr.size, state.buf))
+                        .map(|state| (hdr.begin, hdr.size, state.path))
                 } else {
                     None
                 }
             };
 
-            if let Some((begin, size, bytes)) = maybe_complete {
-                self.save_dex(Some(hdr.pid), begin, size, MemoryRead::complete(bytes));
+            if let Some((begin, size, path)) = maybe_complete {
+                if let Err(error) =
+                    self.save_received_dex(hdr.pid, begin, size, hdr.identity, &path)
+                {
+                    self.incomplete
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    eprintln!(
+                        "[chunks] finish pid={} begin=0x{begin:x}: {error:#}",
+                        hdr.pid
+                    );
+                }
             }
         }
 
@@ -1081,15 +1186,35 @@ mod imp {
             let Some(hdr) = MethodEvent::parse(data) else {
                 return;
             };
-            let bytecode = if hdr.codeitem_size > 0 {
-                data.get(
+            let inline = data
+                .get(
                     METHOD_EVENT_HEADER_SIZE..METHOD_EVENT_HEADER_SIZE + hdr.codeitem_size as usize,
                 )
-                .unwrap_or_default()
+                .unwrap_or_default();
+            // Large methods carry their full source extent, not a silent clamp.
+            let expanded = if hdr.expected_code_bytes > hdr.codeitem_size && hdr.code_begin != 0 {
+                Some(read_remote_range(
+                    hdr.pid,
+                    hdr.code_begin,
+                    hdr.expected_code_bytes,
+                ))
             } else {
-                &[]
+                None
             };
-
+            let generation_matches =
+                self.accept_method_generation(hdr.pid, hdr.begin, hdr.dex_identity);
+            let (bytecode, bytecode_complete) = match expanded.as_ref() {
+                Some(read) if read.is_complete() => (read.bytes.as_slice(), true),
+                Some(_) => (inline, false),
+                None => (inline, hdr.expected_code_bytes as usize == inline.len()),
+            };
+            if !generation_matches
+                || !bytecode_complete
+                || hdr.expected_code_bytes as usize != bytecode.len()
+            {
+                self.incomplete
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             self.observe_dex(hdr.pid, hdr.begin, hdr.size);
             // Application detection runs before the ambiguous-DEX guard on
             // purpose: whether a DEX is ambiguous only affects which files get
@@ -1129,13 +1254,29 @@ mod imp {
                     name: method_name,
                     method_idx: hdr.method_index,
                     code: hex::encode(bytecode),
+                    expected_code_bytes: Some(hdr.expected_code_bytes as usize),
+                    capture_complete: Some(
+                        generation_matches
+                            && bytecode_complete
+                            && hdr.expected_code_bytes as usize == bytecode.len(),
+                    ),
                 };
-                self.method_records
-                    .write()
-                    .unwrap()
-                    .entry((hdr.pid, hdr.begin))
-                    .or_default()
-                    .push(record);
+                let mut records = self.method_records.write().unwrap();
+                let records = records.entry((hdr.pid, hdr.begin)).or_default();
+                if let Some(existing) = records
+                    .iter_mut()
+                    .find(|r| r.method_idx == record.method_idx)
+                {
+                    if existing.code == record.code {
+                        return;
+                    }
+                    *existing = record;
+                } else {
+                    records.push(record);
+                }
+                self.activity
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                *self.last_output_at.lock().unwrap() = std::time::Instant::now();
             }
         }
 
@@ -1147,6 +1288,12 @@ mod imp {
             if !shutdown::keep_running() {
                 return;
             }
+            if self.trace {
+                eprintln!(
+                    "[dex-fallback] read failure at offset {} (pid={})",
+                    evt.failed_offset, evt.pid
+                );
+            }
             // process_vm_readv needs the process TGID (the BPF side already
             // emits it); also clear any TBI/PAC top-byte tag on the address.
             let begin = evt.begin & 0x00ff_ffff_ffff_ffff;
@@ -1157,61 +1304,51 @@ mod imp {
                 );
                 return;
             }
-            // The fallback (or a chunk path) may have already assembled it.
+            self.observe_dex_generation(evt.pid, begin, evt.identity);
             self.observe_dex(evt.pid, begin, evt.size);
             if self
-                .dex_cache
+                .ambiguous_dex
                 .read()
                 .unwrap()
-                .contains_key(&(evt.pid, begin))
-                || self
-                    .ambiguous_dex
-                    .read()
-                    .unwrap()
-                    .contains(&(evt.pid, begin))
+                .contains(&(evt.pid, begin))
             {
                 return;
             }
-            // Expected path: bpf_probe_read_user can't fault in pages, so any DEX
-            // page that isn't resident yet routes through the userspace fallback.
-            // Only surface it under --trace; failures of the fallback itself stay loud.
-            if self.trace {
+            let identity = self
+                .process_identities
+                .read()
+                .unwrap()
+                .get(&evt.pid)
+                .cloned();
+            let Some(identity) = identity else {
+                self.incomplete
+                    .store(true, std::sync::atomic::Ordering::Release);
+                eprintln!("[dex-fallback] no verified process birth identity for pid={}; refusing unscoped read", evt.pid);
+                return;
+            };
+            if process_identity(evt.pid, identity.uid).as_ref() != Some(&identity) {
+                self.incomplete
+                    .store(true, std::sync::atomic::Ordering::Release);
                 eprintln!(
-                    "[~] dex 0x{begin:x} offset {} not resident at probe time (pid={}); fetching via process_vm_readv",
-                    evt.failed_offset, evt.pid
+                    "[dex-fallback] process identity changed before fallback read for pid={}",
+                    evt.pid
+                );
+                return;
+            }
+            if let Err(error) = self.capture_remote_dex(
+                &identity,
+                identity.uid,
+                begin,
+                evt.size,
+                Some(evt.identity),
+            ) {
+                self.incomplete
+                    .store(true, std::sync::atomic::Ordering::Release);
+                eprintln!(
+                    "[dex-fallback] streamed read failed pid={} begin=0x{begin:x}: {error:#}",
+                    evt.pid
                 );
             }
-            let mut read = read_remote_range(evt.pid, begin, evt.size);
-            let mut out_size = evt.size;
-            // Trust header sizing only when its whole prefix is readable.
-            if read.range_is_covered(0..DEX_HEADER_FILE_SIZE_OFFSET + 4)
-                && read.bytes.starts_with(b"dex\n")
-            {
-                if let Some(header_size) = le32(&read.bytes, DEX_HEADER_FILE_SIZE_OFFSET) {
-                    if (DEX_HEADER_SIZE..=MAX_DEX_FILE_SIZE).contains(&header_size) {
-                        if header_size as usize <= read.bytes.len() {
-                            read = read.slice(0..header_size as usize);
-                            out_size = header_size;
-                        } else {
-                            let old_len = read.bytes.len();
-                            let extra = read_remote_range(
-                                evt.pid,
-                                begin.saturating_add(old_len as u64),
-                                header_size - old_len as u32,
-                            );
-                            read.append(extra);
-                            out_size = header_size;
-                        }
-                    }
-                }
-            }
-            self.save_dex_read(
-                Some(evt.pid),
-                begin,
-                out_size,
-                Some(evt.failed_offset),
-                read,
-            );
         }
 
         fn save_dex_read(
@@ -1251,6 +1388,8 @@ mod imp {
             mut read: MemoryRead,
         ) {
             read.resize_to(size as usize);
+            self.incomplete
+                .store(true, std::sync::atomic::Ordering::Release);
             let dir = self.output_dir.join("partial");
             if let Err(err) = fs::create_dir_all(&dir) {
                 eprintln!("[partial] create {} failed: {err}", dir.display());
@@ -1412,21 +1551,6 @@ mod imp {
                     evt.pid, evt.addr, evt.size, evt.source, evt.prot, evt.flags
                 );
             }
-            // Rate limit: max 200 events/second (global, not per-PID)
-            {
-                use std::time::Duration;
-                let mut budget = self.native_buffer_budget.lock().unwrap();
-                if budget.1.elapsed() > Duration::from_secs(1) {
-                    *budget = (200, std::time::Instant::now());
-                }
-                if budget.0 == 0 {
-                    if self.trace {
-                        println!("[native-buffer] rate limit hit, skipping event");
-                    }
-                    return;
-                }
-                budget.0 -= 1;
-            }
             if self.native_buffer_scan {
                 match dump_dex_from_native_buffer(evt.pid, evt.addr, evt.size) {
                     Ok(found) => {
@@ -1498,6 +1622,77 @@ mod imp {
             }
         }
 
+        fn observe_dex_generation(&self, pid: u32, begin: u64, identity: u64) {
+            if identity == u64::MAX {
+                self.incomplete
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
+            let key = (pid, begin);
+            let previous = self.dex_generations.write().unwrap().insert(key, identity);
+            if let Some(old_identity) = previous.filter(|old| *old != identity) {
+                // Preserve the previously validated DEX under a generation-specific
+                // name before changing this address's active generation.
+                let old_path = self.dex_cache.read().unwrap().get(&key).cloned();
+                if let Some(old_path) = old_path.filter(|path| path.exists()) {
+                    let size = fs::metadata(&old_path).map(|meta| meta.len()).unwrap_or(0);
+                    let stem = format!("dex_{pid:x}_{begin:x}_{old_identity:016x}_{size:x}");
+                    let mut archived = self.output_dir.join(format!("{stem}.dex"));
+                    if archived.exists() {
+                        archived = self.output_dir.join(format!(
+                            "{stem}_{}.dex",
+                            super::ATOMIC_WRITE_ID
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        ));
+                    }
+                    if let Err(error) = fs::rename(&old_path, &archived) {
+                        self.incomplete
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        eprintln!(
+                            "[dex] preserve old generation {}: {error}",
+                            old_path.display()
+                        );
+                    }
+                }
+                self.quarantine_dex(pid, begin);
+                self.dex_cache.write().unwrap().remove(&key);
+                self.dex_sizes.write().unwrap().remove(&key);
+                self.ambiguous_dex.write().unwrap().remove(&key);
+                self.method_sig_cache
+                    .write()
+                    .unwrap()
+                    .retain(|(p, b, _), _| (*p, *b) != key);
+            }
+        }
+
+        fn accept_method_generation(&self, pid: u32, begin: u64, identity: u64) -> bool {
+            if identity == u64::MAX {
+                self.incomplete
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return false;
+            }
+            let key = (pid, begin);
+            let mut generations = self.dex_generations.write().unwrap();
+            match generations.get(&key).copied() {
+                Some(current) => current == identity,
+                None => {
+                    generations.insert(key, identity);
+                    true
+                }
+            }
+        }
+
+        fn set_process_identity(&self, identity: ProcessIdentity) {
+            self.process_identities
+                .write()
+                .unwrap()
+                .insert(identity.pid, identity);
+        }
+
+        fn remove_process_identity(&self, pid: u32) {
+            self.process_identities.write().unwrap().remove(&pid);
+        }
+
         fn observe_dex(&self, pid: u32, begin: u64, size: u32) {
             if !(DEX_HEADER_SIZE..=MAX_DEX_FILE_SIZE).contains(&size) {
                 self.quarantine_dex(pid, begin);
@@ -1510,15 +1705,128 @@ mod imp {
         }
 
         fn quarantine_dex(&self, pid: u32, begin: u64) {
+            self.incomplete
+                .store(true, std::sync::atomic::Ordering::Release);
             if self.ambiguous_dex.write().unwrap().insert((pid, begin)) {
                 eprintln!("[!] DEX identity changed at pid={pid} begin=0x{begin:x}; bytecode association disabled for this address");
             }
-            self.pending_dex.write().unwrap().remove(&(pid, begin));
+            if let Some(pending) = self.pending_dex.write().unwrap().remove(&(pid, begin)) {
+                self.incomplete
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let dir = self.output_dir.join("partial");
+                if fs::create_dir_all(&dir).is_ok() {
+                    let path = dir.join(format!("dex_{pid:x}_{begin:x}_conflict.partial"));
+                    if fs::rename(&pending.path, &path).is_ok() {
+                        let ranges: Vec<_> = pending
+                            .intervals
+                            .iter()
+                            .map(|(start, end)| [*start, *end])
+                            .collect();
+                        let manifest = path.with_extension("json");
+                        let payload = serde_json::to_vec_pretty(&serde_json::json!({
+                            "status":"partial", "pid":pid, "begin":begin,
+                            "expected_size":pending.total, "expected_generation":pending.identity,
+                            "covered_ranges":ranges, "target_elf_class":TARGET_ELF_CLASS,
+                            "runner_abi":RUNNER_ABI, "abi_scope":ABI_SCOPE,
+                            "reason":"conflicting chunks or DEX identity change"
+                        }))
+                        .unwrap_or_default();
+                        if let Err(error) = write_atomically(&manifest, &payload) {
+                            eprintln!("[partial] manifest {}: {error}", manifest.display());
+                        }
+                    }
+                }
+            }
             self.method_records.write().unwrap().remove(&(pid, begin));
             self.method_sig_cache
                 .write()
                 .unwrap()
                 .retain(|(p, b, _), _| (*p, *b) != (pid, begin));
+        }
+
+        fn save_received_dex(
+            &self,
+            pid: u32,
+            begin: u64,
+            size: u32,
+            expected_identity: u64,
+            temp: &std::path::Path,
+        ) -> Result<()> {
+            use sha2::{Digest as _, Sha256};
+            let file = fs::File::open(temp)?;
+            anyhow::ensure!(
+                file.metadata()?.len() == size as u64,
+                "chunk file size mismatch"
+            );
+            let mapped = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size as usize,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            anyhow::ensure!(
+                mapped != libc::MAP_FAILED,
+                "map received DEX: {}",
+                std::io::Error::last_os_error()
+            );
+            struct Mapping(*mut libc::c_void, usize);
+            impl Drop for Mapping {
+                fn drop(&mut self) {
+                    unsafe {
+                        libc::munmap(self.0, self.1);
+                    }
+                }
+            }
+            let mapping = Mapping(mapped, size as usize);
+            let bytes = unsafe { std::slice::from_raw_parts(mapping.0.cast::<u8>(), mapping.1) };
+            anyhow::ensure!(
+                DexParser::new(bytes).is_ok(),
+                "assembled chunks are not a valid DEX"
+            );
+            let generation = le64(bytes, 8).unwrap_or(0);
+            anyhow::ensure!(
+                expected_identity == u64::MAX || generation == expected_identity,
+                "chunk header generation disagrees with assembled DEX header"
+            );
+            let mut hasher = Sha256::new();
+            hasher.update(bytes);
+            let digest = hex::encode(hasher.finalize());
+            drop(mapping);
+            drop(file);
+            self.observe_dex_generation(pid, begin, generation);
+            let key = (pid, begin);
+            let mut cache = self.dex_cache.write().unwrap();
+            if let Some(previous) = cache.get(&key) {
+                let previous_hash = super::sha256_hex(&fs::read(previous)?);
+                if previous_hash == digest {
+                    fs::remove_file(temp)?;
+                    return Ok(());
+                }
+                self.quarantine_dex(pid, begin);
+            }
+            let ambiguous = self.ambiguous_dex.read().unwrap().contains(&key);
+            let stem = if ambiguous {
+                format!("dex_{pid:x}_{begin:x}_{digest}_{size:x}")
+            } else {
+                format!("dex_{pid:x}_{begin:x}_{size:x}")
+            };
+            let path = self.output_dir.join(format!("{stem}.dex"));
+            fs::rename(temp, &path)?;
+            cache.insert(key, path.clone());
+            self.pending_dex.write().unwrap().remove(&key);
+            self.note_output();
+            super::emit_jsonl_event(
+                "artifact",
+                serde_json::json!({"kind":"dex","path":path,"bytes":size,
+                "sha256":digest,"validation":"dex-parser",
+                "target_elf_class": TARGET_ELF_CLASS, "runner_abi": RUNNER_ABI,
+                "abi_scope": ABI_SCOPE, "success":true}),
+            );
+            Ok(())
         }
 
         fn save_dex(&self, pid: Option<u32>, begin: u64, size: u32, read: MemoryRead) {
@@ -1584,12 +1892,14 @@ mod imp {
                 return;
             }
             let Some(pid) = pid else { return };
+            let generation = le64(&bytes, 8).unwrap_or(0);
+            self.observe_dex_generation(pid, begin, generation);
             let key = (pid, begin);
             self.observe_dex(pid, begin, size);
             let hash = Self::dex_content_hash(&bytes);
             let mut cache = self.dex_cache.write().unwrap();
             if let Some(previous) = cache.get(&key) {
-                if previous == &bytes {
+                if fs::read(previous).ok().as_deref() == Some(bytes.as_slice()) {
                     return;
                 }
                 self.quarantine_dex(pid, begin);
@@ -1610,7 +1920,7 @@ mod imp {
                         .write()
                         .unwrap()
                         .retain(|(p, b, _), _| (*p, *b) != key);
-                    cache.insert(key, bytes);
+                    cache.insert(key, file_name.clone());
                     println!("Dex file saved to {}, size {}", file_name.display(), size);
                     super::emit_jsonl_event(
                         "artifact",
@@ -1620,11 +1930,18 @@ mod imp {
                             "bytes":size,
                             "sha256":sha256,
                             "validation":"dex-parser",
+                            "target_elf_class": TARGET_ELF_CLASS,
+                            "runner_abi": RUNNER_ABI,
+                            "abi_scope": ABI_SCOPE,
                             "success":true
                         }),
                     );
                 }
-                Err(err) => eprintln!("Write dexData failed for {}: {err}", file_name.display()),
+                Err(err) => {
+                    self.incomplete
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    eprintln!("Write dexData failed for {}: {err}", file_name.display());
+                }
             }
         }
 
@@ -1721,8 +2038,299 @@ mod imp {
             }
         }
 
+        /// Maps capture streams to a file; only one transfer window stays in
+        /// RAM. Validation maps the completed file read-only so the OS can reclaim
+        /// pages instead of retaining a Vec for every DEX in every process.
+        fn capture_remote_dex(
+            &self,
+            identity: &ProcessIdentity,
+            uid: u32,
+            begin: u64,
+            size: u32,
+            expected_generation: Option<u64>,
+        ) -> Result<()> {
+            use sha2::{Digest as _, Sha256};
+            use std::io::{Read, Write};
+            use std::os::fd::AsRawFd;
+            if let Some(reason) = self.should_skip_system(identity.pid, begin, size) {
+                self.note_skipped_dex(begin, size, &reason);
+                return Ok(());
+            }
+            let temp = self.output_dir.join(format!(
+                ".capture_{}_{}_{}.tmp",
+                identity.pid,
+                begin,
+                super::ATOMIC_WRITE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&temp)?;
+            let mut covered = Vec::new();
+            let mut offset = 0u32;
+            let mut hash = Sha256::new();
+            let mut complete = true;
+            let mut generation = None;
+            while offset < size {
+                if !keep_running() {
+                    complete = false;
+                    break;
+                }
+                let length = (size - offset).min(64 * 1024);
+                let read = read_remote_range(identity.pid, begin + offset as u64, length);
+                if offset == 0 && read.range_is_covered(8..16) {
+                    generation = le64(&read.bytes, 8);
+                    if expected_generation.is_some_and(|expected| {
+                        expected != u64::MAX && Some(expected) != generation
+                    }) {
+                        complete = false;
+                    }
+                }
+                for range in &read.ranges {
+                    covered.push((offset as usize + range.start, offset as usize + range.end));
+                }
+                if !read.is_complete() {
+                    complete = false;
+                }
+                file.write_all(&read.bytes)?;
+                hash.update(&read.bytes);
+                offset += length;
+            }
+            if offset < size {
+                let zeros = [0u8; 65536];
+                while offset < size {
+                    let length = (size - offset).min(zeros.len() as u32) as usize;
+                    file.write_all(&zeros[..length])?;
+                    hash.update(&zeros[..length]);
+                    offset += length as u32;
+                }
+            }
+            file.flush()?;
+            if process_identity(identity.pid, uid).as_ref() != Some(identity) {
+                complete = false;
+            }
+            let digest = hex::encode(hash.finalize());
+            if !complete {
+                self.incomplete
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let dir = self.output_dir.join("partial");
+                fs::create_dir_all(&dir)?;
+                let path = dir.join(format!(
+                    "dex_{:x}_{begin:x}_{size:x}_{digest}.partial",
+                    identity.pid
+                ));
+                fs::rename(&temp, &path)?;
+                let manifest = path.with_extension("json");
+                write_atomically(
+                    &manifest,
+                    &serde_json::to_vec_pretty(&serde_json::json!({
+                        "status":"partial", "pid":identity.pid,"start_time":identity.start_time,
+                        "target_elf_class": TARGET_ELF_CLASS, "runner_abi": RUNNER_ABI,
+                        "abi_scope": ABI_SCOPE,
+                        "begin":begin,"expected_size":size,
+                        "expected_generation":expected_generation,
+                        "observed_generation":generation,
+                        "covered_ranges":covered,
+                        "sha256":digest,"reason":"unreadable memory, identity change, or requested stop"
+                    }))?,
+                )?;
+                super::emit_jsonl_event(
+                    "artifact",
+                    serde_json::json!({"kind":"dex-partial","path":path,"manifest":manifest}),
+                );
+                return Ok(());
+            }
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size as usize,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            anyhow::ensure!(
+                ptr != libc::MAP_FAILED,
+                "map streamed DEX: {}",
+                std::io::Error::last_os_error()
+            );
+            struct Mapping(*mut libc::c_void, usize);
+            impl Drop for Mapping {
+                fn drop(&mut self) {
+                    unsafe {
+                        libc::munmap(self.0, self.1);
+                    }
+                }
+            }
+            let mapping = Mapping(ptr, size as usize);
+            let bytes = unsafe { std::slice::from_raw_parts(mapping.0.cast::<u8>(), mapping.1) };
+            let valid = DexParser::new(bytes).is_ok();
+            let generation = le64(bytes, 8).or(generation).unwrap_or(0);
+            drop(mapping);
+            if !valid {
+                self.incomplete
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let invalid_dir = self.output_dir.join("partial");
+                fs::create_dir_all(&invalid_dir)?;
+                let path = invalid_dir.join(format!(
+                    "invalid_{:x}_{begin:x}_{digest}.partial",
+                    identity.pid
+                ));
+                fs::rename(&temp, &path)?;
+                let manifest = path.with_extension("json");
+                let covered_ranges = if size == 0 {
+                    Vec::new()
+                } else {
+                    vec![[0, size]]
+                };
+                write_atomically(
+                    &manifest,
+                    &serde_json::to_vec_pretty(&serde_json::json!({
+                        "status":"partial", "pid":identity.pid, "start_time":identity.start_time,
+                        "target_elf_class":TARGET_ELF_CLASS, "runner_abi":RUNNER_ABI,
+                        "abi_scope":ABI_SCOPE, "begin":begin, "expected_size":size,
+                        "expected_generation":expected_generation,
+                        "observed_generation":generation, "covered_ranges":covered_ranges,
+                        "sha256":digest, "reason":"complete byte read failed DEX parser validation"
+                    }))?,
+                )?;
+                super::emit_jsonl_event(
+                    "artifact",
+                    serde_json::json!({
+                        "kind":"dex-partial", "path":path, "manifest":manifest
+                    }),
+                );
+                return Ok(());
+            }
+            self.observe_dex_generation(identity.pid, begin, generation);
+            let key = (identity.pid, begin);
+            let mut cache = self.dex_cache.write().unwrap();
+            if let Some(previous) = cache.get(&key) {
+                let mut a = fs::File::open(previous)?;
+                let mut b = fs::File::open(&temp)?;
+                let mut left = [0u8; 65536];
+                let mut right = [0u8; 65536];
+                let mut equal = a.metadata()?.len() == b.metadata()?.len();
+                while equal {
+                    let n = a.read(&mut left)?;
+                    let m = b.read(&mut right)?;
+                    if n != m || left[..n] != right[..m] {
+                        equal = false;
+                        break;
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                if equal {
+                    fs::remove_file(&temp)?;
+                    return Ok(());
+                }
+                self.quarantine_dex(identity.pid, begin);
+            }
+            let ambiguous = self.ambiguous_dex.read().unwrap().contains(&key);
+            let stem = if ambiguous {
+                format!("dex_{:x}_{begin:x}_{digest}_{size:x}", identity.pid)
+            } else {
+                format!("dex_{:x}_{begin:x}_{size:x}", identity.pid)
+            };
+            let path = self.output_dir.join(format!("{stem}.dex"));
+            fs::rename(&temp, &path)?;
+            cache.insert(key, path.clone());
+            self.pending_dex.write().unwrap().remove(&key);
+            self.note_output();
+            super::emit_jsonl_event(
+                "artifact",
+                serde_json::json!({"kind":"dex","path":path,
+                "bytes":size,"sha256":digest,"validation":"dex-parser","success":true}),
+            );
+            Ok(())
+        }
+
+        fn forget_process(&self, pid: u32) {
+            // Do not associate an old address with a newly born process.
+            let addresses: Vec<_> = self
+                .dex_cache
+                .read()
+                .unwrap()
+                .keys()
+                .filter(|(p, _)| *p == pid)
+                .copied()
+                .collect();
+            for (_, begin) in addresses {
+                self.quarantine_dex(pid, begin);
+            }
+            self.ambiguous_dex
+                .write()
+                .unwrap()
+                .retain(|(p, _)| *p != pid);
+            self.dex_sizes
+                .write()
+                .unwrap()
+                .retain(|(p, _), _| *p != pid);
+            self.dex_generations
+                .write()
+                .unwrap()
+                .retain(|(p, _), _| *p != pid);
+            self.remove_process_identity(pid);
+            self.maps_cache.write().unwrap().remove(&pid);
+            self.method_sig_cache
+                .write()
+                .unwrap()
+                .retain(|(p, _, _), _| *p != pid);
+            self.native_elf_cache
+                .write()
+                .unwrap()
+                .retain(|(p, _)| *p != pid);
+        }
+
+        fn preserve_pending(&self) {
+            let pending = std::mem::take(&mut *self.pending_dex.write().unwrap());
+            for ((pid, begin), entry) in pending {
+                self.incomplete
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let dir = self.output_dir.join("partial");
+                if let Err(error) = fs::create_dir_all(&dir) {
+                    eprintln!("[partial] create {}: {error}", dir.display());
+                    continue;
+                }
+                let path = dir.join(format!("dex_{pid:x}_{begin:x}_{}.partial", entry.total));
+                if let Err(error) = fs::rename(&entry.path, &path) {
+                    eprintln!("[partial] preserve {}: {error}", entry.path.display());
+                    continue;
+                }
+                let manifest = path.with_extension("json");
+                let ranges: Vec<_> = entry
+                    .intervals
+                    .iter()
+                    .map(|(start, end)| [*start, *end])
+                    .collect();
+                if let Err(error) = write_atomically(
+                    &manifest,
+                    &serde_json::to_vec_pretty(&serde_json::json!({
+                        "status":"partial", "pid":pid,"begin":begin,"expected_size":entry.total,
+                        "expected_generation":entry.identity,
+                        "target_elf_class":TARGET_ELF_CLASS, "runner_abi":RUNNER_ABI,
+                        "abi_scope":ABI_SCOPE,
+                        "covered_ranges":ranges,"reason":"capture stopped before all chunks arrived"
+                    }))
+                    .unwrap_or_default(),
+                ) {
+                    eprintln!("[partial] manifest {}: {error}", manifest.display());
+                }
+                super::emit_jsonl_event(
+                    "artifact",
+                    serde_json::json!({"kind":"dex-partial","path":path,"manifest":manifest}),
+                );
+            }
+        }
+
         /// Records that one more file reached the output directory.
         fn note_output(&self) {
+            self.activity
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.produced
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Ok(mut slot) = self.last_output_at.lock() {
@@ -1761,72 +2369,20 @@ mod imp {
                 .unwrap_or(0)
         }
 
-        /// Finds Application subclasses in a DEX the target has just registered.
-        ///
-        /// This is runtime information: it reads the DEX from the live process
-        /// and reports what ART is about to load, not what an APK contains on
-        /// disk. A subclass found here is one the framework can instantiate; the
-        /// constructor observation below confirms which one it actually did.
-        fn scan_application_classes(&self, pid: u32, begin: u64, size: u32) {
-            self.registered_dexes.write().unwrap().insert((pid, begin));
-            let bytes = match self.dex_cache.read().unwrap().get(&(pid, begin)) {
-                Some(bytes) => bytes.clone(),
-                None => match read_remote_mem(pid, begin, size) {
-                    Ok(bytes) if bytes.len() == size as usize => bytes,
-                    _ => return,
-                },
-            };
-            let Ok(parser) = DexParser::new(&bytes) else {
-                return;
-            };
-            let hierarchy: std::collections::BTreeMap<String, String> =
-                parser.class_hierarchy().into_iter().collect();
-            for (descriptor, _) in hierarchy.iter() {
-                let chain = crate::application::chain_for(descriptor, &hierarchy);
-                if chain.is_empty()
-                    || chain.last().map(String::as_str) != Some("android.app.Application")
-                {
-                    continue;
-                }
-                let class_name = crate::application::descriptor_to_class(descriptor);
-                {
-                    let mut seen = self.live_seen.write().unwrap();
-                    if !seen.insert(format!("declared:{class_name}")) {
-                        continue;
-                    }
-                }
-                if self.trace {
-                    println!("[app] {class_name} registered in dex 0x{begin:x}");
-                }
-                // Kept in the same table as the constructed classes so the
-                // report shows one ordered list: a class registered by ART and a
-                // class whose constructor ran are two observations of the same
-                // candidate, not two candidates.
-                let mut list = self.live_applications.write().unwrap();
-                if !list.iter().any(|row| row.class_name == class_name) {
-                    let order = list.len() as u64 + 1;
-                    list.push(crate::application::LiveApplication {
-                        order,
-                        class_name: class_name.clone(),
-                        chain,
-                        wraps_application: false,
-                        lifecycle: Vec::new(),
-                    });
-                }
-            }
-        }
-
-        /// Records an Application subclass when its constructor actually runs.
-        ///
-        /// Reads the method table directly instead of parsing a rendered name:
-        /// `get_method_info` already returns the declaring class and the method
-        /// name, so there is no string round trip to get wrong.
+        /// Records an unconfirmed Application-class/method diagnostic candidate.
+        /// A method's declaring class does not identify the runtime receiver or
+        /// prove that the framework retained this instance.
         fn record_live_application(&self, pid: u32, begin: u64, size: u32, method_idx: u32) {
             // The cached copy only exists after a DEX has been saved, and the
             // Application constructor runs before that in a cold start. Reading
             // the file straight out of the target process covers that window, so
             // identification does not depend on which event arrived first.
-            let cached = self.dex_cache.read().unwrap().get(&(pid, begin)).cloned();
+            let cached = self
+                .dex_cache
+                .read()
+                .unwrap()
+                .get(&(pid, begin))
+                .and_then(|path| fs::read(path).ok());
             let bytes = match cached {
                 Some(bytes) => bytes,
                 None => match read_remote_mem(pid, begin, size) {
@@ -1842,10 +2398,8 @@ mod imp {
             };
             let hierarchy: std::collections::BTreeMap<String, String> =
                 parser.class_hierarchy().into_iter().collect();
-            // Framework lifecycle calls are the proof of which instance is live:
-            // the class whose constructor ran is only a candidate, while a class
-            // that received `attachBaseContext` is the object the framework
-            // attached and the app actually uses.
+            // This is the declaring DEX class for an observed method; neither
+            // constructor entry nor lifecycle method identifies its receiver.
             let is_lifecycle = matches!(
                 info.method_name.as_str(),
                 "attachBaseContext" | "onCreate" | "onConfigurationChanged" | "onLowMemory"
@@ -1853,9 +2407,8 @@ mod imp {
             if info.method_name != "<init>" && !is_lifecycle {
                 return;
             }
-            // A component factory is installed by subclassing the framework's
-            // factory; its constructor running is the runtime proof that this
-            // class is the one intercepting component creation.
+            // A constructor event proves only that code declared by this class
+            // ran; it does not prove the factory was configured or retained.
             let is_factory = crate::application::inherits(
                 &info.class_name,
                 "Landroid/app/AppComponentFactory;",
@@ -1923,8 +2476,12 @@ mod imp {
                 .read()
                 .unwrap()
                 .get(&(pid, begin))
-                .and_then(|dex| DexParser::new(dex).ok())
-                .and_then(|parser| parser.get_method_info(method_idx).ok())
+                .and_then(|path| fs::read(path).ok())
+                .and_then(|bytes| {
+                    DexParser::new(&bytes)
+                        .ok()
+                        .and_then(|parser| parser.get_method_info(method_idx).ok())
+                })
                 .map(|method| method.pretty_method())
                 .unwrap_or_else(|| format!("method_idx_{method_idx}"));
 
@@ -1953,7 +2510,8 @@ mod imp {
                     .read()
                     .unwrap()
                     .get(&(pid, begin))
-                    .map(|dex| dex.len() as u32);
+                    .and_then(|path| fs::metadata(path).ok())
+                    .map(|metadata| metadata.len() as u32);
                 // Without a real size we'd write `dex_<begin>_0_code.json`
                 // and the fix stage would never find a matching DEX, which
                 // both pollutes the output dir and is misleading. Skip these
@@ -1980,24 +2538,6 @@ mod imp {
                 );
             }
             Ok(())
-        }
-
-        fn scan_uid_maps_once(&self, uid: u32) -> usize {
-            match scan_uid_maps(uid, self.trace) {
-                Ok(found) => {
-                    let count = found.len();
-                    for (pid, begin, size, read) in found {
-                        self.save_dex_read(Some(pid), begin, size, None, read);
-                    }
-                    count
-                }
-                Err(err) => {
-                    if self.trace {
-                        eprintln!("maps scan skipped: {err:#}");
-                    }
-                    0
-                }
-            }
         }
 
         /// Reads anonymous executable mappings of one process and saves any ELF.
@@ -2031,344 +2571,534 @@ mod imp {
                 }
             }
         }
-
-        fn save_scanned_dexes(&self, pid: Option<u32>, dexes: Vec<(u64, u32, MemoryRead)>) {
-            for (begin, size, read) in dexes {
-                self.save_dex_read(pid, begin, size, None, read);
-            }
-        }
-
-        fn spawn_maps_scan(self: &Arc<Self>, uid: u32, pid: Option<u32>) -> thread::JoinHandle<()> {
-            let state = Arc::clone(self);
-            thread::spawn(move || match pid {
-                Some(pid) => {
-                    // Same reasoning as the uid path: keep sampling while the run
-                    // is live, because the target keeps publishing DEX mappings.
-                    let mut round = 0u32;
-                    while shutdown::keep_running() {
-                        match scan_process_maps(pid) {
-                            Ok(dexes) => state.save_scanned_dexes(Some(pid), dexes),
-                            Err(err) => {
-                                if state.trace {
-                                    eprintln!("maps scan failed for pid {pid}: {err:#}");
-                                }
-                                break;
-                            }
-                        }
-                        round += 1;
-                        let wait = if round <= 10 { 2 } else { 5 };
-                        for _ in 0..wait * 4 {
-                            if !shutdown::keep_running() {
-                                return;
-                            }
-                            thread::sleep(Duration::from_millis(250));
-                        }
-                    }
-                    if let Ok(dexes) = scan_process_maps(pid) {
-                        state.save_scanned_dexes(Some(pid), dexes);
-                    }
-                }
-                None => {
-                    // Keep scanning for the whole run, not just the startup
-                    // window. A packer decrypts lazily: each screen the user
-                    // opens can publish new DEX mappings, so a scan that stops
-                    // after a few seconds misses everything loaded later.
-                    //
-                    // The interval starts short (the cold-start burst is the
-                    // densest) and relaxes to a steady cadence; content hashes
-                    // make repeated scans cheap to discard at save time.
-                    let mut round = 0u32;
-                    let mut scanned_pids: std::collections::HashSet<u32> =
-                        std::collections::HashSet::new();
-                    while shutdown::keep_running() {
-                        let before = state.scan_uid_maps_once(uid);
-                        // Multi-process apps (and packers that decrypt in a
-                        // helper process) publish DEX mappings under their own
-                        // pid. Scan each newly seen pid once so those files are
-                        // not missed just because the main process was scanned.
-                        if let Ok(pids) = pids_for_uid(uid) {
-                            for pid in pids {
-                                if scanned_pids.insert(pid) {
-                                    if state.trace {
-                                        println!("[scan] new process pid {pid}");
-                                    }
-                                    if let Ok(dexes) = scan_process_maps(pid) {
-                                        state.save_scanned_dexes(Some(pid), dexes);
-                                    }
-                                    state.scan_anonymous_exec(pid);
-                                }
-                            }
-                        }
-                        round += 1;
-                        let wait = if round <= 10 { 2 } else { 5 };
-                        if state.trace && before > 0 {
-                            println!("[scan] round {round}: {before} region(s)");
-                        }
-                        // Sleep in short slices so a stop request is honoured fast.
-                        for _ in 0..wait * 4 {
-                            if !shutdown::keep_running() {
-                                return;
-                            }
-                            thread::sleep(Duration::from_millis(250));
-                        }
-                    }
-                    // One last pass after the stop request, to pick up files that
-                    // appeared between the previous scan and shutdown.
-                    state.scan_uid_maps_once(uid);
-                }
-            })
-        }
     }
 
-    pub fn run(config: DumpConfig) -> Result<()> {
-        fs::create_dir_all(&config.out).with_context(|| {
-            format!("failed to create output directory {}", config.out.display())
-        })?;
-        // Archive every event into the run's own directory so the record survives
-        // after the UI is closed. Failure to open is not fatal: the dump itself
-        // still works without a log.
-        if let Err(error) = super::open_run_log(&config.out) {
-            eprintln!("[!] 无法写入运行日志：{error}");
-        }
-        super::emit_jsonl_event(
-            "phase",
-            serde_json::json!({"name":"initialize","status":"started"}),
-        );
+    struct BpfCapture {
+        ebpf: Option<aya::Ebpf>,
+        links: Vec<UProbeLink>,
+        incomplete: bool,
+        events: RingBuf<aya::maps::MapData>,
+        method_events: RingBuf<aya::maps::MapData>,
+        dex_chunks: RingBuf<aya::maps::MapData>,
+        read_failures: RingBuf<aya::maps::MapData>,
+        layout_debug_events: RingBuf<aya::maps::MapData>,
+        native_buffer_events: RingBuf<aya::maps::MapData>,
+        jni_events: RingBuf<aya::maps::MapData>,
+    }
 
-        // All three modes share one lifecycle: attach what the mode needs,
-        // announce readiness so the host launches the target, wait for the
-        // process, then collect until output goes quiet. maps-only differs only
-        // in that its "attachment" step is empty — it reads memory directly.
-        let maps_only = !config.probe_mode.uses_bpf();
-        if maps_only && !config.maps_scan {
-            anyhow::bail!("--probe-mode maps-only requires maps scan; remove --no-maps-scan");
-        }
-        if maps_only {
-            println!("[+] maps-only mode: no uprobes will be attached");
-            install_signal_handlers();
-            super::emit_jsonl_event(
-                "progress",
-                serde_json::json!({"stage": "armed", "message": "no probes needed; launch the target"}),
-            );
-            let pipe = run_maps_only(&config);
-            return pipe;
-        }
-
-        let targets =
-            art::find_art_offsets(&config.libart, config.execute_offset, config.nterp_offset)
-                .with_context(|| {
+    impl BpfCapture {
+        fn attach(config: &DumpConfig, pid: u32) -> Result<Self> {
+            anyhow::ensure!(pid > 0 && pid <= i32::MAX as u32, "invalid target PID");
+            let targets =
+                art::find_art_offsets(&config.libart, config.execute_offset, config.nterp_offset)
+                    .with_context(|| {
                     format!(
                         "failed to locate ART hook targets in {}",
                         config.libart.display()
                     )
                 })?;
-        print_target("Execute", targets.execute);
-        print_target("ExecuteNterpImpl", targets.execute_nterp);
-        print_target(
-            "ExecuteNterpWithClinitImpl",
-            targets.execute_nterp_with_clinit,
-        );
-        print_target("VerifyClass", targets.verify_class);
-        print_target("DexFile::DexFile", targets.dex_file_ctor);
-        print_target("ClassLinker::RegisterDexFile", targets.register_dex_file);
-        println!(
-            "[+] nterp_op_invoke_* pattern targets: {}",
-            targets.nterp_invoke_addrs.len()
-        );
-        let runtime_layout = match config.runtime_layout {
-            Some(layout) => layout,
-            None => art::resolve_runtime_layout(&config.libart).with_context(|| {
-                format!(
-                    "failed to resolve ART layout for {}",
-                    config.libart.display()
-                )
-            })?,
-        };
-        println!("[+] ART runtime layout: {}", runtime_layout.summary());
-
-        let asset_btf = load_asset_btf();
-        let mut loader = EbpfLoader::new();
-        if let Some(btf) = asset_btf.as_ref() {
-            loader.btf(Some(btf));
-        }
-        bump_memlock_rlimit();
-        let mut ebpf = loader
-            .load(BPF_OBJECT)
-            .context("failed to load eBPF object")?;
-
-        let native_probe_events_enabled = config.native_buffer_scan || config.native_elf_scan;
-        let mut config_map: AyaHashMap<&mut MapData, u32, BpfConfig> =
-            AyaHashMap::try_from(ebpf.map_mut("config_map").context("config_map not found")?)?;
-        config_map.insert(
-            0,
-            BpfConfig {
-                uid: config.uid,
-                pid: config.pid.map(|p| p as i32).unwrap_or(-1),
-                code_item_fallback: u32::from(config.code_item_fallback),
-                debug_layout: u32::from(config.debug_layout),
-                native_buffer_scan: u32::from(native_probe_events_enabled),
-                reserved: 0,
-            },
-            0,
-        )?;
-        let mut layout_map: AyaHashMap<&mut MapData, u32, art::ArtRuntimeLayout> =
-            AyaHashMap::try_from(
-                ebpf.map_mut("art_layout_map")
-                    .context("art_layout_map not found")?,
-            )?;
-        layout_map.insert(0, runtime_layout, 0)?;
-        println!("[+] Filtering on uid {}", config.uid);
-
-        let mut attached_art = 0usize;
-        if config.probe_mode.attaches_interpreter() {
-            if let Some(target) = targets.execute {
-                attach_probe(
-                    &mut ebpf,
-                    "uprobe_libart_execute",
-                    &config.libart,
-                    target.addr,
-                )
-                .context("failed to attach Execute uprobe")?;
-                attached_art += 1;
-            }
-            if let Some(target) = targets.execute_nterp {
-                attach_probe(
-                    &mut ebpf,
-                    "uprobe_libart_executeNterpImpl",
-                    &config.libart,
-                    target.addr,
-                )
-                .context("failed to attach ExecuteNterpImpl uprobe")?;
-                attached_art += 1;
-            }
-            if let Some(target) = targets.execute_nterp_with_clinit {
-                attach_probe(
-                    &mut ebpf,
-                    "uprobe_libart_executeNterpImpl",
-                    &config.libart,
-                    target.addr,
-                )
-                .context("failed to attach ExecuteNterpWithClinitImpl uprobe")?;
-                attached_art += 1;
-            }
-
-            for target in targets.nterp_invoke_addrs {
-                if let Err(err) = attach_probe(
-                    &mut ebpf,
-                    "uprobe_libart_nterpOpInvoke",
-                    &config.libart,
-                    target.addr,
-                ) {
-                    eprintln!(
-                        "[-] failed to attach nterp_op_invoke_* at 0x{:x}: {err:#}",
-                        target.addr
-                    );
-                }
-            }
-        }
-        if config.probe_mode.attaches_lifecycle() {
-            if let Some(target) = targets.dex_file_ctor {
-                if let Err(err) = attach_probe(
-                    &mut ebpf,
-                    "uprobe_libart_dexFileCtor",
-                    &config.libart,
-                    target.addr,
-                ) {
-                    eprintln!(
-                        "[-] failed to attach DexFile::DexFile at 0x{:x}: {err:#}",
-                        target.addr
-                    );
-                } else {
-                    attached_art += 1;
-                }
-            }
-            if let Some(target) = targets.register_dex_file {
-                if let Err(err) = attach_probe(
-                    &mut ebpf,
-                    "uprobe_libart_registerDexFile",
-                    &config.libart,
-                    target.addr,
-                ) {
-                    eprintln!(
-                        "[-] failed to attach RegisterDexFile at 0x{:x}: {err:#}",
-                        target.addr
-                    );
-                } else {
-                    attached_art += 1;
-                }
-            }
-            // Extra DexFile discovery path: VerifyClass hands us a DexFile*
-            // even on ROMs where the DexFile constructor is inlined. Garbage
-            // pointers are filtered out by the size/magic checks in BPF.
-            if let Some(target) = targets.verify_class {
-                if let Err(err) = attach_probe(
-                    &mut ebpf,
-                    "uprobe_libart_verifyClass",
-                    &config.libart,
-                    target.addr,
-                ) {
-                    eprintln!(
-                        "[-] failed to attach VerifyClass at 0x{:x}: {err:#}",
-                        target.addr
-                    );
-                } else {
-                    attached_art += 1;
-                }
-            }
-            // JNI RegisterNatives: recover names for dynamically-registered
-            // native methods. Best-effort — skipped when the offset can't be
-            // located (symbol, or string xref on stripped ART).
-            match art::find_register_natives_offset(&config.libart, config.register_natives_offset)
-            {
-                Some(addr) => match attach_probe(
-                    &mut ebpf,
-                    "uprobe_libart_registerNatives",
-                    &config.libart,
-                    addr,
-                ) {
-                    Ok(()) => {
-                        attached_art += 1;
-                        println!("[+] JNI RegisterNatives hook enabled (libart offset 0x{addr:x})");
-                    }
-                    Err(err) => {
-                        eprintln!("[-] failed to attach RegisterNatives at 0x{addr:x}: {err:#}")
-                    }
-                },
-                None => {
-                    println!("[-] RegisterNatives offset not found in libart; JNI name recovery disabled")
-                }
-            }
-        }
-        if attached_art == 0 {
-            anyhow::bail!(
-                "no ART uprobe was attached for probe mode {}",
-                config.probe_mode.label()
+            print_target("Execute", targets.execute);
+            print_target("ExecuteNterpImpl", targets.execute_nterp);
+            print_target(
+                "ExecuteNterpWithClinitImpl",
+                targets.execute_nterp_with_clinit,
             );
-        }
-
-        if native_probe_events_enabled && config.probe_mode.attaches_native_buffer() {
-            if let Some(libc_path) = resolve_libc_path(config.libc.as_deref()) {
-                attach_native_buffer_probes(&mut ebpf, &libc_path);
-            } else {
-                eprintln!("[-] libc not found; native scan disabled");
-            }
-        } else if native_probe_events_enabled && !config.probe_mode.attaches_native_buffer() {
+            print_target("VerifyClass", targets.verify_class);
+            print_target("DexFile::DexFile", targets.dex_file_ctor);
+            print_target("ClassLinker::RegisterDexFile", targets.register_dex_file);
             println!(
-                "[+] Native probes skipped by probe mode {}",
-                config.probe_mode.label()
+                "[+] nterp_op_invoke_* pattern targets: {}",
+                targets.nterp_invoke_addrs.len()
             );
+            let runtime_layout = match config.runtime_layout {
+                Some(layout) => layout,
+                None => art::resolve_runtime_layout(&config.libart).with_context(|| {
+                    format!(
+                        "failed to resolve ART layout for {}",
+                        config.libart.display()
+                    )
+                })?,
+            };
+            println!("[+] ART runtime layout: {}", runtime_layout.summary());
+
+            let asset_btf = load_asset_btf();
+            let mut loader = EbpfLoader::new();
+            if let Some(btf) = asset_btf.as_ref() {
+                loader.btf(Some(btf));
+            }
+            bump_memlock_rlimit();
+            let mut ebpf = loader
+                .load(BPF_OBJECT)
+                .context("failed to load eBPF object")?;
+
+            let native_probe_events_enabled = config.native_buffer_scan || config.native_elf_scan;
+            let mut config_map: AyaHashMap<&mut MapData, u32, BpfConfig> =
+                AyaHashMap::try_from(ebpf.map_mut("config_map").context("config_map not found")?)?;
+            config_map.insert(
+                0,
+                BpfConfig {
+                    uid: config.uid,
+                    pid: pid as i32,
+                    code_item_fallback: u32::from(config.code_item_fallback),
+                    debug_layout: u32::from(config.debug_layout),
+                    native_buffer_scan: u32::from(native_probe_events_enabled),
+                    reserved: 0,
+                },
+                0,
+            )?;
+            let mut layout_map: AyaHashMap<&mut MapData, u32, art::ArtRuntimeLayout> =
+                AyaHashMap::try_from(
+                    ebpf.map_mut("art_layout_map")
+                        .context("art_layout_map not found")?,
+                )?;
+            layout_map.insert(0, runtime_layout, 0)?;
+            println!("[+] Filtering on uid {}", config.uid);
+
+            let mut attached_art = 0usize;
+            let mut capture_incomplete = false;
+            let mut links = Vec::new();
+            if config.probe_mode.attaches_interpreter() {
+                if let Some(target) = targets.execute {
+                    attach_probe(
+                        &mut ebpf,
+                        pid,
+                        "uprobe_libart_execute",
+                        &config.libart,
+                        target.addr,
+                        &mut links,
+                    )
+                    .context("failed to attach Execute uprobe")?;
+                    attached_art += 1;
+                }
+                if let Some(target) = targets.execute_nterp {
+                    attach_probe(
+                        &mut ebpf,
+                        pid,
+                        "uprobe_libart_executeNterpImpl",
+                        &config.libart,
+                        target.addr,
+                        &mut links,
+                    )
+                    .context("failed to attach ExecuteNterpImpl uprobe")?;
+                    attached_art += 1;
+                }
+                if let Some(target) = targets.execute_nterp_with_clinit {
+                    attach_probe(
+                        &mut ebpf,
+                        pid,
+                        "uprobe_libart_executeNterpImpl",
+                        &config.libart,
+                        target.addr,
+                        &mut links,
+                    )
+                    .context("failed to attach ExecuteNterpWithClinitImpl uprobe")?;
+                    attached_art += 1;
+                }
+
+                if !targets.nterp_invoke_addrs.is_empty() {
+                    capture_incomplete = true;
+                    eprintln!("[!] Internal nterp handler candidates have no verified argument ABI; entry-style attachment disabled");
+                }
+            }
+            if config.probe_mode.attaches_lifecycle() {
+                if let Some(target) = targets.dex_file_ctor {
+                    if let Err(err) = attach_probe(
+                        &mut ebpf,
+                        pid,
+                        "uprobe_libart_dexFileCtor",
+                        &config.libart,
+                        target.addr,
+                        &mut links,
+                    ) {
+                        capture_incomplete = true;
+                        eprintln!(
+                            "[-] failed to attach DexFile::DexFile at 0x{:x}: {err:#}",
+                            target.addr
+                        );
+                    } else {
+                        attached_art += 1;
+                    }
+                }
+                if let Some(target) = targets.register_dex_file {
+                    if let Err(err) = attach_probe(
+                        &mut ebpf,
+                        pid,
+                        "uprobe_libart_registerDexFile",
+                        &config.libart,
+                        target.addr,
+                        &mut links,
+                    ) {
+                        capture_incomplete = true;
+                        eprintln!(
+                            "[-] failed to attach RegisterDexFile at 0x{:x}: {err:#}",
+                            target.addr
+                        );
+                    } else {
+                        attached_art += 1;
+                    }
+                }
+                // Extra DexFile discovery path: VerifyClass hands us a DexFile*
+                // even on ROMs where the DexFile constructor is inlined. Garbage
+                // pointers are filtered out by the size/magic checks in BPF.
+                if let Some(target) = targets.verify_class {
+                    if let Err(err) = attach_probe(
+                        &mut ebpf,
+                        pid,
+                        "uprobe_libart_verifyClass",
+                        &config.libart,
+                        target.addr,
+                        &mut links,
+                    ) {
+                        capture_incomplete = true;
+                        eprintln!(
+                            "[-] failed to attach VerifyClass at 0x{:x}: {err:#}",
+                            target.addr
+                        );
+                    } else {
+                        attached_art += 1;
+                    }
+                }
+                // JNI RegisterNatives: recover names for dynamically-registered
+                // native methods. Best-effort — skipped when the offset can't be
+                // located (symbol, or string xref on stripped ART).
+                match art::find_register_natives_offset(
+                    &config.libart,
+                    config.register_natives_offset,
+                ) {
+                    Some(addr) => match attach_probe(
+                        &mut ebpf,
+                        pid,
+                        "uprobe_libart_registerNatives",
+                        &config.libart,
+                        addr,
+                        &mut links,
+                    ) {
+                        Ok(()) => {
+                            attached_art += 1;
+                            println!(
+                                "[+] JNI RegisterNatives hook enabled (libart offset 0x{addr:x})"
+                            );
+                        }
+                        Err(err) => {
+                            capture_incomplete = true;
+                            eprintln!("[-] failed to attach RegisterNatives at 0x{addr:x}: {err:#}")
+                        }
+                    },
+                    None => {
+                        capture_incomplete = true;
+                        println!("[-] RegisterNatives offset not found in libart; JNI name recovery disabled")
+                    }
+                }
+            }
+            if config.probe_mode.attaches_interpreter()
+                && targets.execute.is_none()
+                && targets.execute_nterp.is_none()
+            {
+                capture_incomplete = true;
+            }
+            if config.probe_mode.attaches_lifecycle()
+                && (targets.dex_file_ctor.is_none()
+                    || targets.register_dex_file.is_none()
+                    || targets.verify_class.is_none())
+            {
+                capture_incomplete = true;
+            }
+            if attached_art == 0 {
+                anyhow::bail!(
+                    "no ART uprobe was attached for probe mode {}",
+                    config.probe_mode.label()
+                );
+            }
+
+            if native_probe_events_enabled && config.probe_mode.attaches_native_buffer() {
+                if let Some(libc_path) = resolve_libc_path(config.libc.as_deref()) {
+                    if attach_native_buffer_probes(&mut ebpf, pid, &libc_path, &mut links) == 0 {
+                        capture_incomplete = true;
+                    }
+                } else {
+                    capture_incomplete = true;
+                    eprintln!("[-] libc not found; native scan disabled");
+                }
+            } else if native_probe_events_enabled && !config.probe_mode.attaches_native_buffer() {
+                println!(
+                    "[+] Native probes skipped by probe mode {}",
+                    config.probe_mode.label()
+                );
+            }
+
+            let events =
+                RingBuf::try_from(ebpf.take_map("events").context("events map not found")?)?;
+            let method_events = RingBuf::try_from(
+                ebpf.take_map("method_events")
+                    .context("method_events map not found")?,
+            )?;
+            let dex_chunks = RingBuf::try_from(
+                ebpf.take_map("dex_chunks")
+                    .context("dex_chunks map not found")?,
+            )?;
+            let read_failures = RingBuf::try_from(
+                ebpf.take_map("read_failures")
+                    .context("read_failures map not found")?,
+            )?;
+            let layout_debug_events = RingBuf::try_from(
+                ebpf.take_map("layout_debug_events")
+                    .context("layout_debug_events map not found")?,
+            )?;
+            let native_buffer_events = RingBuf::try_from(
+                ebpf.take_map("native_buffer_events")
+                    .context("native_buffer_events map not found")?,
+            )?;
+            let jni_events = RingBuf::try_from(
+                ebpf.take_map("jni_events")
+                    .context("jni_events map not found")?,
+            )?;
+
+            Ok(Self {
+                ebpf: Some(ebpf),
+                links,
+                incomplete: capture_incomplete,
+                events,
+                method_events,
+                dex_chunks,
+                read_failures,
+                layout_debug_events,
+                native_buffer_events,
+                jni_events,
+            })
         }
+        fn drain(&mut self, state: &DumpState, final_pass: bool) {
+            macro_rules! drain {
+                ($ring:ident, $handler:ident) => {
+                    if final_pass {
+                        drain_final_ring(&mut self.$ring, |data| state.$handler(data));
+                    } else {
+                        drain_ring(&mut self.$ring, |data| state.$handler(data));
+                    }
+                };
+            }
+            drain!(events, handle_dex_event);
+            drain!(method_events, handle_method_event);
+            drain!(dex_chunks, handle_dex_chunk);
+            drain!(read_failures, handle_read_failure);
+            drain!(layout_debug_events, handle_layout_debug_event);
+            drain!(native_buffer_events, handle_native_buffer_event);
+            drain!(jni_events, handle_jni_event);
+        }
+        fn detach(&mut self, state: &DumpState) {
+            if let Some(ebpf) = self.ebpf.take() {
+                self.links.clear();
+                let loss = ebpf
+                    .map("capture_losses")
+                    .and_then(|map| aya::maps::Array::<_, u64>::try_from(map).ok())
+                    .and_then(|map| map.get(&0, 0).ok())
+                    .unwrap_or(0);
+                if loss > 0 {
+                    state
+                        .incomplete
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    super::emit_jsonl_event(
+                        "warning",
+                        serde_json::json!({"kind":"producer_loss","count":loss}),
+                    );
+                }
+                drop(ebpf);
+            }
+        }
+    }
 
+    #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+    struct ProcessIdentity {
+        pid: u32,
+        uid: u32,
+        start_time: u64,
+        parent: u32,
+        name: String,
+    }
+
+    fn package_process(name: &str, package: &str) -> bool {
+        name == package
+            || name
+                .strip_prefix(package)
+                .is_some_and(|rest| rest.starts_with(':'))
+    }
+
+    fn process_identity(pid: u32, uid: u32) -> Option<ProcessIdentity> {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        if !status.lines().any(|line| uid_line_matches(line, uid)) {
+            return None;
+        }
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields: Vec<_> = stat.rsplit_once(") ")?.1.split_whitespace().collect();
+        let start_time = fields.get(19)?.parse().ok()?;
+        let parent = fields.get(1)?.parse().ok()?;
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let name = String::from_utf8_lossy(cmdline.split(|b| *b == 0).next()?).into_owned();
+        Some(ProcessIdentity {
+            pid,
+            uid,
+            start_time,
+            parent,
+            name,
+        })
+    }
+
+    fn target_processes(config: &DumpConfig) -> Result<Vec<ProcessIdentity>> {
+        let all: Vec<_> = pids_for_uid(config.uid)?
+            .into_iter()
+            .filter_map(|pid| process_identity(pid, config.uid))
+            .collect();
+        let mut selected: Vec<_> = all
+            .iter()
+            .filter(|identity| {
+                let named = config
+                    .package_name
+                    .as_deref()
+                    .is_none_or(|package| package_process(&identity.name, package));
+                named && config.pid.is_none_or(|pid| pid == identity.pid)
+            })
+            .cloned()
+            .collect();
+        // A child may exec under another name. Accept it only with a verified
+        // same-UID parent chain rooted in a named target, not merely the UID.
+        loop {
+            let before = selected.len();
+            for identity in &all {
+                if !selected.iter().any(|p| p.pid == identity.pid)
+                    && selected.iter().any(|p| p.pid == identity.parent)
+                {
+                    selected.push(identity.clone());
+                }
+            }
+            if selected.len() == before {
+                break;
+            }
+        }
+        selected.sort_by_key(|identity| identity.pid);
+        Ok(selected)
+    }
+
+    fn control_requested(config: &DumpConfig) -> bool {
+        config
+            .control_file
+            .as_ref()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .is_some_and(|text| matches!(text.trim(), "stop" | "request_stop"))
+    }
+
+    #[derive(Default)]
+    struct ScanProgress {
+        rounds: u64,
+        active: bool,
+        failed: bool,
+        mapping_version: u64,
+    }
+
+    struct MapsWorker {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        progress: Arc<std::sync::Mutex<ScanProgress>>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+    impl MapsWorker {
+        fn start(config: &DumpConfig, state: Arc<DumpState>) -> Self {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let progress = Arc::new(std::sync::Mutex::new(ScanProgress::default()));
+            let thread_stop = Arc::clone(&stop);
+            let thread_progress = Arc::clone(&progress);
+            let config = config.clone();
+            let handle = thread::spawn(move || {
+                let mut previous_maps = String::new();
+                while keep_running() && !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    let targets = match target_processes(&config) {
+                        Ok(targets) => targets,
+                        Err(error) => {
+                            thread_progress.lock().unwrap().failed = true;
+                            eprintln!("[maps] target discovery failed: {error:#}");
+                            break;
+                        }
+                    };
+                    let mapping_snapshot: String = targets
+                        .iter()
+                        .filter_map(|identity| {
+                            fs::read_to_string(format!("/proc/{}/maps", identity.pid)).ok()
+                        })
+                        .collect();
+                    if mapping_snapshot != previous_maps {
+                        thread_progress.lock().unwrap().mapping_version += 1;
+                        previous_maps = mapping_snapshot;
+                    }
+                    thread_progress.lock().unwrap().active = true;
+                    let mut complete = !targets.is_empty();
+                    for identity in targets {
+                        if !keep_running() || thread_stop.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            complete = false;
+                            break;
+                        }
+                        // Revalidate birth identity immediately before reading.
+                        if process_identity(identity.pid, config.uid).as_ref() != Some(&identity) {
+                            complete = false;
+                            continue;
+                        }
+                        if let Err(error) =
+                            scan_process_map_candidates(identity.pid, |begin, size| {
+                                state.capture_remote_dex(&identity, config.uid, begin, size, None)
+                            })
+                        {
+                            complete = false;
+                            thread_progress.lock().unwrap().failed = true;
+                            if config.trace {
+                                eprintln!("[maps] pid {}: {error:#}", identity.pid);
+                            }
+                        }
+                        state.scan_anonymous_exec(identity.pid);
+                    }
+                    let mut progress = thread_progress.lock().unwrap();
+                    progress.active = false;
+                    if complete && keep_running() {
+                        progress.rounds += 1;
+                    }
+                    drop(progress);
+                    // Inter-round pacing bounds sustained I/O, not coverage.
+                    for _ in 0..20 {
+                        if !keep_running() || thread_stop.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                thread_progress.lock().unwrap().active = false;
+            });
+            Self {
+                stop,
+                progress,
+                handle: Some(handle),
+            }
+        }
+        fn finish(&mut self) -> bool {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            self.handle
+                .take()
+                .is_none_or(|handle| handle.join().is_ok())
+        }
+    }
+    impl Drop for MapsWorker {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if self.handle.is_some() {
+                if keep_running() {
+                    shutdown::request_stop();
+                }
+                let _ = self.finish();
+            }
+        }
+    }
+
+    pub fn run(config: DumpConfig) -> Result<RunOutcome> {
+        fs::create_dir_all(&config.out)
+            .with_context(|| format!("create {}", config.out.display()))?;
+        super::open_run_log(&config.out).context("open run log")?;
         install_signal_handlers();
-        super::emit_jsonl_event(
-            "progress",
-            serde_json::json!({"stage":"ready","message":"signal handlers installed"}),
-        );
-        super::emit_jsonl_event(
-            "phase",
-            serde_json::json!({"name":"capture","status":"started"}),
-        );
-
         let state = Arc::new(DumpState::new(
             config.out.clone(),
             config.package_name.clone(),
@@ -2376,226 +3106,213 @@ mod imp {
             config.native_buffer_scan,
             config.native_elf_scan,
         ));
-        // Detach the maps-scan thread on purpose: joining it would block shutdown
-        // when an in-flight read_remote_mem on a multi-MB region can't be interrupted.
-        // The thread polls keep_running() between regions/pages and exits soon after
-        // the first Ctrl+C; whatever is left in flight gets reaped on process exit.
-        if config.maps_scan {
-            let _ = state.spawn_maps_scan(config.uid, config.pid);
-        }
-
-        // Probes are attached but there is no target process yet. Announce that
-        // the instrumentation is armed so the host can launch the app now: the
-        // Application constructor runs within the first moments of process start,
-        // so attaching after the launch would always miss it.
+        anyhow::ensure!(
+            config.probe_mode.uses_bpf() || config.maps_scan,
+            "maps-only requires maps scanning"
+        );
         super::emit_jsonl_event(
             "progress",
-            serde_json::json!({"stage": "armed", "message": "probes attached; launch the target"}),
+            serde_json::json!({
+                "stage":"armed", "launch_ready":true,
+                "message":"ready for normal target launch; no probes attached yet"
+            }),
         );
-        if config.probe_mode.uses_bpf() {
-            let target_pid = match config.pid {
-                Some(pid) => {
-                    if config.wait_for_target {
-                        wait_for_process(pid, config.package_name.as_deref());
-                    }
-                    Some(pid as i32)
+        let initial = loop {
+            if control_requested(&config) || !keep_running() {
+                break Vec::new();
+            }
+            let targets = target_processes(&config)?;
+            if !targets.is_empty() {
+                break targets;
+            }
+            if !config.wait_for_target {
+                anyhow::bail!("target UID/package/PID identity is not running");
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let mut captures: HashMap<ProcessIdentity, BpfCapture> = HashMap::new();
+        let mut scanner: Option<MapsWorker> = None;
+        let mut identities = Vec::new();
+        let mut last_change = std::time::Instant::now();
+        let mut absent_since = None;
+        let mut last_count = 0;
+        let mut last_activity = 0;
+        let mut last_round = 0;
+        let mut last_mapping_version = 0;
+        let mut quiet_rounds = 0;
+        let mut capture_error: Option<anyhow::Error> = None;
+        let mut stop_reason = "requested";
+        while !initial.is_empty() && keep_running() && !control_requested(&config) {
+            let current = match target_processes(&config) {
+                Ok(current) => current,
+                Err(error) => {
+                    capture_error = Some(error);
+                    break;
                 }
-                None => match wait_for_uid(
-                    config.uid,
-                    Some(&config.package_name),
-                    config.wait_for_target,
-                ) {
-                    Some(pids) => {
-                        println!("[+] Target process detected: pid {pids:?}");
-                        pids.iter().min().map(|pid| *pid as i32)
-                    }
-                    None => None,
-                },
             };
-            match target_pid {
-                Some(pid) => {
-                    PROBE_TARGET_PID.store(pid, std::sync::atomic::Ordering::Release);
-                    println!("[+] 探针只作用于 pid {pid}");
-                    super::emit_jsonl_event(
-                        "progress",
-                        serde_json::json!({"stage": "attached", "message": format!("scoped to pid {pid}")}),
-                    );
-                }
-                None => {
-                    anyhow::bail!(
-                        "目标应用没有在运行：{}。请先打开要脱壳的应用，再回来点开始采集。",
-                        config.package_name.as_deref().unwrap_or("（未知包名）")
-                    );
-                }
-            }
-        }
-
-        let mut events =
-            RingBuf::try_from(ebpf.take_map("events").context("events map not found")?)?;
-        let mut method_events = RingBuf::try_from(
-            ebpf.take_map("method_events")
-                .context("method_events map not found")?,
-        )?;
-        let mut dex_chunks = RingBuf::try_from(
-            ebpf.take_map("dex_chunks")
-                .context("dex_chunks map not found")?,
-        )?;
-        let mut read_failures = RingBuf::try_from(
-            ebpf.take_map("read_failures")
-                .context("read_failures map not found")?,
-        )?;
-        let mut layout_debug_events = RingBuf::try_from(
-            ebpf.take_map("layout_debug_events")
-                .context("layout_debug_events map not found")?,
-        )?;
-        let mut native_buffer_events = RingBuf::try_from(
-            ebpf.take_map("native_buffer_events")
-                .context("native_buffer_events map not found")?,
-        )?;
-        let mut jni_events = RingBuf::try_from(
-            ebpf.take_map("jni_events")
-                .context("jni_events map not found")?,
-        )?;
-
-        println!("eBPF DexDumper started successfully");
-        super::emit_jsonl_event(
-            "log",
-            serde_json::json!({"level":"info","message":"eBPF DexDumper started successfully"}),
-        );
-        super::emit_jsonl_event(
-            "progress",
-            serde_json::json!({"stage":"capturing","success":true}),
-        );
-        // Tracks consecutive ticks with no target process, so a restart or a
-        // short-lived helper process does not end the run immediately.
-        let run_started = std::time::Instant::now();
-        let mut last_reported_count = 0u64;
-        let mut last_report = std::time::Instant::now();
-        let mut idle_ticks: u32 = 0;
-        while shutdown::keep_running() {
-            drain_ring(&mut events, |data| state.handle_dex_event(data));
-            drain_ring(&mut method_events, |data| state.handle_method_event(data));
-            drain_ring(&mut dex_chunks, |data| state.handle_dex_chunk(data));
-            drain_ring(&mut read_failures, |data| state.handle_read_failure(data));
-            drain_ring(&mut layout_debug_events, |data| {
-                state.handle_layout_debug_event(data)
-            });
-            drain_ring(&mut native_buffer_events, |data| {
-                state.handle_native_buffer_event(data)
-            });
-            drain_ring(&mut jni_events, |data| state.handle_jni_event(data));
-
-            // Publish the file count so the host can show real progress instead
-            // of an invented percentage. Rate-limited: one event per second is
-            // plenty for a human reading a panel.
-            let now_count = state.produced_count();
-            if now_count != last_reported_count && last_report.elapsed() >= Duration::from_secs(1) {
-                last_reported_count = now_count;
-                last_report = std::time::Instant::now();
-                super::emit_jsonl_event(
-                    "progress",
-                    serde_json::json!({"stage": "capturing", "files": now_count}),
-                );
-            }
-
-            // Clean up stale pending_dex entries (30s timeout)
-            {
-                use std::time::Duration;
-                let mut pending = state.pending_dex.write().unwrap();
-                let before = pending.len();
-                pending.retain(|_, st| st.last_received.elapsed() < Duration::from_secs(30));
-                let removed = before - pending.len();
-                if removed > 0 && state.trace {
-                    println!("[pending-dex] cleaned up {} stale entries", removed);
-                }
-            }
-            // Finish when the app stops producing. Waiting for the target to
-            // exit never fires for an app that stays open — which is the normal
-            // case — so completion is defined by output going quiet: once files
-            // have been produced and nothing new arrived for a while, the dump
-            // is done.
-            if config.auto_stop {
-                let produced = state.produced_count();
-                let runtime = run_started.elapsed().as_secs();
-                let quiet = state.seconds_since_output();
-                if produced > 0 && runtime >= MIN_RUN_SECS && quiet >= IDLE_COMPLETE_SECS {
-                    println!(
-                        "[+] 已经 {quiet} 秒没有新的产物（共 {produced} 个文件），采集完成，正在收尾…"
-                    );
+            if current != identities {
+                last_change = std::time::Instant::now();
+                quiet_rounds = 0;
+                // Detach before any PID can be rebound to a different birth identity.
+                captures.retain(|identity, capture| {
+                    if current.contains(identity) {
+                        true
+                    } else {
+                        state.remove_process_identity(identity.pid);
+                        capture.detach(&state);
+                        capture.drain(&state, true);
+                        false
+                    }
+                });
+                for identity in &current {
+                    if identities.contains(identity) {
+                        continue;
+                    }
+                    state.forget_process(identity.pid);
+                    state.set_process_identity(identity.clone());
+                    if config.probe_mode.uses_bpf() {
+                        match BpfCapture::attach(&config, identity.pid) {
+                            Ok(mut capture) => {
+                                if process_identity(identity.pid, config.uid).as_ref()
+                                    != Some(identity)
+                                {
+                                    capture.detach(&state);
+                                    state
+                                        .incomplete
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                    continue;
+                                }
+                                if capture.incomplete {
+                                    state
+                                        .incomplete
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                captures.insert(identity.clone(), capture);
+                            }
+                            Err(error) => {
+                                capture_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
                     super::emit_jsonl_event(
                         "progress",
                         serde_json::json!({
-                            "stage": "draining",
-                            "message": format!("no new output for {quiet}s; finishing"),
-                            "files": produced,
+                            "stage": if config.probe_mode.uses_bpf() { "attached" } else { "target_observed" },
+                            "pid":identity.pid, "start_time":identity.start_time,
+                            "target_elf_class": TARGET_ELF_CLASS,
+                            "runner_abi": RUNNER_ABI,
+                            "abi_scope": ABI_SCOPE,
+                            "strategy":config.probe_mode.label(),
+                            "message": if config.probe_mode.uses_bpf() { "verified target identity and attached explicit-PID probes" } else { "verified target identity for maps scanning; no probes attached" }
                         }),
                     );
+                }
+                identities = current;
+            }
+            if capture_error.is_some() {
+                break;
+            }
+            if scanner.is_none() && config.maps_scan && !identities.is_empty() {
+                scanner = Some(MapsWorker::start(&config, Arc::clone(&state)));
+            }
+            for capture in captures.values_mut() {
+                capture.drain(&state, false);
+            }
+            let count = state.produced_count();
+            let activity = state.activity.load(std::sync::atomic::Ordering::Acquire);
+            if activity != last_activity {
+                last_activity = activity;
+                last_change = std::time::Instant::now();
+                quiet_rounds = 0;
+            }
+            if count != last_count {
+                last_count = count;
+                last_change = std::time::Instant::now();
+                quiet_rounds = 0;
+                super::emit_jsonl_event(
+                    "progress",
+                    serde_json::json!({"stage":"capturing","files":count}),
+                );
+            }
+            let mut scanning = false;
+            if let Some(scanner) = &scanner {
+                let progress = scanner.progress.lock().unwrap();
+                scanning = progress.active;
+                if progress.mapping_version != last_mapping_version {
+                    last_mapping_version = progress.mapping_version;
+                    last_change = std::time::Instant::now();
+                    quiet_rounds = 0;
+                }
+                if progress.rounds != last_round {
+                    quiet_rounds += progress.rounds - last_round;
+                    last_round = progress.rounds;
+                }
+            } else {
+                // Without maps, a full drained event-poll is the observation round.
+                quiet_rounds += 1;
+            }
+            if identities.is_empty() {
+                let absent = absent_since.get_or_insert_with(std::time::Instant::now);
+                if config.auto_stop && absent.elapsed() >= Duration::from_secs(2) {
+                    stop_reason = "target_exited";
                     break;
                 }
+            } else {
+                absent_since = None;
             }
-            // Separate condition: the target process disappearing is also a
-            // completion signal, kept for short-lived targets.
-            if config.auto_stop {
-                match target_still_running(config.pid.or(probe_scope_pid().map(|p| p as u32))) {
-                    true => idle_ticks = 0,
-                    false => {
-                        idle_ticks += 1;
-                        if idle_ticks == AUTO_STOP_GRACE_TICKS {
-                            println!("[+] 目标应用已经退出，采集到此结束，正在收尾…");
-                            super::emit_jsonl_event(
-                                "progress",
-                                serde_json::json!({
-                                    "stage": "draining",
-                                    "message": "target exited; draining events"
-                                }),
-                            );
-                            break;
-                        }
-                    }
-                }
+            let content_quiet = state.seconds_since_output() >= config.idle_seconds;
+            let observation_ready = if config.idle_seconds == 0 {
+                // Adaptive completion is based on two whole unchanged scans,
+                // not two 50ms polls (which cannot prove maps stability).
+                scanner.is_some() && quiet_rounds >= 2
+            } else {
+                quiet_rounds >= 2
+                    && last_change.elapsed() >= Duration::from_secs(config.idle_seconds)
+            };
+            if config.auto_stop
+                && count > 0
+                && observation_ready
+                && !scanning
+                && content_quiet
+                && state.pending_dex.read().unwrap().is_empty()
+            {
+                stop_reason = "observation_quiet";
+                break;
             }
             thread::sleep(Duration::from_millis(50));
         }
-
-        println!("Stopping eBPF DexDumper");
-        super::emit_jsonl_event(
-            "phase",
-            serde_json::json!({"name":"shutdown","status":"started"}),
-        );
-        // Detach all uprobes before the post-loop drain so the ring buffers stop
-        // growing. Without this, busy ART processes can refill the rings as fast
-        // as we drain them, livelocking shutdown.
-        drop(ebpf);
-        drain_final_ring(&mut events, |data| state.handle_dex_event(data));
-        drain_final_ring(&mut method_events, |data| state.handle_method_event(data));
-        drain_final_ring(&mut dex_chunks, |data| state.handle_dex_chunk(data));
-        drain_final_ring(&mut read_failures, |data| state.handle_read_failure(data));
-        drain_final_ring(&mut layout_debug_events, |data| {
-            state.handle_layout_debug_event(data)
-        });
-        drain_final_ring(&mut native_buffer_events, |data| {
-            state.handle_native_buffer_event(data)
-        });
-        drain_final_ring(&mut jni_events, |data| state.handle_jni_event(data));
-        *state.captures_sealed.lock().unwrap() = true;
-        state.write_jni_symbols();
-        state.flush_json()?;
-
-        // Every remaining step reports progress, so the UI and the floating panel
-        // can show what is happening instead of appearing frozen after the
-        // capture stops.
         super::emit_jsonl_event(
             "progress",
-            serde_json::json!({"stage": "flush", "message": "writing collected files"}),
+            serde_json::json!({
+                "stage":"draining", "reason":stop_reason,
+                "message":"本轮已稳定；已排空可见数据，不代表未执行的方法已被捕获"
+            }),
         );
+        // Both producers stop before any output is sealed or repaired.
+        for capture in captures.values_mut() {
+            capture.detach(&state);
+        }
+        if keep_running() {
+            shutdown::request_stop();
+        }
+        if let Some(scanner) = &mut scanner {
+            if !scanner.finish() || scanner.progress.lock().unwrap().failed {
+                state
+                    .incomplete
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        for capture in captures.values_mut() {
+            capture.drain(&state, true);
+        }
+        state.preserve_pending();
+        *state.captures_sealed.lock().unwrap() = true;
+        super::emit_jsonl_event("progress", serde_json::json!({"stage":"flush"}));
+        state.write_jni_symbols();
+        state.flush_json()?;
         if config.auto_fix {
-            super::emit_jsonl_event(
-                "progress",
-                serde_json::json!({"stage": "repair", "message": "repairing dumped DEX files"}),
-            );
-            println!("[+] Auto-fixing DEX files... (press Ctrl+C again to skip)");
-            // A repair failure must not discard what was already captured: report
-            // it and keep the raw files as the result of the run.
+            super::emit_jsonl_event("progress", serde_json::json!({"stage":"repair"}));
             if let Err(error) = fix::repair_directory(
                 &config.out,
                 None,
@@ -2604,188 +3321,70 @@ mod imp {
                     dedup: true,
                 },
             ) {
-                eprintln!("[!] 自动修复没有全部完成：{error:#}");
+                state
+                    .incomplete
+                    .store(true, std::sync::atomic::Ordering::Release);
                 super::emit_jsonl_event(
                     "warning",
-                    serde_json::json!({
-                        "kind": "repair-incomplete",
-                        "message": format!("{error:#}")
-                    }),
+                    serde_json::json!({"kind":"repair-incomplete","message":format!("{error:#}")}),
                 );
             }
         }
-        super::emit_jsonl_event(
-            "progress",
-            serde_json::json!({"stage": "report", "message": "collecting Application candidates"}),
-        );
-        // Record which Application subclasses the dumped DEX declares. A packed
-        // app declares two — the packer's and the real one — and the file states
-        // that static analysis cannot tell them apart at runtime.
-        write_application_report(
+        super::emit_jsonl_event("progress", serde_json::json!({"stage":"report"}));
+        if let Err(error) = write_application_report(
             &config.out,
             config.package_name.as_deref(),
             state.live_applications_snapshot(),
             state.factories_snapshot(),
             state.registered_dex_count(),
-        );
-        super::emit_jsonl_event(
-            "progress",
-            serde_json::json!({"stage": "done", "message": "run complete"}),
-        );
-
-        println!("DexDumper stopped");
-        Ok(())
-    }
-
-    /// Target process for uprobes attached during this run.
-    ///
-    /// A uprobe on libart.so is otherwise process-wide: every app that starts
-    /// while it is attached runs through the instrumented interpreter, which can
-    /// crash unrelated apps and slow the whole device. Scoping the probe to the
-    /// target pid keeps the instrumentation local to the app being dumped.
-    static PROBE_TARGET_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-
-    fn probe_scope_pid() -> Option<i32> {
-        match PROBE_TARGET_PID.load(std::sync::atomic::Ordering::Acquire) {
-            pid if pid > 0 => Some(pid),
-            _ => None,
-        }
-    }
-
-    /// The maps-only capture, sharing the lifecycle the BPF modes use.
-    ///
-    /// Same order as everywhere else: wait for the target process, then collect
-    /// until output stops arriving. Completion is decided by output going quiet,
-    /// not by a fixed duration, so a slow target is not cut off and a fast one
-    /// does not leave the user waiting.
-    fn run_maps_only(config: &DumpConfig) -> Result<()> {
-        let target_pid = match config.pid {
-            Some(pid) => {
-                if config.wait_for_target {
-                    wait_for_process(pid, config.package_name.as_deref());
-                }
-                Some(pid)
-            }
-            None => wait_for_uid(
-                config.uid,
-                Some(&config.package_name),
-                config.wait_for_target,
-            )
-            .and_then(|pids| pids.iter().min().copied()),
-        };
-        let Some(pid) = target_pid else {
-            anyhow::bail!(
-                "目标应用没有在运行：{}。请先打开要脱壳的应用，再回来点开始采集。",
-                config.package_name.as_deref().unwrap_or("（未知包名）")
-            );
-        };
-        PROBE_TARGET_PID.store(pid as i32, std::sync::atomic::Ordering::Release);
-        super::emit_jsonl_event(
-            "progress",
-            serde_json::json!({"stage": "attached", "message": format!("scanning pid {pid}")}),
-        );
-
-        let state = DumpState::new(
-            config.out.clone(),
-            config.package_name.clone(),
-            config.trace,
-            config.native_buffer_scan,
-            false,
-        );
-        let started = std::time::Instant::now();
-        let mut idle_rounds = 0u32;
-        let mut last_count = 0u64;
-        super::emit_jsonl_event(
-            "progress",
-            serde_json::json!({"stage": "capturing", "files": 0}),
-        );
-
-        while shutdown::keep_running() {
-            match scan_process_maps(pid) {
-                Ok(dexes) => state.save_scanned_dexes(Some(pid), dexes),
-                Err(err) => {
-                    if state.trace {
-                        eprintln!("maps scan failed for pid {pid}: {err:#}");
-                    }
-                }
-            }
-            let count = state.produced_count();
-            if count != last_count {
-                last_count = count;
-                idle_rounds = 0;
-                super::emit_jsonl_event(
-                    "progress",
-                    serde_json::json!({"stage": "capturing", "files": count}),
-                );
-            } else {
-                idle_rounds += 1;
-            }
-
-            // Quiet output means the capture is done. The minimum runtime keeps a
-            // target that has not started decrypting yet from ending the run
-            // before its first file.
-            let quiet = state.seconds_since_output();
-            let runtime = started.elapsed().as_secs();
-            if count > 0 && runtime >= MIN_RUN_SECS && quiet >= IDLE_COMPLETE_SECS {
-                println!("[+] 已经 {quiet} 秒没有新的产物（共 {count} 个文件），采集完成");
-                super::emit_jsonl_event(
-                    "progress",
-                    serde_json::json!({
-                        "stage": "draining",
-                        "message": format!("no new output for {quiet}s"),
-                        "files": count,
-                    }),
-                );
-                break;
-            }
-            // A target that dies also ends the run.
-            if !std::path::Path::new(&format!("/proc/{pid}")).is_dir() {
-                println!("[+] 目标进程已经退出，采集结束");
-                break;
-            }
-            for _ in 0..8 {
-                if !shutdown::keep_running() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(250));
-            }
-        }
-
-        state.flush_json()?;
-        super::emit_jsonl_event(
-            "progress",
-            serde_json::json!({"stage": "flush", "files": state.produced_count()}),
-        );
-        if config.auto_fix {
+        ) {
+            state
+                .incomplete
+                .store(true, std::sync::atomic::Ordering::Release);
             super::emit_jsonl_event(
-                "progress",
-                serde_json::json!({"stage": "repair", "files": state.produced_count()}),
+                "warning",
+                serde_json::json!({"kind":"application-report-failed","message":format!("{error:#}")}),
             );
-            println!("[+] Auto-fixing DEX files...");
-            if let Err(error) = fix::repair_directory(
-                &config.out,
-                None,
-                fix::FixOptions {
-                    force_mismatch: false,
-                    dedup: true,
-                },
-            ) {
-                eprintln!("[!] 自动修复没有全部完成：{error:#}");
-            }
         }
+        if let Some(error) = capture_error {
+            return Err(error.context("capture stopped after preserving collected data"));
+        }
+        let files = state.produced_count();
+        let incomplete = state.incomplete.load(std::sync::atomic::Ordering::Acquire);
+        let status = if incomplete {
+            "partial"
+        } else if files == 0 {
+            "no_data"
+        } else {
+            "completed"
+        };
+        let outcome = RunOutcome {
+            status,
+            files,
+            incomplete,
+            target_elf_class: TARGET_ELF_CLASS,
+            runner_abi: RUNNER_ABI,
+            abi_scope: ABI_SCOPE,
+        };
         super::emit_jsonl_event(
             "progress",
-            serde_json::json!({"stage": "done", "files": state.produced_count()}),
+            serde_json::json!({
+                "stage":"done","status":status,"files":files,"incomplete":incomplete,
+                "target_elf_class": TARGET_ELF_CLASS, "runner_abi": RUNNER_ABI,
+                "abi_scope": ABI_SCOPE,
+                "success":status == "completed", "coverage":"本轮已稳定的可见数据；未执行的方法未被证明捕获"
+            }),
         );
-        println!("DexDumper stopped");
-        Ok(())
+        Ok(outcome)
     }
 
     fn attach_probe(
         ebpf: &mut aya::Ebpf,
+        pid: u32,
         program_name: &str,
         target: &std::path::Path,
         offset: u64,
+        links: &mut Vec<UProbeLink>,
     ) -> Result<()> {
         let program: &mut UProbe = ebpf
             .program_mut(program_name)
@@ -2795,11 +3394,40 @@ mod imp {
             Ok(()) | Err(ProgramError::AlreadyLoaded) => {}
             Err(err) => return Err(err.into()),
         }
-        program.attach(None, offset, target, probe_scope_pid())?;
+        anyhow::ensure!(pid > 0 && pid <= i32::MAX as u32, "invalid target PID");
+        let bytes = fs::read(target).with_context(|| format!("read {}", target.display()))?;
+        let file_offset = executable_file_offset(&bytes, offset)?;
+        let link_id = program.attach(None, file_offset, target, Some(pid as i32))?;
+        links.push(program.take_link(link_id)?);
         Ok(())
     }
 
-    fn attach_native_buffer_probes(ebpf: &mut aya::Ebpf, libc_path: &std::path::Path) {
+    fn executable_file_offset(bytes: &[u8], address: u64) -> Result<u64> {
+        use object::{Object, ObjectSegment};
+        anyhow::ensure!(
+            address.is_multiple_of(4),
+            "unaligned AArch64 probe address 0x{address:x}"
+        );
+        let elf = object::File::parse(bytes).context("parse probe ELF")?;
+        for segment in elf.segments() {
+            let executable = matches!(segment.flags(), object::SegmentFlags::Elf { p_flags } if p_flags & 1 != 0);
+            let (file_start, file_size) = segment.file_range();
+            if executable && address >= segment.address() && address - segment.address() < file_size
+            {
+                return file_start
+                    .checked_add(address - segment.address())
+                    .context("ELF probe offset overflow");
+            }
+        }
+        anyhow::bail!("probe address 0x{address:x} is not in a file-backed executable LOAD segment")
+    }
+
+    fn attach_native_buffer_probes(
+        ebpf: &mut aya::Ebpf,
+        pid: u32,
+        libc_path: &std::path::Path,
+        links: &mut Vec<UProbeLink>,
+    ) -> usize {
         let probes = [
             (
                 "memcpy",
@@ -2820,7 +3448,7 @@ mod imp {
             let Some(offset) = find_elf_symbol(libc_path, symbol) else {
                 continue;
             };
-            let entry_result = attach_probe(ebpf, entry_program, libc_path, offset);
+            let entry_result = attach_probe(ebpf, pid, entry_program, libc_path, offset, links);
             match entry_result {
                 Ok(()) => attached += 1,
                 Err(err) => {
@@ -2831,7 +3459,7 @@ mod imp {
                 }
             }
             if let Some(ret_program) = ret_program {
-                if let Err(err) = attach_probe(ebpf, ret_program, libc_path, offset) {
+                if let Err(err) = attach_probe(ebpf, pid, ret_program, libc_path, offset, links) {
                     eprintln!(
                         "[-] failed to attach native retprobe {ret_program}:{symbol} at 0x{offset:x}: {err:#}"
                     );
@@ -2843,6 +3471,7 @@ mod imp {
             attached,
             libc_path.display()
         );
+        attached
     }
 
     fn resolve_libc_path(explicit: Option<&std::path::Path>) -> Option<PathBuf> {
@@ -2893,15 +3522,13 @@ mod imp {
         if len == 0 {
             return MemoryRead::empty();
         }
-        if let Ok(buf) = read_remote_mem(pid, base, len) {
-            if buf.len() == len as usize {
-                return MemoryRead::complete(buf);
-            }
-        }
         let mut result = MemoryRead::zeroed(len as usize);
         let page_size = remote_page_size();
         let mut off = 0usize;
         while off < result.bytes.len() {
+            if !keep_running() {
+                break;
+            }
             let remote = base.saturating_add(off as u64);
             let bytes_to_page_end = page_size - (remote % page_size as u64) as usize;
             let chunk = bytes_to_page_end.min(result.bytes.len() - off);
@@ -3056,6 +3683,7 @@ mod imp {
         begin: u64,
         pid: u32,
         size: u32,
+        identity: u64,
     }
 
     impl DexEvent {
@@ -3064,6 +3692,7 @@ mod imp {
                 begin: le64(data, 0)?,
                 pid: le32(data, 8)?,
                 size: le32(data, 12)?,
+                identity: le64(data, 16)?,
             })
         }
     }
@@ -3075,6 +3704,7 @@ mod imp {
         size: u32,
         offset: u32,
         data_len: u32,
+        identity: u64,
     }
 
     impl DexChunkEvent {
@@ -3088,6 +3718,7 @@ mod imp {
                 size: le32(data, 12)?,
                 offset: le32(data, 16)?,
                 data_len: le32(data, 20)?,
+                identity: le64(data, 24)?,
             })
         }
     }
@@ -3100,6 +3731,9 @@ mod imp {
         art_method_ptr: u64,
         method_index: u32,
         codeitem_size: u32,
+        expected_code_bytes: u32,
+        code_begin: u64,
+        dex_identity: u64,
     }
 
     impl MethodEvent {
@@ -3114,6 +3748,9 @@ mod imp {
                 art_method_ptr: le64(data, 24)?,
                 method_index: le32(data, 32)?,
                 codeitem_size: le32(data, 36)?,
+                expected_code_bytes: le32(data, 40)?,
+                code_begin: le64(data, 48)?,
+                dex_identity: le64(data, 56)?,
             })
         }
     }
@@ -3124,6 +3761,7 @@ mod imp {
         pid: u32,
         size: u32,
         failed_offset: u32,
+        identity: u64,
     }
 
     impl ReadFailureEvent {
@@ -3136,6 +3774,7 @@ mod imp {
                 pid: le32(data, 8)?,
                 size: le32(data, 12)?,
                 failed_offset: le32(data, 16)?,
+                identity: le64(data, 24)?,
             })
         }
     }
@@ -3293,7 +3932,7 @@ mod imp {
             return Ok(Vec::new());
         }
         let end = addr
-            .checked_add(size.min(NATIVE_BUFFER_SCAN_LIMIT))
+            .checked_add(size)
             .context("native buffer address overflow")?;
         let mut found = Vec::new();
 
@@ -3329,6 +3968,9 @@ mod imp {
             let read_len = remaining.min(NATIVE_BUFFER_SCAN_STEP) as u32;
             let page = read_remote_range(pid, pos, read_len);
             for offset in find_matches_in_covered_ranges(&page, b"dex\n") {
+                if offset >= read_len as usize {
+                    continue;
+                }
                 let begin = pos + offset as u64;
                 if begin.saturating_add(DEX_HEADER_SIZE as u64) > end {
                     continue;
@@ -3362,7 +4004,7 @@ mod imp {
         }
         let start = addr.saturating_sub(NATIVE_ELF_BACKSCAN_LIMIT);
         let end = addr
-            .checked_add(size.min(NATIVE_ELF_SCAN_LIMIT))
+            .checked_add(size)
             .context("native ELF event address overflow")?;
         let Some(base) = find_native_elf_base(pid, start, end)? else {
             return Ok(None);
@@ -3375,9 +4017,9 @@ mod imp {
         if elf_size > MAX_NATIVE_ELF_SIZE {
             return Ok(None);
         }
-        let bytes = read_remote_mem(pid, base, elf_size as u32)
-            .with_context(|| format!("read native ELF from 0x{base:x}"))?;
-        Ok(Some((base, elf_size, bytes)))
+        let read = read_remote_range(pid, base, elf_size as u32);
+        anyhow::ensure!(read.is_complete(), "incomplete native ELF at 0x{base:x}");
+        Ok(Some((base, elf_size, read.bytes)))
     }
 
     fn find_native_elf_base(pid: u32, start: u64, end: u64) -> Result<Option<u64>> {
@@ -3408,7 +4050,7 @@ mod imp {
                     break;
                 }
             }
-            pos = pos.saturating_add(NATIVE_BUFFER_SCAN_STEP);
+            pos = pos.saturating_add((read_len as u64).saturating_sub(3).max(1));
         }
         Ok(None)
     }
@@ -3504,33 +4146,89 @@ mod imp {
         Some(file_size)
     }
 
-    fn scan_uid_maps(uid: u32, trace: bool) -> Result<Vec<(u32, u64, u32, MemoryRead)>> {
-        let mut found = Vec::new();
-        for pid in pids_for_uid(uid)? {
-            if !keep_running() {
-                break;
-            }
-            match scan_process_maps(pid) {
-                Ok(dexes) => found.extend(
-                    dexes
-                        .into_iter()
-                        .map(|(begin, size, read)| (pid, begin, size, read)),
-                ),
-                Err(err) => {
-                    if trace {
-                        eprintln!("maps scan failed for pid {pid}: {err:#}");
-                    }
-                }
-            }
-        }
-        Ok(found)
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct MapRegion {
+        start: u64,
+        end: u64,
     }
 
-    /// How long to wait for the target process before attaching probes anyway.
-    /// 30 ticks of 500 ms keeps the worst case at 15 s while staying short
-    /// enough that the user does not stare at a frozen screen.
-    const WAIT_TICKS: u32 = 30;
-    const WAIT_STEP: Duration = Duration::from_millis(500);
+    fn parse_readable_map_region(line: &str) -> Option<MapRegion> {
+        let mut parts = line.split_whitespace();
+        let range = parts.next()?;
+        let perms = parts.next()?;
+        if !perms.starts_with('r') {
+            return None;
+        }
+        let _offset = parts.next()?;
+        let _device = parts.next()?;
+        let _inode = parts.next()?;
+        let (start, end) = range.split_once('-')?;
+        Some(MapRegion {
+            start: u64::from_str_radix(start, 16).ok()?,
+            end: u64::from_str_radix(end, 16).ok()?,
+        })
+    }
+
+    fn contiguous_readable_end(regions: &[MapRegion], index: usize) -> u64 {
+        let mut end = regions[index].end;
+        for next in &regions[index + 1..] {
+            if next.start != end {
+                break;
+            }
+            end = next.end;
+        }
+        end
+    }
+
+    fn parse_maps_entry(line: &str) -> Option<MapsEntry> {
+        let mut parts = line.split_whitespace();
+        let range = parts.next()?;
+        let _perms = parts.next()?;
+        let _offset = parts.next()?;
+        let _device = parts.next()?;
+        let _inode = parts.next()?;
+        let path = parts.collect::<Vec<_>>().join(" ");
+        let (start, end) = range.split_once('-')?;
+        Some(MapsEntry {
+            start: u64::from_str_radix(start, 16).ok()?,
+            end: u64::from_str_radix(end, 16).ok()?,
+            path,
+        })
+    }
+
+    fn anonymous_exec_regions(pid: u32) -> Vec<MapRegion> {
+        let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
+            return Vec::new();
+        };
+        maps.lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let range = parts.next()?;
+                let perms = parts.next()?;
+                if !perms.starts_with('r') || !perms.contains('x') {
+                    return None;
+                }
+                let _offset = parts.next()?;
+                let _device = parts.next()?;
+                let inode = parts.next()?;
+                if inode != "0" {
+                    return None;
+                }
+                let (start, end) = range.split_once('-')?;
+                Some(MapRegion {
+                    start: u64::from_str_radix(start, 16).ok()?,
+                    end: u64::from_str_radix(end, 16).ok()?,
+                })
+            })
+            .collect()
+    }
+
+    fn uid_line_matches(line: &str, uid: u32) -> bool {
+        line.strip_prefix("Uid:")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<u32>().ok())
+            == Some(uid)
+    }
 
     fn pids_for_uid(uid: u32) -> Result<Vec<u32>> {
         let mut pids = Vec::new();
@@ -3550,17 +4248,13 @@ mod imp {
         Ok(pids)
     }
 
-    /// Writes `real_application.txt` next to the dumped files.
-    ///
-    /// Failure to write is reported and ignored: a missing report must not turn a
-    /// successful dump into a failed run.
     fn write_application_report(
         dir: &std::path::Path,
         package: Option<&str>,
         live: Vec<crate::application::LiveApplication>,
         factories: Vec<crate::application::LiveComponentFactory>,
         dexes_seen: u64,
-    ) {
+    ) -> Result<()> {
         let report = crate::application::render_report(
             &live,
             &factories,
@@ -3568,250 +4262,64 @@ mod imp {
             dexes_seen,
         );
         let path = dir.join("real_application.txt");
-        if let Err(error) = std::fs::write(&path, report) {
-            eprintln!("[!] 无法写入 {}: {error}", path.display());
-            return;
-        }
+        std::fs::write(&path, report).with_context(|| format!("write {}", path.display()))?;
         super::emit_jsonl_event(
             "artifact",
             serde_json::json!({
-                "path": path.display().to_string(),
-                "kind": "application-report",
-                "validation": format!("运行时观测到 {} 个 Application", live.len())
+                "path":path.display().to_string(), "kind":"application-report",
+                "validation":"unconfirmed class/method diagnostics; runtime instance not observed"
             }),
         );
         println!(
-            "[+] real_application.txt: 运行时观测到 {} 个 Application",
+            "[+] real_application.txt: {} 个未确认的类/方法线索",
             live.len()
         );
+        Ok(())
     }
 
-    /// Ticks the target may stay absent before the run ends by itself (about 6 s).
-    const AUTO_STOP_GRACE_TICKS: u32 = 12;
-
-    /// A run that has produced nothing for this long is considered finished.
-    /// Chosen above the slowest observed gap between DEX publications during a
-    /// cold start, so ordinary startup pauses do not end a run early.
-    const IDLE_COMPLETE_SECS: u64 = 45;
-
-    /// Never finish before this many seconds, so a target that produces one file
-    /// and pauses during startup is not cut off.
-    const MIN_RUN_SECS: u64 = 20;
-
-    /// Reports whether the captured target is still alive.
-    ///
-    /// When probes were scoped to a pid, that pid is the target: its exit means
-    /// the dump is done. Checking the whole UID instead (the earlier behaviour)
-    /// never fired, because packers keep resident helper processes alive long
-    /// after the main process is gone.
-    fn target_still_running(pid: Option<u32>) -> bool {
-        match pid {
-            Some(pid) => std::path::Path::new(&format!("/proc/{pid}")).is_dir(),
-            // No pid was captured: fall back to "still running" so auto-stop
-            // cannot end the run prematurely.
-            None => true,
-        }
-    }
-
-    /// Blocks until a process with `pid` exists, or the run is asked to stop.
-    fn wait_for_process(pid: u32, package_name: Option<&str>) {
-        for _ in 0..WAIT_TICKS {
-            if !shutdown::keep_running() {
-                return;
-            }
-            if std::path::Path::new(&format!("/proc/{pid}/status")).is_file() {
-                println!("[+] Target process {pid} is running");
-                return;
-            }
-            thread::sleep(WAIT_STEP);
-        }
-        if let Some(name) = package_name {
-            println!("[!] 进程 {pid}（{name}）在等待窗口内没有出现");
-        }
-    }
-
-    /// Blocks until at least one process of `uid` exists, returning its pids.
-    fn wait_for_uid(
-        uid: u32,
-        package_name: Option<&Option<String>>,
-        wait: bool,
-    ) -> Option<Vec<u32>> {
-        let ticks = if wait { WAIT_TICKS } else { 1 };
-        for _ in 0..ticks {
-            if !shutdown::keep_running() {
-                return None;
-            }
-            if let Ok(pids) = pids_for_uid(uid) {
-                if !pids.is_empty() {
-                    return Some(pids);
-                }
-            }
-            thread::sleep(WAIT_STEP);
-        }
-        if let Some(Some(name)) = package_name {
-            println!("[!] {name} 在等待窗口内没有启动");
-        }
-        None
-    }
-
-    fn uid_line_matches(line: &str, uid: u32) -> bool {
-        let Some(rest) = line.strip_prefix("Uid:") else {
-            return false;
-        };
-        rest.split_whitespace()
-            .next()
-            .and_then(|value| value.parse::<u32>().ok())
-            == Some(uid)
-    }
-
-    fn scan_process_maps(pid: u32) -> Result<Vec<(u64, u32, MemoryRead)>> {
-        let maps = fs::read_to_string(format!("/proc/{pid}/maps"))
-            .with_context(|| format!("read /proc/{pid}/maps"))?;
-        let regions: Vec<_> = maps.lines().filter_map(parse_readable_map_region).collect();
-        let system_ranges = MapsRegions {
-            regions: maps.lines().filter_map(parse_maps_entry).collect(),
-        };
-        let mut found = Vec::new();
-        for (index, region) in regions.iter().enumerate() {
-            if !keep_running() {
-                break;
-            }
-            if region.end <= region.start || region.end - region.start > MAPS_SCAN_MAX_REGION {
-                continue;
-            }
-            // A protector can put the four-byte magic at the very end of one
-            // mapping and the rest of the DEX in the next mapping. Extend the
-            // readable limit across adjacent VMAs, but scan each VMA's bytes
-            // only once for candidate magic.
-            let readable_end = contiguous_readable_end(&regions, index);
-            scan_region_for_dex(pid, region.start, region.end, readable_end, &mut found);
-        }
-        found.retain(|(begin, size, _)| !system_ranges.range_is_exclusively_system(*begin, *size));
-        Ok(found)
-    }
-
-    #[derive(Clone, Debug)]
-    struct MapRegion {
-        start: u64,
-        end: u64,
-    }
-
-    fn contiguous_readable_end(regions: &[MapRegion], index: usize) -> u64 {
-        let mut end = regions[index].end;
-        for next in &regions[index + 1..] {
-            if next.start != end {
-                break;
-            }
-            end = next.end;
-        }
-        end
-    }
-
-    fn parse_readable_map_region(line: &str) -> Option<MapRegion> {
-        let mut parts = line.split_whitespace();
-        let range = parts.next()?;
-        let perms = parts.next()?;
-        if !perms.starts_with('r') {
-            return None;
-        }
-        // skip offset, dev, inode
-        let _ = parts.next()?;
-        let _ = parts.next()?;
-        let _ = parts.next()?;
-        let (start, end) = range.split_once('-')?;
-        Some(MapRegion {
-            start: u64::from_str_radix(start, 16).ok()?,
-            end: u64::from_str_radix(end, 16).ok()?,
-        })
-    }
-
-    /// Collects anonymous executable mappings for one process.
-    ///
-    /// Packers often build code pages with mmap/mprotect and never link them to
-    /// a file, so they have no path in `/proc/<pid>/maps`. Scanning those VMAs
-    /// directly finds them without waiting for an mmap probe event and without
-    /// touching the target app: it is a read of memory the process already
-    /// mapped.
-    fn anonymous_exec_regions(pid: u32) -> Vec<MapRegion> {
-        let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
-            return Vec::new();
-        };
-        maps.lines()
-            .filter_map(|line| {
-                let mut parts = line.split_whitespace();
-                let range = parts.next()?;
-                let perms = parts.next()?;
-                // Executable and anonymous: no pathname component follows the
-                // inode column for these.
-                if !perms.starts_with('r') || !perms.contains('x') {
-                    return None;
-                }
-                let inode = parts.nth(2)?;
-                if inode != "0" {
-                    return None;
-                }
-                let (start, end) = range.split_once('-')?;
-                Some(MapRegion {
-                    start: u64::from_str_radix(start, 16).ok()?,
-                    end: u64::from_str_radix(end, 16).ok()?,
-                })
-            })
-            .take(64)
-            .collect()
-    }
-
-    fn parse_maps_entry(line: &str) -> Option<MapsEntry> {
-        let mut parts = line.split_whitespace();
-        let range = parts.next()?;
-        let _perms = parts.next()?;
-        let _ = parts.next()?;
-        let _ = parts.next()?;
-        let _ = parts.next()?;
-        let path = parts.collect::<Vec<_>>().join(" ");
-        let (start, end) = range.split_once('-')?;
-        Some(MapsEntry {
-            start: u64::from_str_radix(start, 16).ok()?,
-            end: u64::from_str_radix(end, 16).ok()?,
-            path,
-        })
-    }
-
-    fn scan_region_for_dex(
+    fn scan_process_map_candidates(
         pid: u32,
-        start: u64,
-        scan_end: u64,
-        readable_end: u64,
-        found: &mut Vec<(u64, u32, MemoryRead)>,
-    ) {
-        let mut pos = start;
-        while pos < scan_end {
-            if !keep_running() {
-                return;
+        mut consume: impl FnMut(u64, u32) -> Result<()>,
+    ) -> Result<()> {
+        let maps = fs::read_to_string(format!("/proc/{pid}/maps"))?;
+        let regions: Vec<_> = maps.lines().filter_map(parse_readable_map_region).collect();
+        for (index, region) in regions.iter().enumerate() {
+            let readable_end = contiguous_readable_end(&regions, index);
+            let mut position = region.start;
+            while position < region.end {
+                if !keep_running() {
+                    return Ok(());
+                }
+                let length = (region.end - position).min(64 * 1024);
+                let page = read_remote_range(
+                    pid,
+                    position,
+                    (length + 3).min(readable_end - position) as u32,
+                );
+                for offset in find_matches_in_covered_ranges(&page, b"dex\n") {
+                    if offset >= length as usize {
+                        continue;
+                    }
+                    let begin = position + offset as u64;
+                    if begin.saturating_add(DEX_HEADER_SIZE as u64) > readable_end {
+                        continue;
+                    }
+                    let header = read_remote_range(pid, begin, DEX_HEADER_SIZE);
+                    if !header.is_complete() {
+                        continue;
+                    }
+                    if let Some(size) = validate_dex_header(&header.bytes) {
+                        if begin.saturating_add(size as u64) <= readable_end {
+                            consume(begin, size)?;
+                        }
+                    }
+                }
+                position += length;
+                // Yield between transfer windows; no region or candidate is dropped.
+                thread::sleep(Duration::from_millis(1));
             }
-            let chunk = CODE_ITEM_BACKSCAN_STEP.min(scan_end - pos) as u32;
-            let page = read_remote_range(pid, pos, chunk);
-            for offset in find_matches_in_covered_ranges(&page, b"dex\n") {
-                let begin = pos + offset as u64;
-                if begin.saturating_add(DEX_HEADER_SIZE as u64) > readable_end {
-                    continue;
-                }
-                let header = read_remote_range(pid, begin, DEX_HEADER_SIZE);
-                if !header.is_complete() {
-                    continue;
-                }
-                let Some(size) = validate_dex_header(&header.bytes) else {
-                    continue;
-                };
-                if begin.saturating_add(size as u64) > readable_end {
-                    continue;
-                }
-                let read = read_remote_range(pid, begin, size);
-                if !read.is_complete() || DexParser::new(&read.bytes).is_ok() {
-                    found.push((begin, size, read));
-                }
-            }
-            pos = pos.saturating_add(CODE_ITEM_BACKSCAN_STEP);
         }
+        Ok(())
     }
 
     fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -3891,6 +4399,59 @@ mod imp {
     mod tests {
         use super::*;
 
+        #[test]
+        fn target_process_name_requires_exact_package_or_android_suffix() {
+            assert!(package_process("com.example.app", "com.example.app"));
+            assert!(package_process("com.example.app:remote", "com.example.app"));
+            assert!(!package_process(
+                "com.example.application",
+                "com.example.app"
+            ));
+            assert!(!package_process("unrelated", "com.example.app"));
+        }
+
+        #[test]
+        fn proc_uid_parser_uses_real_uid_field() {
+            assert!(uid_line_matches("Uid:\t10234\t10234\t10234\t10234", 10234));
+            assert!(!uid_line_matches("Uid:\t10234\t10234\t10234\t10234", 1023));
+            assert!(!uid_line_matches("Gid:\t10234\t10234", 10234));
+        }
+
+        #[test]
+        fn maps_ranges_preserve_readability_and_contiguous_boundaries() {
+            let first = parse_readable_map_region("1000-2000 r--p 00000000 00:00 0").unwrap();
+            let second = parse_readable_map_region("2000-2800 rw-p 00000000 00:00 0").unwrap();
+            let third = parse_readable_map_region("3000-4000 r-xp 00000000 00:00 0").unwrap();
+            assert!(parse_readable_map_region("4000-5000 ---p 00000000 00:00 0").is_none());
+            assert_eq!(contiguous_readable_end(&[first, second, third], 0), 0x2800);
+            assert_eq!(
+                contiguous_readable_end(
+                    &[
+                        MapRegion {
+                            start: 0x1000,
+                            end: 0x2000
+                        },
+                        MapRegion {
+                            start: 0x3000,
+                            end: 0x4000
+                        }
+                    ],
+                    0
+                ),
+                0x2000
+            );
+        }
+
+        #[test]
+        fn maps_parser_preserves_paths_with_spaces() {
+            let entry =
+                parse_maps_entry("1000-2000 r--p 00000000 08:01 123 /data/app/My App/base.apk")
+                    .unwrap();
+            assert_eq!(entry.start, 0x1000);
+            assert_eq!(entry.end, 0x2000);
+            assert_eq!(entry.path, "/data/app/My App/base.apk");
+        }
+
         fn test_dex(marker: u8) -> Vec<u8> {
             let mut bytes = vec![0; DEX_HEADER_SIZE as usize];
             bytes[..8].copy_from_slice(b"dex\n035\0");
@@ -3942,23 +4503,40 @@ mod imp {
             assert_eq!(manifest["sha256"], super::super::sha256_hex(&bytes));
         }
 
-        fn method_event(pid: u32) -> Vec<u8> {
+        fn method_event(pid: u32, identity: u64) -> Vec<u8> {
             let mut bytes = vec![0; METHOD_EVENT_HEADER_SIZE + 2];
             bytes[..8].copy_from_slice(&0x1000u64.to_le_bytes());
             bytes[8..12].copy_from_slice(&pid.to_le_bytes());
             bytes[12..16].copy_from_slice(&DEX_HEADER_SIZE.to_le_bytes());
-            bytes[36..40].copy_from_slice(&2u32.to_le_bytes());
-            bytes[METHOD_EVENT_HEADER_SIZE] = 0x0e;
+            bytes[36..40].copy_from_slice(&1u32.to_le_bytes());
+            bytes[40..44].copy_from_slice(&1u32.to_le_bytes());
+            bytes[56..64].copy_from_slice(&identity.to_le_bytes());
+            bytes[METHOD_EVENT_HEADER_SIZE] = identity as u8;
             bytes
         }
 
-        fn chunk_event(pid: u32, offset: u32, payload: &[u8]) -> Vec<u8> {
+        #[test]
+        fn event_headers_preserve_generation_identity() {
+            let chunk =
+                DexChunkEvent::parse(&chunk_event(101, 0x1122_3344_5566_7788, 0, &[1, 2])).unwrap();
+            assert_eq!(chunk.identity, 0x1122_3344_5566_7788);
+            let method = MethodEvent::parse(&method_event(101, 1)).unwrap();
+            assert_eq!(method.dex_identity, 1);
+            let mut failure = vec![0u8; READ_FAILURE_HEADER_SIZE];
+            failure[0..8].copy_from_slice(&0x1000u64.to_le_bytes());
+            failure[8..12].copy_from_slice(&101u32.to_le_bytes());
+            failure[12..16].copy_from_slice(&DEX_HEADER_SIZE.to_le_bytes());
+            failure[24..32].copy_from_slice(&0x99u64.to_le_bytes());
+            assert_eq!(ReadFailureEvent::parse(&failure).unwrap().identity, 0x99);
+        }
+        fn chunk_event(pid: u32, identity: u64, offset: u32, payload: &[u8]) -> Vec<u8> {
             let mut bytes = vec![0; DEX_CHUNK_HEADER_SIZE];
             bytes[..8].copy_from_slice(&0x1000u64.to_le_bytes());
             bytes[8..12].copy_from_slice(&pid.to_le_bytes());
             bytes[12..16].copy_from_slice(&DEX_HEADER_SIZE.to_le_bytes());
             bytes[16..20].copy_from_slice(&offset.to_le_bytes());
             bytes[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes[24..32].copy_from_slice(&identity.to_le_bytes());
             bytes.extend_from_slice(payload);
             bytes
         }
@@ -3975,7 +4553,7 @@ mod imp {
                     DEX_HEADER_SIZE,
                     MemoryRead::complete(test_dex(1)),
                 );
-                state.handle_method_event(&method_event(pid));
+                state.handle_method_event(&method_event(pid, 1));
             }
             assert_eq!(state.dex_cache.read().unwrap().len(), 2);
             state.flush_json().unwrap();
@@ -3994,17 +4572,38 @@ mod imp {
             let state = DumpState::new(dir.path().into(), None, false, false, false);
             let a = test_dex(1);
             let b = test_dex(2);
-            state.handle_dex_chunk(&chunk_event(101, 0, &a[..56]));
-            state.handle_dex_chunk(&chunk_event(202, 56, &b[56..]));
+            state.handle_dex_chunk(&chunk_event(101, 1, 0, &a[..56]));
+            state.handle_dex_chunk(&chunk_event(202, 2, 56, &b[56..]));
             assert_eq!(state.pending_dex.read().unwrap().len(), 2);
             assert!(state.dex_cache.read().unwrap().is_empty());
-            state.handle_dex_chunk(&chunk_event(202, 0, &b[..56]));
-            state.handle_dex_chunk(&chunk_event(101, 56, &a[56..]));
+            state.handle_dex_chunk(&chunk_event(202, 2, 0, &b[..56]));
+            state.handle_dex_chunk(&chunk_event(101, 1, 56, &a[56..]));
             let cache = state.dex_cache.read().unwrap();
-            assert_eq!(cache[&(101, 0x1000)], a);
-            assert_eq!(cache[&(202, 0x1000)], b);
+            assert_eq!(fs::read(&cache[&(101, 0x1000)]).unwrap(), a);
+            assert_eq!(fs::read(&cache[&(202, 0x1000)]).unwrap(), b);
         }
 
+        #[test]
+        fn address_reuse_generation_never_mixes_old_chunks_with_new_dex() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
+            let old = test_dex(1);
+            let new = test_dex(2);
+            state.handle_dex_chunk(&chunk_event(101, 1, 0, &old[..48]));
+            assert_eq!(state.pending_dex.read().unwrap().len(), 1);
+            state.handle_dex_chunk(&chunk_event(101, 2, 0, &new[..48]));
+            assert_eq!(state.pending_dex.read().unwrap().len(), 1);
+            state.handle_dex_chunk(&chunk_event(101, 2, 48, &new[48..]));
+            let cache = state.dex_cache.read().unwrap();
+            assert_eq!(fs::read(&cache[&(101, 0x1000)]).unwrap(), new);
+            let partials = fs::read_dir(dir.path().join("partial"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>();
+            assert!(partials
+                .iter()
+                .any(|path| path.extension().is_some_and(|ext| ext == "json")));
+        }
         #[test]
         fn changed_content_quarantines_bytecode_without_overwriting_original() {
             let dir = tempfile::tempdir().unwrap();
@@ -4015,20 +4614,30 @@ mod imp {
                 DEX_HEADER_SIZE,
                 MemoryRead::complete(test_dex(1)),
             );
-            state.handle_method_event(&method_event(101));
+            state.handle_method_event(&method_event(101, 1));
             state.save_dex(
                 Some(101),
                 0x1000,
                 DEX_HEADER_SIZE,
                 MemoryRead::complete(test_dex(2)),
             );
-            state.handle_method_event(&method_event(101));
+            state.handle_method_event(&method_event(101, 2));
             state.flush_json().unwrap();
-            assert!(state.ambiguous_dex.read().unwrap().contains(&(101, 0x1000)));
-            assert!(!dir.path().join("dex_65_1000_70_code.json").exists());
+            let records_path = dir.path().join("dex_65_1000_70_code.json");
+            assert!(records_path.exists());
+            let records: Vec<serde_json::Value> =
+                serde_json::from_slice(&fs::read(records_path).unwrap()).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0]["code"], "02");
+            assert_eq!(records[0]["expected_code_bytes"], 1);
+            assert_eq!(records[0]["capture_complete"], true);
+            assert!(dir
+                .path()
+                .join("dex_65_1000_0000000000000001_70.dex")
+                .exists());
             assert_eq!(
                 fs::read(dir.path().join("dex_65_1000_70.dex")).unwrap(),
-                test_dex(1)
+                test_dex(2)
             );
         }
 
@@ -4036,10 +4645,22 @@ mod imp {
         fn conflicting_chunks_and_size_changes_are_quarantined() {
             let dir = tempfile::tempdir().unwrap();
             let state = DumpState::new(dir.path().into(), None, false, false, false);
-            state.handle_dex_chunk(&chunk_event(101, 0, &test_dex(1)[..56]));
-            state.handle_dex_chunk(&chunk_event(101, 0, &test_dex(2)[..56]));
+            state.handle_dex_chunk(&chunk_event(101, 1, 0, &test_dex(1)[..56]));
+            state.handle_dex_chunk(&chunk_event(101, 1, 0, &test_dex(2)[..56]));
             assert!(state.pending_dex.read().unwrap().is_empty());
             assert!(state.ambiguous_dex.read().unwrap().contains(&(101, 0x1000)));
+            let partial_dir = dir.path().join("partial");
+            let manifest_path = fs::read_dir(&partial_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .unwrap();
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
+            assert_eq!(manifest["status"], "partial");
+            assert_eq!(manifest["expected_generation"], 1);
+            assert_eq!(manifest["covered_ranges"], serde_json::json!([[0, 56]]));
+            assert!(state.incomplete.load(std::sync::atomic::Ordering::Acquire));
             state.observe_dex(202, 0x1000, DEX_HEADER_SIZE);
             state.observe_dex(202, 0x1000, DEX_HEADER_SIZE + 4);
             assert!(state.ambiguous_dex.read().unwrap().contains(&(202, 0x1000)));
@@ -4049,15 +4670,16 @@ mod imp {
         fn invalid_chunk_range_does_not_allocate_or_panic() {
             let dir = tempfile::tempdir().unwrap();
             let state = DumpState::new(dir.path().into(), None, false, false, false);
-            state.handle_dex_chunk(&chunk_event(101, u32::MAX, &[1, 2]));
+            state.handle_dex_chunk(&chunk_event(101, 1, u32::MAX, &[1, 2]));
             assert!(state.pending_dex.read().unwrap().is_empty());
         }
 
         fn empty_state(total: u32) -> DexRecvState {
             DexRecvState {
                 total,
+                identity: 0,
                 intervals: Vec::new(),
-                buf: vec![0; total as usize],
+                path: PathBuf::new(),
                 last_received: std::time::Instant::now(),
             }
         }
@@ -4158,7 +4780,7 @@ mod imp {
     use anyhow::{Context, Result};
     use std::fs;
 
-    pub fn run(config: DumpConfig) -> Result<()> {
+    pub fn run(config: DumpConfig) -> Result<super::RunOutcome> {
         fs::create_dir_all(&config.out).with_context(|| {
             format!("failed to create output directory {}", config.out.display())
         })?;

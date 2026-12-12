@@ -8,7 +8,6 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.RandomAccessFile
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 
 /** Events emitted by the bundled Rust runner, one JSON object per frame. */
 data class RunnerEvent(
@@ -24,9 +23,12 @@ data class RunnerEvent(
     val success: Boolean?,
     /** Files written so far, as reported by the core. */
     val files: Long?,
+    val pid: Long?,
+    val status: String?,
+    val launchReady: Boolean?,
 )
 
-/** Callbacks for one run. All methods are invoked on the reader thread. */
+/** Events and exit are ordered on one reader; diagnostic pumps may call concurrently. */
 interface RunnerListener {
     fun onEvent(event: RunnerEvent)
     fun onDiagnostic(line: String)
@@ -41,9 +43,8 @@ interface RunnerListener {
  * probes and reading another process's memory both require root capabilities
  * that a normal app process cannot hold.
  *
- * Events arrive as length-prefixed JSON frames on the runner's stdout; stderr
- * carries human-readable diagnostics. fd 1 is the descriptor `su -c` forwards
- * reliably, so the runner is told `--events-fd 1`.
+ * Length-prefixed JSON events are tailed from a unique per-run file. Both
+ * stdout and stderr are diagnostic streams; neither is used as a control channel.
  */
 class RunnerSession(
     private val context: Context,
@@ -52,7 +53,10 @@ class RunnerSession(
 ) {
     private var process: Process? = null
     private var reader: Thread? = null
+    private val controlFile = File(eventFile.parentFile, "${eventFile.name}.control")
+    @Volatile private var runnerPid: Long? = null
     @Volatile private var stopSent = false
+    @Volatile private var protocolHealthy = true
 
     val isRunning: Boolean get() = process?.isAlive == true
 
@@ -64,15 +68,11 @@ class RunnerSession(
         trace: Boolean,
         autoFix: Boolean,
         nativeElf: Boolean,
-        coldStart: Boolean = true,
         listener: RunnerListener,
     ) {
         val command = buildList {
             add(binary.absolutePath)
             add("dump")
-            // A cloned app shares the package name with its owner but has its own
-            // UID, so the UID is what actually selects the instance. Pass it when
-            // known and keep the name only as a human-readable hint.
             // A clone shares the package name with its owner but has its own UID,
             // so the UID selects the instance. The name is passed as well: the
             // report needs it to say which app a DEX belongs to, and the core uses
@@ -87,6 +87,8 @@ class RunnerSession(
             // extra descriptors, and sharing stdout with the shell lets its own
             // output corrupt the frame stream.
             add("--events-file"); add(eventFile.absolutePath)
+            add("--control-file"); add(controlFile.absolutePath)
+            add("--exact-output")
             // End by itself once the target exits; the UI mirrors that reason.
             add("--auto-stop")
             // Wait for the target process to exist before attaching: probes are
@@ -104,7 +106,8 @@ class RunnerSession(
         Log.i(TAG, "starting runner: $shellLine")
 
         eventFile.parentFile?.mkdirs()
-        runCatching { eventFile.delete() }
+        check(!eventFile.exists() || eventFile.delete()) { "无法清理旧事件文件" }
+        check(!controlFile.exists() || controlFile.delete()) { "无法清理旧停止请求" }
         val builder = ProcessBuilder("su", "-c", "exec $shellLine")
             .redirectErrorStream(false)
         val proc = builder.start()
@@ -117,18 +120,22 @@ class RunnerSession(
 
         pump(proc.errorStream, listener)
         pump(proc.inputStream, listener)
-        tailEvents(listener)
-
         reader = Thread {
-            val code = try {
-                proc.waitFor()
-            } catch (_: InterruptedException) {
-                proc.destroy()
-                -1
+            // Event delivery and exit are serialized on this thread. Drain every
+            // byte after process exit before publishing terminal state.
+            try {
+                tailEvents(proc, listener)
+            } catch (error: Exception) {
+                protocolHealthy = false
+                listener.onDiagnostic("事件读取失败：${error.message}")
+                runCatching { stop() }
             }
-            listener.onExit(code)
-        }.apply { isDaemon = true }
-        reader?.start()
+            val code = proc.waitFor()
+            // Delete only this run's transport files after the last frame was delivered.
+            eventFile.delete()
+            controlFile.delete()
+            listener.onExit(if (protocolHealthy) code else -1)
+        }.apply { isDaemon = true; start() }
     }
 
     /**
@@ -152,112 +159,68 @@ class RunnerSession(
      * incrementally avoids buffering a whole run in memory. A zero-length frame
      * ends the stream.
      */
-    private fun tailEvents(listener: RunnerListener) {
-        Thread {
-            var offset = 0L
-            val header = ByteArray(4)
-            val buffer = ByteArray(64 * 1024)
-            var pending = ByteArray(0)
-            while (true) {
-                val alive = process?.isAlive == true
-                val channel = runCatching { RandomAccessFile(eventFile, "r") }.getOrNull()
-                if (channel != null) {
-                    channel.use { file ->
-                        val length = file.length()
-                        if (length > offset) {
-                            file.seek(offset)
-                            val wanted = (length - offset).coerceAtMost(buffer.size.toLong()).toInt()
-                            val read = file.read(buffer, 0, wanted)
-                            if (read > 0) {
-                                offset += read
-                                pending += buffer.copyOf(read)
-                                pending = drainFrames(pending, listener)
-                            }
-                        }
-                    }
-                }
-                if (!alive) {
-                    // One final read catches frames flushed right before exit.
-                    val last = runCatching { RandomAccessFile(eventFile, "r") }.getOrNull()
-                    if (last != null) {
-                        last.use { file ->
-                            val length = file.length()
-                            if (length > offset) {
-                                file.seek(offset)
-                                val wanted = (length - offset).coerceAtMost(buffer.size.toLong()).toInt()
-                                val read = file.read(buffer, 0, wanted)
-                                if (read > 0) {
-                                    offset += read
-                                    pending += buffer.copyOf(read)
-                                    pending = drainFrames(pending, listener)
-                                }
-                            }
-                        }
-                    }
-                    // The process is gone, so no further bytes can arrive; stop.
-                    if (pending.isNotEmpty()) {
-                        listener.onDiagnostic("事件流末尾有 ${pending.size} 字节不完整的帧，已忽略")
-                    }
-                    break
-                }
-                Thread.sleep(120)
-            }
-        }.apply { isDaemon = true }.start()
-    }
-
-    /** Decodes every complete frame in [data] and returns the unconsumed tail. */
-    private fun drainFrames(data: ByteArray, listener: RunnerListener): ByteArray {
-        var index = 0
-        while (index + 4 <= data.size) {
-            val length = (data[index].toInt() and 0xFF) or
-                ((data[index + 1].toInt() and 0xFF) shl 8) or
-                ((data[index + 2].toInt() and 0xFF) shl 16) or
-                ((data[index + 3].toInt() and 0xFF) shl 24)
-            if (length == 0) return ByteArray(0)
-            if (length < 0 || length > MAX_FRAME_BYTES) {
-                listener.onDiagnostic("事件流出现异常长度 $length，已停止解析")
-                return ByteArray(0)
-            }
-            if (index + 4 + length > data.size) break
-            val text = String(data, index + 4, length, Charsets.UTF_8)
+    private fun tailEvents(proc: Process, listener: RunnerListener) {
+        var offset = 0L
+        val buffer = ByteArray(64 * 1024)
+        val identity = RunIdentityGate()
+        var firstEvent = true
+        val decoder = RunnerFrameDecoder { frame ->
+            val text = String(frame, Charsets.UTF_8)
             val event = RunnerEventParser.parse(text)
-            if (event != null) listener.onEvent(event) else listener.onDiagnostic(text)
-            index += 4 + length
+            if (event == null) {
+                protocolHealthy = false
+                listener.onDiagnostic("无法解析事件：$text")
+            } else if (!identity.accept(event.runId)) {
+                protocolHealthy = false
+                listener.onDiagnostic("已拒绝不属于当前会话的事件")
+            } else if (firstEvent && (event.event != "run_started" || (event.pid ?: 0L) <= 0L)) {
+                protocolHealthy = false
+                listener.onDiagnostic("事件流缺少有效的 run_started/runner pid")
+            } else {
+                firstEvent = false
+                if (event.event == "run_started") runnerPid = event.pid
+                listener.onEvent(event)
+            }
         }
-        return data.copyOfRange(index, data.size)
+        while (true) {
+            val alive = proc.isAlive
+            val file = runCatching { RandomAccessFile(eventFile, "r") }.getOrNull()
+            if (file != null) file.use {
+                it.seek(offset)
+                while (true) {
+                    val read = it.read(buffer)
+                    if (read < 0) break
+                    offset += read
+                    decoder.feed(buffer, read)
+                }
+            }
+            if (!alive) {
+                decoder.finish()
+                return
+            }
+            Thread.sleep(120)
+        }
     }
 
-    /** Sends SIGTERM, which the core turns into its own detach-and-drain shutdown. */
-    fun stop() {
+    /** Persistent request is safe even before run_started arrives. Never signal the su shell. */
+    @Synchronized fun stop() {
         if (stopSent) return
+        val temporary = File(controlFile.parentFile, "${controlFile.name}.tmp")
+        temporary.writeText("stop\n")
+        check(temporary.renameTo(controlFile)) { "无法提交停止请求" }
         stopSent = true
-        val proc = process ?: return
-        val pid = runCatching { PidOf.process(proc) }.getOrNull()
-        if (pid != null && pid > 0) {
-            runCatching {
-                ProcessBuilder("su", "-c", "kill -TERM $pid").start().waitFor(3, TimeUnit.SECONDS)
-            }
-        } else {
-            proc.destroy()
-        }
     }
 
     fun awaitExit(timeoutMs: Long): Boolean {
-        val proc = process ?: return true
-        return runCatching { proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        val supervisor = reader ?: return true
+        supervisor.join(timeoutMs)
+        return !supervisor.isAlive
     }
 
-    fun destroy() {
-        stop()
-        process?.let { proc ->
-            if (!awaitExit(3_000)) proc.destroyForcibly()
-        }
-        process = null
-    }
+    fun destroy() { if (isRunning) stop() }
 
     companion object {
         private const val TAG = "AurorixRunner"
-        private const val MAX_FRAME_BYTES = 8 * 1024 * 1024
         const val ASSET_BINARY = "eBPFDexDumper"
         const val ASSET_CHECKSUM = "eBPFDexDumper.sha256"
 
@@ -313,15 +276,6 @@ object ShellQuote {
     fun of(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 }
 
-object PidOf {
-    /** Reads the child pid from /proc where available. */
-    fun process(proc: Process): Long? {
-        val field = proc.javaClass.getDeclaredField("pid")
-        field.isAccessible = true
-        return (field.get(proc) as? Number)?.toLong()
-    }
-}
-
 object RunnerEventParser {
     fun parse(text: String): RunnerEvent? {
         return runCatching {
@@ -341,6 +295,9 @@ object RunnerEventParser {
                 validation = json.optString("validation").takeIf { it.isNotEmpty() },
                 success = if (json.has("success")) json.optBoolean("success") else null,
                 files = if (json.has("files")) json.optLong("files") else null,
+                pid = if (json.has("runner_pid")) json.optLong("runner_pid") else if (json.has("pid")) json.optLong("pid") else null,
+                status = json.optString("status").takeIf { it.isNotEmpty() },
+                launchReady = if (json.has("launch_ready")) json.optBoolean("launch_ready") else null,
             )
         }.getOrNull()
     }

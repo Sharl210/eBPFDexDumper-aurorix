@@ -1,6 +1,6 @@
 # eBPFDexDumper Aurorix
 
-以 Rust 编写的 Android ARM64 eBPF DEX 采集、恢复与分析工具。核心沿用 [chinleez/eBPFDexDumper-rs](https://github.com/chinleez/eBPFDexDumper-rs) 的 GPL-3.0-or-later 实现；NativeActivity UI 用 Rust/egui 实现。
+以 Rust 编写的 Android ARM64 eBPF DEX 采集、恢复与分析工具。APK 外壳是普通 Kotlin Android 应用；随包 runner 负责 root 下的核心采集。核心沿用 [chinleez/eBPFDexDumper-rs](https://github.com/chinleez/eBPFDexDumper-rs) 的 GPL-3.0-or-later 基线。
 
 ## 本地验证与 APK 交付
 
@@ -14,10 +14,13 @@
 
 ## UI
 
-Android 界面由 Rust NativeActivity 和 egui 绘制，参考深色底色、蓝紫强调色、渐变头部、圆角卡片与底部标签布局。应用包名为 `com.aurorix.ebpfdexdumper`。UI 目前展示采集参数、运行日志、结果状态和环境保护说明。
+Android 外壳使用普通 Kotlin Activity，底部提供“采集 / 设置”两栏：采集栏显示目标、阶段、日志和明细入口；设置栏集中放采集模式、选项、输出路径、后台运行、电源限制、兼容性边界和帮助信息。应用包名为 `com.aurorix.ebpfdexdumper`。
 
-## 设备状态与环境保护
+## 当前兼容范围
 
+当前发布 runner 仅针对 `arm64-v8a` 设备用户空间和 64 位 ARM 目标进程构建。ARM32 设备、x86/x86_64 设备，以及 64 位设备上的 32 位目标进程暂不宣称支持；它们需要独立的 runner、BPF 寄存器 ABI、ART 布局和 ELF 解析验证。最低 Android API 26 只表示 APK 安装前置，不代表 eBPF 能力可用。
+
+full/lifecycle 模式还要求设备内核实际支持 eBPF map/ring buffer、uprobe/perf 事件，并允许 root 进程读取目标内存；maps-only 不挂 uprobe，但仍要求目标 maps 和远程内存可读。Android 版本号或内核 release 字符串不能单独证明这些能力，设置页会把当前已知边界和未知项写明。
 - 目标平台：Android ARM64，内核需支持 BPF ring buffer 与 uprobes；目标进程读取和 attach 需要设备已有 root 能力。
 - 工具不运行 `setenforce`、`mount`/remount、`chcon`/`restorecon`，不修改 SELinux policy、root hide/denylist、KernelSU/Magisk 模块或系统分区。
 - 工具不删除目标应用 OAT、应用数据或系统文件。旧上游的 OAT 删除入口已移除。

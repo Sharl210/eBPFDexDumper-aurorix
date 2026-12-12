@@ -68,7 +68,7 @@ struct DumpArgs {
     #[arg(short, long, default_value = "/apex/com.android.art/lib64/libart.so")]
     libart: PathBuf,
 
-    /// Output directory on target device.
+    /// Output directory on target device. By default a target subdirectory is added.
     #[arg(
         short,
         long,
@@ -76,6 +76,19 @@ struct DumpArgs {
         default_value = "/data/local/tmp/dex_out"
     )]
     out: PathBuf,
+
+    /// Use --out exactly as provided (the Android host already creates a run path).
+    #[arg(long)]
+    exact_output: bool,
+
+    /// Read an atomic `stop` request from this host-owned file.
+    #[arg(long, value_name = "PATH")]
+    control_file: Option<PathBuf>,
+
+    /// Finish after an adaptive quiet/stable scan decision. Zero uses the
+    /// adaptive two-round stability rule; `--no-auto-stop` disables it.
+    #[arg(long, default_value_t = 0)]
+    idle_seconds: u64,
 
     /// Print executed methods while dumping.
     #[arg(short, long)]
@@ -342,7 +355,10 @@ fn main() -> Result<()> {
         dump::configure_jsonl_stdout()?;
     }
     if emit_events {
-        dump::emit_jsonl_event("run_started", serde_json::json!({"command": command}));
+        dump::emit_jsonl_event(
+            "run_started",
+            serde_json::json!({"command": command, "pid": std::process::id()}),
+        );
         dump::emit_jsonl_event(
             "phase",
             serde_json::json!({"name":command,"status":"started"}),
@@ -357,16 +373,26 @@ fn main() -> Result<()> {
         if let Err(err) = &result {
             dump::emit_jsonl_event("error", serde_json::json!({"message": format!("{err:#}")}));
         }
+        let (status, success, files, incomplete) = match &result {
+            Ok(Some(outcome)) => (
+                outcome.status,
+                outcome.status == "completed" && !outcome.incomplete,
+                Some(outcome.files),
+                outcome.incomplete,
+            ),
+            Ok(None) => ("completed", true, None, false),
+            Err(_) => ("failed", false, None, true),
+        };
         dump::emit_jsonl_event(
             "phase",
-            serde_json::json!({
-                "name": command,
-                "status": if result.is_ok() { "completed" } else { "failed" }
-            }),
+            serde_json::json!({"name": command, "status": status}),
         );
         dump::emit_jsonl_event(
             "run_finished",
-            serde_json::json!({"success": result.is_ok()}),
+            serde_json::json!({
+                "status": status, "success": success,
+                "files": files, "incomplete": incomplete
+            }),
         );
     }
     if let Some(sink) = fd_sink {
@@ -375,7 +401,8 @@ fn main() -> Result<()> {
     if let Some(sink) = file_sink {
         sink.close_with_end_marker();
     }
-    result
+    result?;
+    Ok(())
 }
 
 /// Adapter so `FileEventSink` can share the process-wide sink slot while `main`
@@ -413,16 +440,17 @@ fn command_name(command: &Command) -> &'static str {
     }
 }
 
-fn dispatch(cli: Cli) -> Result<()> {
+fn dispatch(cli: Cli) -> Result<Option<dump::RunOutcome>> {
     match cli.command {
-        None => Ok(()),
+        None => Ok(None),
         Some(Command::Fix(args)) => fix::fix_dex_directory_with(
             &args.dir,
             fix::FixOptions {
                 force_mismatch: args.force_mismatch,
                 dedup: false,
             },
-        ),
+        )
+        .map(|()| None),
         Some(Command::DumpSo(args)) => {
             let uid = match (args.uid, args.name.as_deref()) {
                 (Some(uid), _) if uid != 0 => uid,
@@ -446,7 +474,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 watch_interval: std::time::Duration::from_secs(args.watch_interval),
                 watch_timeout,
             };
-            so::run(config)
+            so::run(config).map(|()| None)
         }
         Some(Command::FixSo(args)) => {
             let (injected, target) = match args.symbols.as_deref() {
@@ -470,7 +498,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 }
                 None => (Vec::new(), String::new()),
             };
-            so_fix::fix_so_directory(&args.dir, &injected, &target)
+            so_fix::fix_so_directory(&args.dir, &injected, &target).map(|()| None)
         }
         Some(Command::Repair(args)) => fix::repair_directory(
             &args.dir,
@@ -479,7 +507,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 force_mismatch: args.force_mismatch,
                 dedup: !args.no_dedup,
             },
-        ),
+        )
+        .map(|()| None),
         Some(Command::Offsets(args)) => {
             let targets = if args.json {
                 art::find_art_offsets_quiet(&args.libart, args.execute_offset, args.nterp_offset)
@@ -525,7 +554,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 );
                 println!("ART runtime layout: {}", runtime_layout.summary());
             }
-            Ok(())
+            Ok(None)
         }
         Some(Command::Dump(args)) => {
             let auto_fix = args.auto_fix && !args.no_auto_fix;
@@ -548,7 +577,11 @@ fn dispatch(cli: Cli) -> Result<()> {
             } else {
                 format!("uid_{uid}")
             };
-            let out_dir = args.out.join(&subdir);
+            let out_dir = if args.exact_output {
+                args.out
+            } else {
+                args.out.join(&subdir)
+            };
             println!("[+] Output directory: {}", out_dir.display());
 
             let config = dump::DumpConfig {
@@ -570,10 +603,12 @@ fn dispatch(cli: Cli) -> Result<()> {
                 native_elf_scan: args.native_elf_scan,
                 auto_stop: args.auto_stop && !args.no_auto_stop,
                 wait_for_target: args.wait_for_target,
+                control_file: args.control_file,
+                idle_seconds: args.idle_seconds,
                 probe_mode: args.probe_mode.into(),
                 libc: args.libc,
             };
-            dump::run(config)
+            dump::run(config).map(Some)
         }
     }
 }

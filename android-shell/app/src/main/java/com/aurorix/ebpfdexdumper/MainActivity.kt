@@ -1,7 +1,6 @@
 package com.aurorix.ebpfdexdumper
 
 import android.Manifest
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -12,7 +11,6 @@ import android.os.Looper
 import android.provider.Settings
 import android.view.View
 import android.widget.Button
-import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.RadioGroup
 import android.widget.TextView
@@ -36,7 +34,6 @@ import java.io.InputStreamReader
  */
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var session: RunnerSession
     private lateinit var prefs: OutputPreference
 
     private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
@@ -45,7 +42,6 @@ class MainActivity : AppCompatActivity() {
         }
         requestOverlay()
     }
-    private lateinit var binary: File
     private val main = Handler(Looper.getMainLooper())
 
     private lateinit var targetName: TextView
@@ -59,17 +55,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var traceSwitch: SwitchCompat
     private lateinit var fixSwitch: SwitchCompat
     private lateinit var elfSwitch: SwitchCompat
+    private lateinit var modeSummary: TextView
+    private lateinit var homeContent: View
+    private lateinit var settingsContent: View
+    private lateinit var tabCapture: TextView
+    private lateinit var tabSettings: TextView
 
     private var selected: InstalledApp? = null
     private var rootGranted = false
     private var running = false
+    private var selectedTab = TAB_CAPTURE
     // Bounded buffer: a long run emits thousands of events, and an unbounded
     // list is the easiest way for this screen to grow without limit.
     private val logLines = ArrayList<String>(LOG_CAP)
-    private var artifactsFound = 0
-    /** Target awaiting the core's "armed" signal, as (package, userId). */
-    private var pendingLaunch: Pair<String, Int>? = null
-    private var progressPercent = 0
     private var logDirty = false
     private val logFlush = Runnable {
         if (logDirty) {
@@ -117,6 +115,11 @@ class MainActivity : AppCompatActivity() {
         traceSwitch = findViewById(R.id.traceSwitch)
         fixSwitch = findViewById(R.id.fixSwitch)
         elfSwitch = findViewById(R.id.elfSwitch)
+        modeSummary = findViewById(R.id.modeSummary)
+        homeContent = findViewById(R.id.homeContent)
+        settingsContent = findViewById(R.id.settingsContent)
+        tabCapture = findViewById(R.id.tabCapture)
+        tabSettings = findViewById(R.id.tabSettings)
 
         findViewById<View>(R.id.targetRow).setOnClickListener { pickTarget.launch(Intent(this, AppPickerActivity::class.java)) }
         findViewById<Button>(R.id.rootCheckButton).setOnClickListener { checkRoot() }
@@ -124,13 +127,14 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.batteryButton).setOnClickListener { requestBatteryExemption() }
         startButton.setOnClickListener { if (running) stopRun() else startRun() }
         findViewById<Button>(R.id.detailsButton).setOnClickListener {
-            val packageName = selected?.packageName
             startActivity(
                 Intent(this, FilesActivity::class.java)
                     .putExtra(FilesActivity.EXTRA_ROOT, prefs.root)
-                    .putExtra(FilesActivity.EXTRA_PACKAGE, packageName)
             )
         }
+        tabCapture.setOnClickListener { showTab(TAB_CAPTURE) }
+        tabSettings.setOnClickListener { showTab(TAB_SETTINGS) }
+        modeGroup.setOnCheckedChangeListener { _, _ -> renderModeSummary() }
 
         fixSwitch.isChecked = true
         // Native coverage is a read-only scan of memory the target already
@@ -142,22 +146,19 @@ class MainActivity : AppCompatActivity() {
 
         // Permissions the run actually depends on. Each is requested with the
         // reason shown inline, not as an unexplained system dialog.
-        requestRuntimePermissions()
-        registerOverlayStopReceiver()
+        if (savedInstanceState == null && !CaptureStateStore.state.running) requestRuntimePermissions()
+        CaptureStateStore.observe(stateObserver)
 
-        Thread {
-            val result = runCatching { RunnerSession.materialize(this) }
-            main.post {
-                result.onSuccess {
-                    binary = it
-                }.onFailure { error ->
-                    statusText.text = error.message ?: getString(R.string.status_failed)
-                }
-            }
-        }.start()
-
+        savedInstanceState?.getString("selectedPackage")?.let { pkg ->
+            if (!CaptureStateStore.state.running) selected = InstalledApp(pkg,
+                savedInstanceState.getString("selectedLabel") ?: pkg,
+                savedInstanceState.getString("selectedVersion"), savedInstanceState.getInt("selectedUid", -1),
+                false, savedInstanceState.getInt("selectedUser", 0), savedInstanceState.getBoolean("selectedClone"))
+        }
         renderTarget()
-        checkRootQuietly()
+        renderModeSummary()
+        showTab(savedInstanceState?.getInt("selectedTab", TAB_CAPTURE) ?: TAB_CAPTURE)
+        if (!CaptureStateStore.state.running) checkRootQuietly()
     }
 
     /**
@@ -179,6 +180,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun renderModeSummary() {
+        if (!::modeSummary.isInitialized) return
+        val mode = selectedMode()
+        val label = when (mode) {
+            "lifecycle" -> getString(R.string.mode_lifecycle)
+            "maps-only" -> getString(R.string.mode_maps)
+            else -> getString(R.string.mode_full)
+        }
+        modeSummary.text = getString(R.string.mode_summary_value, label)
+    }
+
+    private fun showTab(tab: Int) {
+        selectedTab = if (tab == TAB_SETTINGS) TAB_SETTINGS else TAB_CAPTURE
+        homeContent.visibility = if (selectedTab == TAB_CAPTURE) View.VISIBLE else View.GONE
+        settingsContent.visibility = if (selectedTab == TAB_SETTINGS) View.VISIBLE else View.GONE
+        tabCapture.setTextColor(ContextCompat.getColor(this,
+            if (selectedTab == TAB_CAPTURE) R.color.ink else R.color.muted))
+        tabSettings.setTextColor(ContextCompat.getColor(this,
+            if (selectedTab == TAB_SETTINGS) R.color.ink else R.color.muted))
+        tabCapture.isSelected = selectedTab == TAB_CAPTURE
+        tabSettings.isSelected = selectedTab == TAB_SETTINGS
+        supportActionBar?.title = getString(if (selectedTab == TAB_CAPTURE) R.string.tab_work else R.string.tab_settings)
+        if (selectedTab == TAB_SETTINGS) renderBatteryCard()
+    }
     /** Asks the device's superuser manager for one root shell and remembers the answer. */
     private fun checkRoot() {
         rootState.text = getString(R.string.root_checking)
@@ -201,6 +226,7 @@ class MainActivity : AppCompatActivity() {
             }
         }.start()
     }
+
 
     private fun checkRootQuietly() {
         Thread {
@@ -237,55 +263,11 @@ class MainActivity : AppCompatActivity() {
         if (!rootGranted) {
             toast(getString(R.string.need_root)); checkRoot(); return
         }
-        if (!::binary.isInitialized) {
-            toast(getString(R.string.status_starting)); return
-        }
-        // A new run starts from an empty log so old lines are never mistaken for
-        // the current run's progress.
-        logLines.clear()
-        logView.text = ""
-        running = true
-        startButton.text = getString(R.string.stop)
-        statusBar.visibility = View.VISIBLE
-        statusText.text = getString(R.string.status_starting)
-        statusBar.isIndeterminate = true
-
-        // Start the foreground service before the runner: it owns the silent
-        // audio stream and the ongoing notification that keep the run from being
-        // frozen when the screen turns off.
-        CaptureService.start(this, getString(R.string.status_starting))
-        OverlayBallService.start(this)
-
-        // The target is launched when the core reports "armed", not here: the
-        // Application constructor runs in the first moments of process start, so
-        // starting the app before the probes exist means never observing it.
-        pendingLaunch = app.packageName to app.userId
-
-        artifactsFound = 0
-        progressPercent = 0
-        session = RunnerSession(this, binary)
-        session.start(
-            packageName = app.packageName,
-            uid = app.uid,
-            outputDir = runDirectory(app.packageName).absolutePath,
-            probeMode = selectedMode(),
-            trace = traceSwitch.isChecked,
-            autoFix = fixSwitch.isChecked,
-            nativeElf = elfSwitch.isChecked,
-            listener = object : RunnerListener {
-                override fun onEvent(event: RunnerEvent) {
-                    main.post { applyEvent(event) }
-                }
-
-                override fun onDiagnostic(line: String) {
-                    main.post { appendLog(line) }
-                }
-
-                override fun onExit(code: Int) {
-                    main.post { finishRun(code) }
-                }
-            },
-        )
+        val request = CaptureRequest(app.packageName, app.label, app.uid, app.userId,
+            runDirectory(app.packageName).absolutePath, selectedMode(), traceSwitch.isChecked,
+            fixSwitch.isChecked, elfSwitch.isChecked, app.versionName, app.isClone)
+        runCatching { CaptureService.start(this, request) }
+            .onFailure { appendLog("无法启动采集服务：${it.message}") }
     }
 
     /**
@@ -408,189 +390,50 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /**
-     * Starts the target so it decrypts from scratch.
-     *
-     * A packer only decrypts once, at startup. If the app is already running, the
-     * real DEX is already in memory and the run captures the current state — fine
-     * — but a process left over from an earlier session may have been killed
-     * mid-load. Force-stopping first makes every run a cold start, which is the
-     * only way to observe the whole decrypt path. The stop needs root and is done
-     * through the same su channel the runner uses.
-     */
-    private fun launchTarget(packageName: String, userId: Int) {
-        Thread {
-            // The target is opened through the normal app path, never by a
-            // root-spawned process. Launching through `su` leaves the target's
-            // parent as `su` with callingUid 0, which is exactly what a packer
-            // checks for; `startActivity` makes the system create the process the
-            // ordinary way, and QUERY_ALL_PACKAGES in the manifest means the
-            // "open other apps" confirmation does not appear either.
-            //
-            // A clone lives in another profile, and an activity in this profile
-            // cannot be started into it directly; the launch intent is resolved
-            // for this profile and used as-is.
-            if (userId != 0) {
-                appendLog("分身应用无法由本进程直接打开，请手动启动它；探针已经就绪，开始后会立即附着。")
+    private val stateObserver: (CaptureState) -> Unit = { state ->
+        running = state.running
+        state.request?.let { request ->
+            if (selected == null || state.running) {
+                selected = InstalledApp(request.packageName, request.label, request.versionName, request.uid,
+                    false, request.userId, request.isClone)
+                renderTarget()
             }
-
-            // Only stop the target if it is already running. A packer decrypts
-            // once per process, so a live process would replay nothing; a dead one
-            // needs no stop at all. Skipping the stop when unnecessary avoids a
-            // root invocation entirely on the common path.
-            if (isProcessRunning(packageName)) {
-                runCatching {
-                    ProcessBuilder("su", "-c", "am force-stop $packageName").start().waitFor()
-                }
-                main.post { appendLog("目标正在运行，已先停掉以便从头解密。") }
-            }
-
-            val launch = packageManager.getLaunchIntentForPackage(packageName)
-            if (launch == null) {
-                main.post { appendLog("这个应用没有可打开的界面，请手动打开它。") }
-                return@Thread
-            }
-            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            main.post {
-                runCatching { startActivity(launch) }
-                    .onFailure { appendLog("无法自动打开目标应用：${it.message}") }
-            }
-        }.start()
+        }
+        statusText.text = state.status
+        statusBar.visibility = if (state.running) View.VISIBLE else View.GONE
+        statusBar.isIndeterminate = true
+        startButton.text = getString(if (state.running) R.string.stop else R.string.start)
+        startButton.isEnabled = !state.stopping
+        modeGroup.isEnabled = !state.running
+        traceSwitch.isEnabled = !state.running
+        fixSwitch.isEnabled = !state.running
+        elfSwitch.isEnabled = !state.running
+        findViewById<View>(R.id.pickPathButton).isEnabled = !state.running
+        findViewById<View>(R.id.rootCheckButton).isEnabled = !state.running
+        findViewById<View>(R.id.batteryButton).isEnabled = !state.running
+        findViewById<View>(R.id.targetRow).isEnabled = !state.running
+        logLines.clear()
+        logLines.addAll(state.logs)
+        scheduleLogRefresh()
     }
 
-    /** True when the app already has a live process. */
-    private fun isProcessRunning(packageName: String): Boolean = runCatching {
-        val process = ProcessBuilder("pgrep", "-f", packageName).redirectErrorStream(true).start()
-        val output = process.inputStream.bufferedReader().use { it.readText() }
-        process.waitFor() == 0 && output.isNotBlank()
-    }.getOrDefault(false)
-
-    /** Mirrors run state into the floating panel. */
-    private fun pushOverlayState() {
-        val files = artifactsFound
-        val status = statusText.text?.toString().orEmpty().ifBlank { getString(R.string.running) }
-        OverlayBallService.update(this, status, getString(R.string.overlay_files, files), progressPercent)
-    }
-
-    private fun applyEvent(event: RunnerEvent) {
-        // The core reports the file count it has actually written; the panel
-        // shows that number and derives the bar from it instead of inventing a
-        // percentage.
-        event.files?.let { count ->
-            artifactsFound = count.toInt()
-            progressPercent = minOf(95, 10 + artifactsFound.coerceAtMost(17) * 5)
-        }
-        if (event.event == "artifact") {
-            if (event.files == null) artifactsFound += 1
-            progressPercent = minOf(95, 10 + artifactsFound.coerceAtMost(17) * 5)
-        }
-        // Stage names come from the core; map them to what the user needs to see
-        // so the panel never shows a raw identifier like "draining".
-        when (event.stage) {
-            "armed" -> {
-                statusText.text = getString(R.string.stage_armed)
-                progressPercent = 5
-                // Probes are attached now; launching here is what makes the
-                // Application construction observable at runtime.
-                pendingLaunch?.let { (pkg, user) -> launchTarget(pkg, user) }
-                pendingLaunch = null
-            }
-            "draining" -> { statusText.text = getString(R.string.stage_draining); progressPercent = 96 }
-            "flush" -> { statusText.text = getString(R.string.stage_flush); progressPercent = 97 }
-            "repair" -> { statusText.text = getString(R.string.stage_repair); progressPercent = 98 }
-            "report" -> { statusText.text = getString(R.string.stage_report); progressPercent = 99 }
-            "done" -> { statusText.text = getString(R.string.stage_done); progressPercent = 100 }
-        }
-        if (event.event == "run_finished") progressPercent = 100
-        appendLog("${eventLabel(event.event)}  ${event.message ?: event.stage ?: event.path ?: ""}".trim())
-        pushOverlayState()
-        when {
-            event.event == "progress" && event.stage == "capturing" ->
-                statusText.text = getString(R.string.status_capturing)
-            event.event == "progress" && event.stage == "ready" ->
-                statusText.text = getString(R.string.status_capturing)
-            event.event == "run_finished" ->
-                statusText.text = getString(if (event.success == false) R.string.status_failed else R.string.status_done)
+    private fun scheduleLogRefresh() {
+        if (!logDirty) {
+            logDirty = true
+            main.postDelayed(logFlush, 200)
         }
     }
 
     private fun appendLog(line: String) {
         if (line.isBlank()) return
-        pushOverlayState()
         logLines.add(line)
-        if (logLines.size > LOG_CAP) {
-            logLines.subList(0, logLines.size - LOG_CAP).clear()
-        }
-        // Coalesce redraws: rebuilding the whole text view per event is what
-        // makes a busy run feel slow. At most one rebuild per 200 ms.
-        if (!logDirty) {
-            logDirty = true
-            main.removeCallbacks(logFlush)
-            main.postDelayed(logFlush, 200)
-        }
+        if (logLines.size > LOG_CAP) logLines.subList(0, logLines.size - LOG_CAP).clear()
+        scheduleLogRefresh()
     }
-
-    /**
-     * Listens for the floating panel's stop action.
-     *
-     * The panel lives in another service, so its stop button cannot touch the
-     * session directly. It broadcasts instead, and the stop happens here where
-     * the run actually lives — the same path the on-screen button uses, ending
-     * the capture and returning to the app rather than only hiding the overlay.
-     */
-    private fun registerOverlayStopReceiver() {
-        val filter = android.content.IntentFilter(OverlayBallService.ACTION_REQUEST_STOP)
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(overlayStopReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(overlayStopReceiver, filter)
-        }
-    }
-
-    private val overlayStopReceiver = object : android.content.BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (running) stopRun()
-            OverlayBallService.stop(this@MainActivity)
-            bringSelfToFront()
-        }
-    }
-
 
     private fun stopRun() {
-        statusText.text = getString(R.string.status_stopping)
-        startButton.isEnabled = false
-        Thread { session.stop() }.start()
-    }
-
-    /**
-     * Brings this app back to the front once the run finishes on its own.
-     *
-     * A capture started from here usually ends while the user is looking at the
-     * target app, so the result would otherwise be found by luck. Returning
-     * automatically closes the loop the user asked for: tap start, wait, see the
-     * outcome.
-     */
-    private fun bringSelfToFront() {
-        val intent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { startActivity(intent) }
-    }
-
-    private fun finishRun(code: Int) {
-        running = false
-        startButton.isEnabled = true
-        startButton.text = getString(R.string.start)
-        statusBar.visibility = View.GONE
-        runCatching { session.destroy() }
-        CaptureService.stop(this)
-        OverlayBallService.stop(this)
-        if (statusText.text != getString(R.string.status_done)) {
-            statusText.text = getString(if (code == 0) R.string.status_done else R.string.status_failed)
-        }
-        appendLog("进程退出，代码 $code")
-        if (!isFinishing) bringSelfToFront()
+        runCatching { CaptureService.stop(this) }
+            .onFailure { appendLog("无法提交停止请求：${it.message}") }
     }
 
     override fun onResume() {
@@ -605,17 +448,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private companion object {
+        const val TAB_CAPTURE = 0
+        const val TAB_SETTINGS = 1
         /** Keeps the on-screen log bounded; older lines are dropped first. */
         const val LOG_CAP = 200
     }
 
-    override fun onDestroy() {
-        runCatching { unregisterReceiver(overlayStopReceiver) }
-        if (running) {
-            runCatching { session.destroy() }
-            CaptureService.stop(this)
-            OverlayBallService.stop(this)
+    override fun onSaveInstanceState(outState: Bundle) {
+        selected?.let {
+            outState.putString("selectedPackage", it.packageName)
+            outState.putString("selectedLabel", it.label)
+            outState.putString("selectedVersion", it.versionName)
+            outState.putInt("selectedUid", it.uid)
+            outState.putInt("selectedUser", it.userId)
+            outState.putBoolean("selectedClone", it.isClone)
         }
+        outState.putInt("selectedTab", selectedTab)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onDestroy() {
+        CaptureStateStore.remove(stateObserver)
+        main.removeCallbacks(logFlush)
+        // Activity recreation never owns or cancels the foreground service run.
         super.onDestroy()
     }
 }

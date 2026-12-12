@@ -21,7 +21,8 @@ pub fn is_system_dex_path(path: &str) -> bool {
     // native libraries; neither can hold third-party app code.
     path.starts_with("/apex/")
         || path.starts_with("/system/framework/")
-        || path.starts_with("/data/dalvik-cache/")
+        || path.starts_with("/system_ext/framework/")
+        || path.starts_with("/product/framework/")
 }
 
 /// True when a mapping path belongs to the given package's own files.
@@ -185,6 +186,20 @@ fn parse_dumpsys_user_id(contents: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optimized_app_dex_cache_is_not_misclassified_as_system() {
+        assert!(is_system_dex_path(
+            "/apex/com.android.art/javalib/core-libart.jar"
+        ));
+        assert!(is_system_dex_path("/system/framework/framework.jar"));
+        assert!(!is_system_dex_path(
+            "/data/dalvik-cache/arm64/data@app@com.example@base.apk@classes.dex"
+        ));
+        assert!(!is_system_dex_path(
+            "/data/app/~~token/com.example/base.apk"
+        ));
+    }
 
     #[test]
     fn parses_package_list_uid() {

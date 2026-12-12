@@ -11,7 +11,6 @@ permissions:
   contents: read
 
 env:
-  CLANG: /usr/bin/clang-18
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -24,17 +23,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
         with:
           components: rustfmt, clippy
-      - name: Install host LLVM with BPF target
+      - name: Find host clang with BPF backend
         run: |
           set -euo pipefail
-          # Third-party suites shipped in the runner image (notably Microsoft's)
-          # periodically start returning 403, which makes `apt-get update` fail as
-          # a whole and blocks a build that has nothing to do with them. Drop any
-          # suite that cannot be fetched, then install what this project needs.
-          sudo find /etc/apt/sources.list.d -type f -name '*.list' -delete || true
-          sudo find /etc/apt/sources.list.d -type f -name '*.sources' -delete || true
-          sudo apt-get update
-          sudo apt-get install -y clang-18 llvm-18
+          for candidate in /usr/bin/clang-21 /usr/bin/clang-20 /usr/bin/clang-19 /usr/bin/clang-18 /usr/bin/clang-17 /usr/bin/clang; do
+            [[ -x "$candidate" ]] || continue
+            if "$candidate" -print-targets 2>/dev/null | grep 'bpfel' >/dev/null; then
+              echo "CLANG=$candidate" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "No host clang with bpfel target is preinstalled on this runner" >&2
+          exit 1
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Core unit tests
@@ -68,17 +68,6 @@ jobs:
           SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" --install "ndk;27.2.12479018" "build-tools;36.0.0" "platforms;android-35"
-      - name: Install host LLVM with BPF target
-        run: |
-          set -euo pipefail
-          # Third-party suites shipped in the runner image (notably Microsoft's)
-          # periodically start returning 403, which makes `apt-get update` fail as
-          # a whole and blocks a build that has nothing to do with them. Drop any
-          # suite that cannot be fetched, then install what this project needs.
-          sudo find /etc/apt/sources.list.d -type f -name '*.list' -delete || true
-          sudo find /etc/apt/sources.list.d -type f -name '*.sources' -delete || true
-          sudo apt-get update
-          sudo apt-get install -y clang-18 llvm-18
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
@@ -87,11 +76,18 @@ jobs:
           AURORIX_KEYSTORE_PASSWORD: aurorix-release-key-v1
           EXPECTED_CERT_SHA256: f54b5680672c2c6df6725af8f22a5859d9d1872009edbefdd7939ec5286f4b77
         run: ./scripts/build-shell-apk.sh
-      - name: Verify APK identity and signature
+      - name: Verify APK identity, version, assets, and signature
         run: |
           set -euo pipefail
-          APK=$(ls dist/*.apk | head -1)
-          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" | grep -F "package: name='com.aurorix.ebpfdexdumper'"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then EXPECTED_VERSION="${GITHUB_REF_NAME#v}"; else EXPECTED_VERSION="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)"/\1/p' android-shell/app/build.gradle.kts)"; fi
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then EXPECTED_VERSION="${GITHUB_REF_NAME#v}"; else EXPECTED_VERSION="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)"/\1/p' android-shell/app/build.gradle.kts)"; fi
+          APK=dist/eBPFDexDumper-aurorix-"$EXPECTED_VERSION"-arm64.apk
+          BADGING="$("$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK")"
+          grep -F "package: name='com.aurorix.ebpfdexdumper'" <<<"$BADGING"
+          grep -F "versionName='$EXPECTED_VERSION'" <<<"$BADGING"
+          EMBEDDED=$(unzip -p "$APK" assets/eBPFDexDumper.sha256 | awk '{print $1}')
+          ACTUAL=$(unzip -p "$APK" assets/eBPFDexDumper | sha256sum | awk '{print $1}')
+          test "$EMBEDDED" = "$ACTUAL"
           ./scripts/check-identifiers.sh
           ./scripts/check-env-safety.sh
       - uses: actions/upload-artifact@v4

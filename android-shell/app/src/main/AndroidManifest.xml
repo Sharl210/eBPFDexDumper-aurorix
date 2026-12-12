@@ -56,6 +56,12 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <provider
+            android:name=".ResultFileProvider"
+            android:authorities="${applicationId}.results"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <service
             android:name=".CaptureService"
             android:exported="false"

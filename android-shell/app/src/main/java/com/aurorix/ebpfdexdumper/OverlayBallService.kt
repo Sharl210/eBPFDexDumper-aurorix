@@ -1,126 +1,163 @@
 package com.aurorix.ebpfdexdumper
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.res.Configuration
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
-/**
- * Floating ball that morphs into a status panel.
- *
- * The design follows the interaction model documented for the author's earlier
- * app, whose rules were written down rather than guessed:
- *
- *  - the ball and the panel are one rectangle at two corner radii. Corner, width,
- *    height and content alpha are all driven by a single `progress` value in a
- *    ValueAnimator, so the shape interpolates instead of swapping.
- *  - idle for three seconds lowers alpha; the ball does not slide off-screen,
- *    because the whole point is to keep progress readable.
- *  - the close cross is drawn, never a glyph: `✕` (U+2715) is missing from some
- *    system fonts and renders as a missing-glyph box.
- *  - the panel width comes from four size steps, and every inner dimension is a
- *    fraction of that pixel width. Applying a dp conversion on an already-pixel
- *    width multiplies padding by the density again and pushes content out of the
- *    clipped area.
- */
+/** 单个窗口、单个背景在球与面板之间形变；位置始终由独立球锚点决定。 */
 class OverlayBallService : Service() {
-
-    private lateinit var windowManager: WindowManager
-    private val ui = Handler(Looper.getMainLooper())
-
+    private lateinit var wm: WindowManager
     private var root: FrameLayout? = null
-    private var ball: BallView? = null
-    private var panel: LinearLayout? = null
+    private var card: FrameLayout? = null
+    private var background: GradientDrawable? = null
+    private var ballLayer: FrameLayout? = null
+    private var panelLayer: LinearLayout? = null
     private var ballText: TextView? = null
-    private var tvTitle: TextView? = null
-    private var tvProgress: TextView? = null
-    private var tvSub: TextView? = null
-    private var barTrack: LinearLayout? = null
-    private var barFill: View? = null
-    private var closeButton: CloseCross? = null
-
-    private var lp: WindowManager.LayoutParams? = null
-
+    private var titleText: TextView? = null
+    private var countText: TextView? = null
+    private var detailText: TextView? = null
+    private var track: FrameLayout? = null
+    private var fill: View? = null
+    private var params: WindowManager.LayoutParams? = null
+    private var animator: ValueAnimator? = null
+    private var animationGeneration = 0
     private var expanded = false
-    private var morph = 0f
-    /** Side the panel opened on; layout.x is 0 while expanded so it cannot be
-     *  used to decide where the ball returns to. */
-    private var openedOnLeft = false
-
+    private var progress = 0f
     private var screenW = 0
     private var screenH = 0
-    private var ballSize = 0
     private var panelW = 0
-
-    private var statusValue = ""
-    private var countValue = ""
-    private var progressPercent = 0
+    private var panelH = 0
+    private var ballSize = 0
+    private var cornerPanel = 0f
+    private var ballX = 0
+    private var ballY = 0
+    private var anchorOnLeft = false
+    private var dragging = false
+    private var status = ""
+    private var count = ""
+    private var percent = -1
+    private var stateReceiverRegistered = false
+    private val stateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != ACTION_UPDATE) return
+            status = intent.getStringExtra(EXTRA_STATUS).orEmpty()
+            count = intent.getStringExtra(EXTRA_COUNT).orEmpty()
+            percent = intent.getIntExtra(EXTRA_PERCENT, -1).takeIf { it in 0..100 } ?: -1
+            applyState()
+        }
+    }
+    private val edgePad get() = Ui.dp(this, 6f)
+    private val minTop get() = Ui.dp(this, 40f).coerceAtMost((screenH - ballSize).coerceAtLeast(0))
+    private val bottomGap get() = Ui.dp(this, 56f)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val dm = resources.displayMetrics
-        screenW = dm.widthPixels
-        screenH = dm.heightPixels
-        // 36dp is the diameter the reference README specifies for the collapsed
-        // state; the panel width is the second of its four steps.
-        ballSize = Ui.dp(this, BALL_DP)
-        panelW = Ui.dp(this, PANEL_STEPS[1])
+        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        registerStateReceiver()
+        refreshMetrics()
+    }
+
+    private fun registerStateReceiver() {
+        val filter = IntentFilter(ACTION_UPDATE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(stateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(stateReceiver, filter)
+        }
+        stateReceiverRegistered = true
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_SHOW -> show()
-            ACTION_UPDATE -> {
-                statusValue = intent.getStringExtra(EXTRA_STATUS).orEmpty()
-                countValue = intent.getStringExtra(EXTRA_COUNT).orEmpty()
-                progressPercent = intent.getIntExtra(EXTRA_PERCENT, 0)
-                applyState()
+            ACTION_HIDE -> {
+                dismiss()
+                stopSelf()
             }
-            ACTION_HIDE -> hide()
+            else -> if (root == null) stopSelf(startId)
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
-    private val fadeOnIdle = Runnable {
-        if (root == null || expanded) return@Runnable
-        root?.animate()?.alpha(IDLE_ALPHA)?.setDuration(FADE_MS)?.start()
+    private fun refreshMetrics() {
+        val metrics = resources.displayMetrics
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.currentWindowMetrics.bounds
+            screenW = bounds.width()
+            screenH = bounds.height()
+        } else {
+            screenW = metrics.widthPixels
+            screenH = metrics.heightPixels
+        }
+        // 最终模板的最小档：106dp 面板，球为该档宽度的 34%，而不是旧版52dp。
+        val widthDp = 106f.coerceAtMost(screenW / metrics.density)
+        panelW = Ui.dp(this, widthDp).coerceAtLeast(1)
+        ballSize = Ui.dp(this, (widthDp * 0.34f).coerceIn(34f, 56f))
+            .coerceAtMost(screenW.coerceAtLeast(1))
+        cornerPanel = Ui.dp(this, (38f * widthDp / 240f).coerceIn(14f, 26f)).toFloat()
     }
-
-    // ---- construction -------------------------------------------------------
 
     private fun show() {
         if (root != null) return
-        val frame = FrameLayout(this)
-        buildBall()
-        buildPanel()
-        ball?.let { frame.addView(it, FrameLayout.LayoutParams(ballSize, ballSize)) }
-        panel?.let {
-            frame.addView(it, FrameLayout.LayoutParams(panelW, FrameLayout.LayoutParams.WRAP_CONTENT))
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            stopSelf()
+            return
         }
-        panel?.visibility = View.GONE
-        ball?.visibility = View.VISIBLE
-
+        refreshMetrics()
+        val frame = FrameLayout(this)
+        val surface = FrameLayout(this).apply {
+            clipToOutline = true
+            elevation = Ui.dp(this@OverlayBallService, 8f).toFloat()
+        }
+        background = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Ui.SHEET, 0xFFFFEDDF.toInt()),
+        ).apply {
+            cornerRadius = ballSize / 2f
+            setStroke(Ui.dp(this@OverlayBallService, 1f), Ui.LINE)
+        }
+        surface.background = background
+        card = surface
+        ballLayer = buildBall()
+        panelLayer = buildPanel()
+        measurePanel()
+        // 叠层属于同一个被裁剪的背景，不产生第二个窗口或全屏触摸遮罩。
+        surface.addView(panelLayer, FrameLayout.LayoutParams(panelW, panelH))
+        surface.addView(ballLayer, FrameLayout.LayoutParams(ballSize, ballSize))
+        frame.addView(surface, FrameLayout.LayoutParams(-1, -1))
+        root = frame
+        ballX = (screenW - ballSize - edgePad).coerceAtLeast(0)
+        ballY = (screenH / 3).coerceIn(minTop, maxBallY())
+        anchorOnLeft = false
+        expanded = false
+        progress = 0f
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -128,204 +165,273 @@ class OverlayBallService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
         val layout = WindowManager.LayoutParams(
-            ballSize,
-            ballSize,
-            type,
+            ballSize, ballSize, type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = screenW - ballSize - Ui.dp(this@OverlayBallService, 6f)
-            y = screenH / 3
+            gravity = Gravity.TOP or Gravity.LEFT
+            x = ballX
+            y = ballY
         }
-        lp = layout
-        frame.setOnClickListener { if (expanded) collapse() }
-        root = frame
-        runCatching { windowManager.addView(frame, layout) }
+        params = layout
+        try {
+            wm.addView(frame, layout)
+        } catch (error: RuntimeException) {
+            android.util.Log.e(TAG, "无法显示悬浮窗", error)
+            dismiss()
+            stopSelf()
+            return
+        }
+        applyProgress(0f)
         applyState()
-        scheduleIdleFade()
     }
 
-    private fun buildBall() {
-        val context = this
-        ballText = Ui.text(context, "…", 11f, Color.WHITE, true).apply {
-            gravity = Gravity.CENTER
-        }
-        val view = BallView(context)
-        view.addView(ballText)
-        view.setOnTouchListener(DragTouch(onPanel = false))
-        ball = view
+    private fun buildBall(): FrameLayout = FrameLayout(this).apply {
+        ballText = Ui.text(this@OverlayBallService, "…", Ui.sp(this@OverlayBallService, ballSize * 0.38f), Ui.ACCENT, true)
+            .apply { gravity = Gravity.CENTER }
+        addView(ballText, FrameLayout.LayoutParams(-1, -1))
+        isClickable = true
+        isFocusable = true
+        contentDescription = "捕获状态悬浮球，点按展开"
+        setOnTouchListener(DragTouch(false))
     }
 
-    private fun buildPanel() {
+    private fun buildPanel(): LinearLayout {
         val context = this
-        // Inner dimensions are fractions of the panel width in pixels, matching
-        // the reference rule. `panelW` is already pixels, so no dp() here.
-        // Padding and control sizes are pixel fractions of the panel width, as
-        // the reference documents. Text sizes are sp values: feeding a pixel
-        // fraction into a sp field multiplies it by the density again, which is
-        // what made the panel render as oversized text.
-        fun px(ratio: Float) = (panelW * ratio).toInt()
-
-        tvTitle = Ui.text(context, getString(R.string.running), 13f, Ui.INK, true).apply {
-            isSingleLine = true
-        }
-        tvProgress = Ui.text(context, "—", 20f, Ui.ACCENT, true)
-        tvSub = Ui.text(context, "—", 11f, Ui.MUTED, false).apply { isSingleLine = true }
-        barFill = View(context).apply { setBackgroundColor(Ui.ACCENT) }
-        barTrack = Ui.col(context).apply {
-            setBackgroundColor(0xFFF3E4D8.toInt())
-            addView(barFill, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT))
-        }
-        val close = CloseCross(context, Ui.dp(context, 18f), Ui.MUTED).apply {
-            setOnClickListener { collapse() }
-        }
-        closeButton = close
-        val header = Ui.row(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(tvTitle, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(close)
-        }
-        val stop = Ui.text(context, getString(R.string.overlay_stop), 13f, Color.WHITE, true)
-            .apply {
+        fun px(ratio: Float) = (panelW * ratio).roundToInt()
+        fun sp(ratio: Float) = panelW * ratio / resources.displayMetrics.scaledDensity
+        return Ui.col(context).apply {
+            setPadding(px(0.055f), px(0.045f), px(0.055f), px(0.045f))
+            isClickable = true
+            val head = Ui.row(context).apply { gravity = Gravity.CENTER_VERTICAL }
+            titleText = Ui.text(context, getString(R.string.running), sp(0.105f), Ui.INK, true).apply {
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            head.addView(titleText, LinearLayout.LayoutParams(0, -2, 1f))
+            val close = CloseGlyph(context).apply {
+                isClickable = true
+                isFocusable = true
+                contentDescription = "收成悬浮球"
+                setOnClickListener { collapse() }
+            }
+            head.addView(close, LinearLayout.LayoutParams(px(0.155f), px(0.155f)).apply {
+                leftMargin = px(0.035f)
+            })
+            addView(head, LinearLayout.LayoutParams(-1, -2))
+            countText = Ui.mono(context, "—", sp(0.165f), Ui.ACCENT).apply {
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            addView(countText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(0.035f) })
+            track = FrameLayout(context).apply {
+                background = Ui.round(Ui.LINE, 40f, context)
+                fill = View(context).apply { background = Ui.round(Ui.ACCENT, 40f, context) }
+                addView(fill, FrameLayout.LayoutParams(0, -1))
+            }
+            addView(track, LinearLayout.LayoutParams(-1, px(0.042f).coerceAtLeast(3)).apply { topMargin = px(0.04f) })
+            detailText = Ui.text(context, "—", sp(0.085f), Ui.MUTED, false).apply {
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            addView(detailText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(0.035f) })
+            val stop = Ui.text(context, getString(R.string.overlay_stop), sp(0.105f), Ui.SHEET, true).apply {
                 gravity = Gravity.CENTER
-                setPadding(0, Ui.dp(context, 9f), 0, Ui.dp(context, 9f))
-                background = Ui.round(Ui.ACCENT, 16f, context)
+                setPadding(0, px(0.065f), 0, px(0.065f))
+                background = Ui.round(Ui.ACCENT, 40f, context)
+                isFocusable = true
                 setOnClickListener {
+                    // 请求由会话宿主处理；不将隐藏/收起窗口冒充停止成功。
                     sendBroadcast(Intent(ACTION_REQUEST_STOP).setPackage(packageName))
                 }
             }
-
-        panel = Ui.col(context).apply {
-            val pad = px(0.1f)
-            setPadding(pad, pad, pad, pad)
-            // Corner radius is a dp value, not a width fraction: a fraction of a
-            // ~128dp panel is a few pixels and reads as a square corner.
-            background = Ui.roundStroke(Ui.SHEET, 18f, Ui.LINE, 1f, context)
-            elevation = Ui.dp(context, 10f).toFloat()
-            addView(header, LinearLayout.LayoutParams(-1, -2))
-            addView(tvProgress, LinearLayout.LayoutParams(-2, -2).apply { topMargin = px(0.04f) })
-            addView(barTrack, LinearLayout.LayoutParams(-1, px(0.03f)).apply { topMargin = px(0.05f) })
-            addView(tvSub, LinearLayout.LayoutParams(-2, -2).apply { topMargin = px(0.05f) })
-            addView(stop, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(0.07f) })
-            setOnClickListener { /* taps inside must not collapse */ }
-            setOnTouchListener(DragTouch(onPanel = true))
+            addView(stop, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(0.055f) })
+            setOnTouchListener(DragTouch(true))
         }
     }
 
-    /** Circular ball that can also draw the progress arc. */
-    private inner class BallView(context: Context) : FrameLayout(context) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = Ui.dp(context, 2.5f).toFloat()
-            strokeCap = Paint.Cap.ROUND
-            color = Ui.ACCENT
+    private fun measurePanel() {
+        panelLayer?.let {
+            it.measure(View.MeasureSpec.makeMeasureSpec(panelW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+            panelH = it.measuredHeight.coerceAtLeast(ballSize)
+            it.layoutParams?.let { layout -> layout.width = panelW; layout.height = panelH; it.layoutParams = layout }
         }
-        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = Ui.dp(context, 1f).toFloat()
-            color = 0x33FFFFFF
-        }
+    }
 
-        init {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(0xFFFFD8C1.toInt(), Ui.ACCENT),
-            ).apply {
-                shape = GradientDrawable.OVAL
-                setStroke(Ui.dp(context, 2f), 0x66FFFFFF)
+    private fun maxBallY() = (screenH - ballSize - bottomGap).coerceAtLeast(minTop)
+    private fun panelX() = (if (anchorOnLeft) ballX else ballX + ballSize - panelW)
+        .coerceIn(0, (screenW - panelW).coerceAtLeast(0))
+    private fun panelY() = ballY.coerceIn(0, (screenH - panelH - bottomGap).coerceAtLeast(0))
+
+    /** 最终模板同一进度同时控制窗口几何、圆角和内容交叉渐变。 */
+    private fun applyProgress(value: Float) {
+        progress = value.coerceIn(0f, 1f)
+        val layout = params ?: return
+        val p = progress
+        layout.width = (ballSize + (panelW - ballSize) * p).roundToInt()
+        layout.height = (ballSize + (panelH - ballSize) * p).roundToInt()
+        layout.x = (ballX + (panelX() - ballX) * p).roundToInt()
+        layout.y = (ballY + (panelY() - ballY) * p).roundToInt()
+        background?.cornerRadius = ballSize / 2f + (cornerPanel - ballSize / 2f) * p
+        card?.invalidate()
+        val contentGravity = Gravity.TOP or if (anchorOnLeft) Gravity.LEFT else Gravity.RIGHT
+        ballLayer?.apply {
+            val layout = layoutParams as FrameLayout.LayoutParams
+            if (layout.gravity != contentGravity) {
+                layout.gravity = contentGravity
+                layoutParams = layout
             }
-            elevation = Ui.dp(context, 8f).toFloat()
-            isClickable = true
+            alpha = (1f - p * 1.6f).coerceIn(0f, 1f)
+            visibility = if (p >= 0.62f) View.GONE else View.VISIBLE
+            scaleX = 1f - p * 0.18f
+            scaleY = scaleX
         }
+        panelLayer?.apply {
+            val layout = layoutParams as FrameLayout.LayoutParams
+            if (layout.gravity != contentGravity) {
+                layout.gravity = contentGravity
+                layoutParams = layout
+            }
+            alpha = ((p - 0.35f) / 0.65f).coerceIn(0f, 1f)
+            visibility = if (p <= 0.28f) View.GONE else View.VISIBLE
+            scaleX = 0.92f + p * 0.08f
+            scaleY = scaleX
+            // 固定最终内容布局，只由唯一背景裁剪，避免每帧重排和球/面板分离。
+            pivotX = if (anchorOnLeft) 0f else panelW.toFloat()
+            pivotY = 0f
+        }
+        root?.alpha = 1f
+        safeUpdate()
+    }
 
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            if (progressPercent <= 0) return
-            val inset = paint.strokeWidth / 2
-            val oval = RectF(inset, inset, width - inset, height - inset)
-            canvas.drawOval(oval, ring)
-            canvas.drawArc(
-                oval,
-                -90f,
-                360f * progressPercent.coerceIn(0, 100) / 100f,
-                false,
-                paint,
-            )
+    private fun cancelAnimation() {
+        ++animationGeneration
+        animator?.cancel()
+        animator = null
+    }
+
+    private fun animateTo(target: Float, duration: Long) {
+        cancelAnimation()
+        val generation = animationGeneration
+        animator = ValueAnimator.ofFloat(progress, target).apply {
+            this.duration = duration
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener { if (generation == animationGeneration) applyProgress(it.animatedValue as Float) }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (generation != animationGeneration) return
+                    applyProgress(target)
+                    animator = null
+                }
+            })
+            start()
         }
     }
 
-    /**
-     * Close control drawn with two strokes.
-     *
-     * A `✕` character is unavailable in some system fonts and shows up as a
-     * missing-glyph box, so the cross is painted instead of typeset.
-     */
-    private inner class CloseCross(
-        context: Context,
-        private val sizePx: Int,
-        private val color: Int,
-    ) : View(context) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = Ui.dp(context, 1.6f).toFloat()
-            strokeCap = Paint.Cap.ROUND
-            this.color = color
-        }
-
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            setMeasuredDimension(sizePx, sizePx)
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val pad = sizePx * 0.3f
-            canvas.drawLine(pad, pad, sizePx - pad, sizePx - pad, paint)
-            canvas.drawLine(sizePx - pad, pad, pad, sizePx - pad, paint)
-        }
+    private fun expand() {
+        if (expanded || root == null) return
+        anchorOnLeft = ballX + ballSize / 2 < screenW / 2
+        expanded = true
+        animateTo(1f, 300L)
     }
 
-    // ---- touch --------------------------------------------------------------
+    private fun collapse() {
+        if (!expanded || root == null) return
+        expanded = false
+        animateTo(0f, 260L)
+    }
 
     private inner class DragTouch(private val onPanel: Boolean) : View.OnTouchListener {
-        private var downRawX = 0f
-        private var downRawY = 0f
+        private var pointer = MotionEvent.INVALID_POINTER_ID
+        private var downX = 0f
+        private var downY = 0f
         private var startX = 0
         private var startY = 0
+        private var initialWindowX = 0
+        private var initialWindowY = 0
+        private var startBallX = 0
+        private var startBallY = 0
         private var moved = false
+        private val slop = ViewConfiguration.get(this@OverlayBallService).scaledTouchSlop
+
+        private fun rawX(event: MotionEvent, index: Int) = event.rawX + event.getX(index) - event.x
+        private fun rawY(event: MotionEvent, index: Int) = event.rawY + event.getY(index) - event.y
 
         override fun onTouch(view: View, event: MotionEvent): Boolean {
-            val layout = lp ?: return false
+            val layout = params ?: return false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
+                    // 点击可逆转正在进行的形变；开始拖动才结束形变，避免轻点造成跳变。
+                    pointer = event.getPointerId(0)
+                    downX = event.rawX
+                    downY = event.rawY
                     startX = layout.x
                     startY = layout.y
+                    initialWindowX = layout.x
+                    initialWindowY = layout.y
+                    startBallX = ballX
+                    startBallY = ballY
                     moved = false
-                    ui.removeCallbacks(fadeOnIdle)
-                    root?.alpha = 1f
+                    dragging = false
+                    return true
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    if (event.getPointerId(event.actionIndex) == pointer) {
+                        val next = if (event.actionIndex == 0) 1 else 0
+                        if (next < event.pointerCount) {
+                            pointer = event.getPointerId(next)
+                            downX = rawX(event, next)
+                            downY = rawY(event, next)
+                            startX = layout.x
+                            startY = layout.y
+                        }
+                    }
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    if (kotlin.math.abs(dx) > 8 || kotlin.math.abs(dy) > 8) moved = true
+                    val index = event.findPointerIndex(pointer)
+                    if (index < 0) return true
+                    val dx = rawX(event, index) - downX
+                    val dy = rawY(event, index) - downY
+                    if (!moved && (abs(dx) > slop || abs(dy) > slop)) {
+                        moved = true
+                        dragging = true
+                        cancelAnimation()
+                    }
                     if (moved) {
-                        layout.x = (startX + dx).toInt()
-                        layout.y = (startY + dy).toInt()
-                        clampInto(layout.x, layout.y)
+                        layout.x = (startX + dx.roundToInt()).coerceIn(0, (screenW - layout.width).coerceAtLeast(0))
+                        layout.y = (startY + dy.roundToInt()).coerceIn(0, (screenH - layout.height).coerceAtLeast(0))
                         safeUpdate()
                     }
                     return true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
+                    pointer = MotionEvent.INVALID_POINTER_ID
+                    dragging = false
                     if (moved) {
-                        snapToEdge()
-                    } else if (!onPanel) {
-                        expand()
+                        // 不贴边：把拖动的位移应用到独立锚点，收回仍回到同一球位置。
+                        ballX = (startBallX + layout.x - initialWindowX).coerceIn(0, (screenW - ballSize).coerceAtLeast(0))
+                        ballY = (startBallY + layout.y - initialWindowY).coerceIn(minTop, maxBallY())
+                        animateTo(if (expanded) 1f else 0f, 120L)
+                    } else {
+                        view.performClick()
+                        if (!onPanel) {
+                            if (expanded) collapse() else expand()
+                        }
                     }
-                    scheduleIdleFade()
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    pointer = MotionEvent.INVALID_POINTER_ID
+                    dragging = false
+                    if (moved) {
+                        ballX = startBallX
+                        ballY = startBallY
+                        animateTo(if (expanded) 1f else 0f, 120L)
+                    }
+                    moved = false
                     return true
                 }
             }
@@ -333,187 +439,110 @@ class OverlayBallService : Service() {
         }
     }
 
-    private fun clampInto(x: Int, y: Int) {
-        val layout = lp ?: return
-        val width = if (expanded) panelW else ballSize
-        layout.x = maxOf(-width / 2, minOf(x, screenW - width / 2))
-        layout.y = maxOf(0, minOf(layout.y, screenH - Ui.dp(this, 80f)))
-    }
-
     private fun safeUpdate() {
-        val frame = root ?: return
-        val layout = lp ?: return
-        runCatching { windowManager.updateViewLayout(frame, layout) }
-    }
-
-    private fun snapToEdge() {
-        val layout = lp ?: return
-        val width = if (expanded) panelW else ballSize
-        val centerX = layout.x + width / 2
-        val target = if (centerX < screenW / 2) 0 else screenW - width
-        animateX(layout.x, target)
-        root?.alpha = 1f
-    }
-
-    private fun animateX(from: Int, to: Int) {
-        val layout = lp ?: return
-        ValueAnimator.ofInt(from, to).apply {
-            duration = ANIM_MS
-            interpolator = DecelerateInterpolator()
-            addUpdateListener {
-                layout.x = it.animatedValue as Int
-                safeUpdate()
-            }
-            start()
+        val view = root ?: return
+        val layout = params ?: return
+        try {
+            wm.updateViewLayout(view, layout)
+        } catch (error: RuntimeException) {
+            android.util.Log.e(TAG, "悬浮窗位置更新失败", error)
         }
     }
-
-    // ---- morph --------------------------------------------------------------
-
-    private fun expand() {
-        if (expanded) return
-        val frame = root ?: return
-        val layout = lp ?: return
-        val panelView = panel ?: return
-        val ballView = ball ?: return
-        expanded = true
-        frame.alpha = 1f
-        ui.removeCallbacks(fadeOnIdle)
-
-        val leftSide = layout.x + ballSize / 2 < screenW / 2
-        openedOnLeft = leftSide
-        layout.width = screenW
-        layout.height = screenH
-        layout.x = 0
-        layout.y = 0
-
-        val params = panelView.layoutParams as FrameLayout.LayoutParams
-        params.width = panelW
-        params.gravity = Gravity.TOP or if (leftSide) Gravity.START else Gravity.END
-        params.leftMargin = Ui.dp(this, 12f)
-        params.rightMargin = Ui.dp(this, 12f)
-        params.topMargin = maxOf(Ui.dp(this, 60f), minOf(screenH / 3, Ui.dp(this, 120f)))
-        panelView.layoutParams = params
-        panelView.visibility = View.VISIBLE
-        panelView.pivotX = if (leftSide) 0f else panelW.toFloat()
-        panelView.pivotY = 0f
-        ballView.visibility = View.GONE
-        safeUpdate()
-        animateMorph(1f, panelView)
-    }
-
-    private fun collapse() {
-        if (!expanded) return
-        val layout = lp ?: return
-        val panelView = panel ?: return
-        val ballView = ball ?: return
-        expanded = false
-        ui.removeCallbacks(fadeOnIdle)
-        root?.alpha = 1f
-        animateMorph(0f, panelView) {
-            panelView.visibility = View.GONE
-            ballView.visibility = View.VISIBLE
-            // The ball is positioned by the window, not by the frame, so its own
-            // layout params must return to the top-left anchor. Leaving them at
-            // the panel's gravity is what made the ball appear somewhere random.
-            val ballParams = ballView.layoutParams as FrameLayout.LayoutParams
-            ballParams.gravity = Gravity.TOP or Gravity.START
-            ballParams.leftMargin = 0
-            ballParams.rightMargin = 0
-            ballView.layoutParams = ballParams
-
-            layout.width = ballSize
-            layout.height = ballSize
-            layout.x = if (openedOnLeft) Ui.dp(this, 6f) else screenW - ballSize - Ui.dp(this, 6f)
-            layout.y = maxOf(Ui.dp(this, 40f), minOf(layout.y, screenH - ballSize - Ui.dp(this, 40f)))
-            safeUpdate()
-            scheduleIdleFade()
-        }
-    }
-
-    /**
-     * Interpolates the single shape between ball and panel.
-     *
-     * Width, height, corner radius and content alpha all read from one value, so
-     * the surface grows out of the ball rather than replacing it.
-     */
-    private fun animateMorph(target: Float, panelView: View, onEnd: (() -> Unit)? = null) {
-        ValueAnimator.ofFloat(morph, target).apply {
-            duration = ANIM_MS
-            interpolator = DecelerateInterpolator()
-            addUpdateListener { animator ->
-                morph = animator.animatedValue as Float
-                val scale = 0.35f + 0.65f * morph
-                panelView.scaleX = scale
-                panelView.scaleY = scale
-                panelView.alpha = morph
-                panelView.translationY = -(1f - morph) * panelW * 0.12f
-            }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                private var cancelled = false
-
-                override fun onAnimationCancel(animation: android.animation.Animator) {
-                    cancelled = true
-                }
-
-                override fun onAnimationEnd(animation: android.animation.Animator) {
-                    if (!cancelled) onEnd?.invoke()
-                }
-            })
-            start()
-        }
-    }
-
-    private fun scheduleIdleFade() {
-        ui.removeCallbacks(fadeOnIdle)
-        if (!expanded) ui.postDelayed(fadeOnIdle, IDLE_DELAY_MS)
-    }
-
-    // ---- state --------------------------------------------------------------
 
     private fun applyState() {
         if (root == null) return
-        tvTitle?.text = statusValue.ifBlank { getString(R.string.running) }
-        tvProgress?.text = countValue.ifBlank { "—" }
-        tvSub?.text = if (progressPercent > 0) "$progressPercent%" else getString(R.string.running)
-        ballText?.text = if (progressPercent > 0) "$progressPercent%" else "…"
-        ball?.invalidate()
-        val track = barTrack ?: return
-        val trackW = maxOf(1, panelW - (panelW * 0.2f).toInt())
-        val fillW = maxOf(2, (trackW * progressPercent.coerceIn(0, 100) / 100f).toInt())
-        barFill?.layoutParams = LinearLayout.LayoutParams(fillW, LinearLayout.LayoutParams.MATCH_PARENT)
-        track.invalidate()
+        titleText?.text = status.ifBlank { getString(R.string.running) }
+        countText?.text = count.ifBlank { "—" }
+        detailText?.text = if (percent >= 0) "$percent%" else ""
+        detailText?.visibility = if (percent >= 0) View.VISIBLE else View.GONE
+        ballText?.text = if (percent >= 0) "$percent%" else "…"
+        ballLayer?.contentDescription = "${status.ifBlank { getString(R.string.running) }}，${count.ifBlank { "暂无计数" }}，点按展开"
+        // 未知总量不渲染一个有确定长度的进度条，0%则确实为空而不是最小两像素。
+        track?.visibility = if (percent >= 0) View.VISIBLE else View.GONE
+        val trackWidth = (panelW - (panelW * 0.055f).roundToInt() * 2).coerceAtLeast(0)
+        fill?.layoutParams = FrameLayout.LayoutParams(if (percent >= 0) trackWidth * percent / 100 else 0, -1)
+        measurePanel()
+        if (!dragging) applyProgress(progress)
     }
 
-    private fun hide() {
-        ui.removeCallbacks(fadeOnIdle)
-        root?.let { runCatching { windowManager.removeView(it) } }
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val oldW = screenW
+        val oldH = screenH
+        cancelAnimation()
+        refreshMetrics()
+        ballX = if (oldW > 0) (ballX.toLong() * screenW / oldW).toInt() else ballX
+        ballY = if (oldH > 0) (ballY.toLong() * screenH / oldH).toInt() else ballY
+        ballX = ballX.coerceIn(0, (screenW - ballSize).coerceAtLeast(0))
+        ballY = ballY.coerceIn(minTop, maxBallY())
+        if (root == null) return
+        dragging = false
+        val surface = card ?: return
+        surface.removeAllViews()
+        ballLayer = buildBall()
+        panelLayer = buildPanel()
+        measurePanel()
+        surface.addView(panelLayer, FrameLayout.LayoutParams(panelW, panelH))
+        surface.addView(ballLayer, FrameLayout.LayoutParams(ballSize, ballSize))
+        applyState()
+        applyProgress(if (expanded) 1f else 0f)
+    }
+
+    private fun dismiss() {
+        cancelAnimation()
+        root?.let { view ->
+            try { wm.removeView(view) } catch (error: RuntimeException) {
+                android.util.Log.w(TAG, "悬浮窗已移除", error)
+            }
+        }
         root = null
-        ball = null
-        panel = null
-        stopSelf()
+        card = null
+        ballLayer = null
+        panelLayer = null
+        ballText = null
+        titleText = null
+        countText = null
+        detailText = null
+        track = null
+        fill = null
+        params = null
+        background = null
     }
 
     override fun onDestroy() {
-        ui.removeCallbacksAndMessages(null)
-        root?.let { runCatching { windowManager.removeView(it) } }
-        root = null
+        if (stateReceiverRegistered) {
+            unregisterReceiver(stateReceiver)
+            stateReceiverRegistered = false
+        }
+        dismiss()
         super.onDestroy()
     }
 
-    companion object {
-        /** Collapsed diameter, taken from the reference README. */
-        private const val BALL_DP = 36f
-        /** Panel width steps in dp, as documented for the reference panel. */
-        private val PANEL_STEPS = listOf(106f, 128f, 150f, 172f)
-        private const val IDLE_DELAY_MS = 3000L
-        private const val FADE_MS = 220L
-        private const val IDLE_ALPHA = 0.45f
-        private const val ANIM_MS = 200L
+    /** 圆底加两条斜线，尺寸与笔宽按模板比例绘制，不依赖字体里的叉号。 */
+    private class CloseGlyph(context: Context) : View(context) {
+        private val circle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Ui.LINE }
+        private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Ui.MUTED
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        override fun onDraw(canvas: Canvas) {
+            val radius = minOf(width, height) / 2f
+            val cx = width / 2f
+            val cy = height / 2f
+            canvas.drawCircle(cx, cy, radius, circle)
+            line.strokeWidth = radius * 0.20f
+            val d = radius * 0.40f
+            canvas.drawLine(cx - d, cy - d, cx + d, cy + d, line)
+            canvas.drawLine(cx + d, cy - d, cx - d, cy + d, line)
+        }
+    }
 
+    companion object {
+        private const val TAG = "CaptureOverlay"
         const val ACTION_REQUEST_STOP = "com.aurorix.ebpfdexdumper.OVERLAY_REQUEST_STOP"
         private const val ACTION_SHOW = "com.aurorix.ebpfdexdumper.OVERLAY_SHOW"
-        private const val ACTION_UPDATE = "com.aurorix.ebpfdexdumper.OVERLAY_UPDATE"
+        const val ACTION_UPDATE = "com.aurorix.ebpfdexdumper.OVERLAY_UPDATE"
         private const val ACTION_HIDE = "com.aurorix.ebpfdexdumper.OVERLAY_HIDE"
         private const val EXTRA_STATUS = "status"
         private const val EXTRA_COUNT = "count"
@@ -521,32 +550,18 @@ class OverlayBallService : Service() {
 
         fun start(context: Context) {
             if (!android.provider.Settings.canDrawOverlays(context)) return
-            runCatching {
-                context.startService(
-                    Intent(context, OverlayBallService::class.java).setAction(ACTION_SHOW)
-                )
-            }
+            context.startService(Intent(context, OverlayBallService::class.java).setAction(ACTION_SHOW))
         }
 
-        fun update(context: Context, status: String, count: String, percent: Int) {
+        /** percent=-1 表示没有可信分母；只能展示阶段和实际计数。 */
+        fun update(context: Context, status: String, count: String, percent: Int = -1) {
             if (!android.provider.Settings.canDrawOverlays(context)) return
-            runCatching {
-                context.startService(
-                    Intent(context, OverlayBallService::class.java)
-                        .setAction(ACTION_UPDATE)
-                        .putExtra(EXTRA_STATUS, status)
-                        .putExtra(EXTRA_COUNT, count)
-                        .putExtra(EXTRA_PERCENT, percent)
-                )
-            }
+            context.sendBroadcast(Intent(ACTION_UPDATE).setPackage(context.packageName)
+                .putExtra(EXTRA_STATUS, status).putExtra(EXTRA_COUNT, count).putExtra(EXTRA_PERCENT, percent))
         }
 
         fun stop(context: Context) {
-            runCatching {
-                context.startService(
-                    Intent(context, OverlayBallService::class.java).setAction(ACTION_HIDE)
-                )
-            }
+            context.stopService(Intent(context, OverlayBallService::class.java))
         }
     }
 }

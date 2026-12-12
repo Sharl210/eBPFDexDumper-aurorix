@@ -9,9 +9,6 @@ on:
 permissions:
   contents: write
 
-env:
-  CLANG: /usr/bin/clang-18
-
 jobs:
   release:
     runs-on: ubuntu-24.04
@@ -43,29 +40,19 @@ jobs:
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" --install "ndk;27.2.12479018" "build-tools;36.0.0" "platforms;android-35"
 
-      - name: Install host LLVM with BPF target
-        run: |
-          set -euo pipefail
-          # Third-party suites shipped in the runner image (notably Microsoft's)
-          # periodically start returning 403, which makes `apt-get update` fail as
-          # a whole and blocks a build that has nothing to do with them. Drop any
-          # suite that cannot be fetched, then install what this project needs.
-          sudo find /etc/apt/sources.list.d -type f -name '*.list' -delete || true
-          sudo find /etc/apt/sources.list.d -type f -name '*.sources' -delete || true
-          sudo apt-get update
-          sudo apt-get install -y clang-18 llvm-18
-
       - name: Gate - formatting
         run: cargo fmt -p ebpf-dex-dumper-aurorix -- --check
 
       - name: Gate - core unit tests
         run: cargo test -p ebpf-dex-dumper-aurorix --locked
 
-      - name: Gate - legacy identity scan
-        run: ./scripts/check-identifiers.sh
+      - name: Gate - clippy
+        run: cargo clippy -p ebpf-dex-dumper-aurorix --all-targets --locked -- -D warnings
 
-      - name: Gate - environment safety
-        run: ./scripts/check-env-safety.sh
+      - name: Gate - legacy identity and environment safety
+        run: |
+          ./scripts/check-identifiers.sh
+          ./scripts/check-env-safety.sh
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4

@@ -58,7 +58,7 @@ class AppPickerActivity : AppCompatActivity() {
         val systemSwitch: SwitchCompat = findViewById(R.id.systemSwitch)
         systemSwitch.setOnCheckedChangeListener { _, checked ->
             includeSystem = checked
-            load()
+            render()
         }
 
         list.setOnItemClickListener { _, _, position, _ ->
@@ -88,29 +88,32 @@ class AppPickerActivity : AppCompatActivity() {
     private fun load() {
         progress.visibility = View.VISIBLE
         empty.visibility = View.GONE
-        val wanted = includeSystem
         Thread {
-            val owner = runCatching { AppCatalog.loadOwner(this, wanted) }.getOrDefault(emptyList())
-            runOnUiThread {
-                all = owner
-                render()
+            val result = runCatching {
+                val owner = AppCatalog.loadOwner(this, true)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) { all = owner; render() }
+                }
+                owner + AppCatalog.loadClones(this, true)
             }
-            val clones = runCatching { AppCatalog.loadClones(this, wanted) }.getOrDefault(emptyList())
             runOnUiThread {
-                all = (owner + clones).sortedWith(
-                    compareBy<InstalledApp> { it.isSystem }
-                        .thenBy { it.label.lowercase() }
-                        .thenBy { it.packageName }
-                        .thenBy { it.uid }
-                )
-                progress.visibility = View.GONE
-                render()
+                if (!isFinishing && !isDestroyed) {
+                    result.onSuccess { all = it }
+                    progress.visibility = View.GONE
+                    render()
+                    result.exceptionOrNull()?.let {
+                        android.widget.Toast.makeText(this,
+                            "部分应用未能读取：${it.message}", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
             }
         }.start()
     }
 
     private fun render() {
-        shown = all.filter { it.matches(query) }
+        shown = all.filter { (includeSystem || !it.isSystem) && it.matches(query) }
+            .sortedWith(compareBy<InstalledApp> { it.isSystem }.thenBy { it.label.lowercase() }
+                .thenBy { it.packageName }.thenBy { it.uid })
         empty.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
         empty.text = getString(if (all.isEmpty()) R.string.apps_empty else R.string.apps_no_match)
         list.adapter = AppAdapter(shown)
@@ -119,7 +122,7 @@ class AppPickerActivity : AppCompatActivity() {
     private inner class AppAdapter(private val rows: List<InstalledApp>) : BaseAdapter() {
         override fun getCount(): Int = rows.size
         override fun getItem(position: Int): Any = rows[position]
-        override fun getItemId(position: Int): Long = rows[position].packageName.hashCode().toLong()
+        override fun getItemId(position: Int): Long = rows[position].key.hashCode().toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
             val view = convertView ?: LayoutInflater.from(this@AppPickerActivity)

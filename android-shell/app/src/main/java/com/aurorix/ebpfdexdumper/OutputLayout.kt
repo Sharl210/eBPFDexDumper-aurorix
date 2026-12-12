@@ -24,22 +24,23 @@ import java.util.Locale
 object OutputLayout {
     const val DEFAULT_ROOT_NAME = "Aurorix eBPF脱壳"
 
-    /** Public Downloads directory, falling back to app-private storage. */
-    fun defaultRoot(context: Context): File {
-        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val candidate = File(downloads, DEFAULT_ROOT_NAME)
-        return if (canWrite(candidate)) candidate else File(context.getExternalFilesDir(null), DEFAULT_ROOT_NAME)
-    }
+    /** Fixed public Downloads path; access failures must not move users' output. */
+    @Suppress("UNUSED_PARAMETER", "DEPRECATION")
+    fun defaultRoot(context: Context): File = File(
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+        DEFAULT_ROOT_NAME,
+    )
+
+    /** Previous versions could silently select this directory. Keep it discoverable. */
+    fun legacyRoots(context: Context): List<File> = listOfNotNull(
+        context.getExternalFilesDir(null)?.let { File(it, DEFAULT_ROOT_NAME) }
+    ).filter { it != defaultRoot(context) && it.exists() }
 
     /** Directory for one run: `<root>/<package>/<timestamp>/`. */
     fun runDirectory(root: File, packageName: String, now: Long = System.currentTimeMillis()): File {
+        require(packageName.matches(Regex("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+"))) { "应用包名无效" }
         val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date(now))
         return File(File(root, packageName), stamp)
-    }
-
-    private fun canWrite(dir: File): Boolean {
-        if (!dir.exists() && !dir.mkdirs()) return false
-        return dir.isDirectory && dir.canWrite()
     }
 }
 

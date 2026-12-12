@@ -49,6 +49,7 @@ struct dex_event_data_t {
     u64 begin;
     u32 pid;
     u32 size;
+    u64 identity; // capture_key_t identity (DEX signature/checksum prefix)
 };
 
 // Chunked dex data event header (variable-length payload follows)
@@ -58,6 +59,7 @@ struct dex_chunk_event_t {
     u32 size;        // total dex size
     u32 offset;      // chunk offset in dex
     u32 data_len;    // payload size of this chunk
+    u64 identity;    // capture_key_t identity: signature/checksum prefix
 };
 
 struct method_event_data_t {
@@ -70,14 +72,19 @@ struct method_event_data_t {
 
     u32 method_index;
     u32 codeitem_size;
+    u32 expected_code_bytes;
+    u32 capture_flags;
+    u64 code_begin;
+    u64 dex_identity; // capture_key_t identity: signature/checksum prefix
 };
 
 // Event for notifying read failures - go should use readRemoteMem
 struct dex_read_failure_t {
     u64 begin;       // failed dex begin address
-    u32 pid;         // target pid  
+    u32 pid;         // target pid
     u32 size;        // total dex size
     u32 failed_offset; // offset where read failed
+    u64 identity;    // capture_key_t identity (DEX signature/checksum prefix)
 };
 
 struct layout_debug_event_t {
@@ -148,6 +155,14 @@ struct {
     __uint(max_entries, 1 << 20);
 } jni_events SEC(".maps");
 
+// Producer delivery failures remain observable even when the rings are full.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, u32);
+    __type(value, u64);
+} capture_losses SEC(".maps");
+
 // Config map
 struct
 {
@@ -194,7 +209,7 @@ struct
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 100000);
     __type(key, struct capture_key_t);
-    __type(value, u32);
+    __type(value, u64);
 } methodCodeCache_map SEC(".maps");
 
 
@@ -219,6 +234,15 @@ struct
     __type(value, u32);
 } dexProgress_map SEC(".maps");
 
+struct native_call_key_t { u64 thread; u32 depth; u32 source; };
+struct native_depth_key_t { u64 thread; u32 source; u32 padding; };
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 4096);
+    __type(key, struct native_depth_key_t);
+    __type(value, u32);
+} native_copy_depth SEC(".maps");
+
 struct native_copy_args_t {
     u64 dst;
     u64 size;
@@ -235,7 +259,7 @@ struct
 {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 4096);
-    __type(key, u64);
+    __type(key, struct native_call_key_t);
     __type(value, struct native_copy_args_t);
 } native_copy_args_map SEC(".maps");
 

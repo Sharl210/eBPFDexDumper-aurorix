@@ -28,7 +28,7 @@ else
       Darwin-x86_64) host_tags="darwin-x86_64 darwin-arm64" ;;
       Linux-x86_64) host_tags="linux-x86_64" ;;
     esac
-    api="${ANDROID_API:-23}"
+    api="${ANDROID_API:-26}"
     for host_tag in ${host_tags}; do
       linker="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/${host_tag}/bin/aarch64-linux-android${api}-clang"
       if [ -x "${linker}" ]; then
@@ -42,5 +42,5 @@ else
     echo "       (or NDK_HOME), or set CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER" >&2
     exit 1
   fi
-  "${cargo_bin}" build --target aarch64-linux-android --release --bin eBPFDexDumper-Aurorix
+  "${cargo_bin}" build --target aarch64-linux-android --release --bin eBPFDexDumper
 fi

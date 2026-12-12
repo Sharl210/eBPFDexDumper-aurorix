@@ -59,6 +59,11 @@
     <string name="apps_no_match">没有匹配的应用。</string>
     <string name="apps_count">%1$d 个应用</string>
 
+    <string name="files_loading">正在扫描…</string>
+    <string name="files_scan_error">扫描失败：%1$s</string>
+    <string name="files_legacy_root">旧结果位置：%1$s</string>
+    <string name="files_run_file_count">%1$d 个文件</string>
+
     <string name="files_title">采集出来的文件</string>
     <string name="files_hint">这里列的都是真实存在的文件，没有占位。没抓全的会单独放一组，不会混进正常的里面充数。</string>
     <string name="files_empty">还没有采集结果。做一次采集，这里就会按应用分组出现。</string>
@@ -102,6 +107,8 @@
     <string name="status_starting">正在启动采集程序</string>
     <string name="status_capturing">正在采集</string>
     <string name="stage_armed">探针已就绪，正在启动目标应用</string>
+    <string name="stage_launch_ready">等待目标启动</string>
+    <string name="stage_attached">已附着目标进程</string>
     <string name="stage_draining">目标已退出，正在收尾</string>
     <string name="stage_flush">正在写入文件</string>
     <string name="stage_repair">正在修复 DEX</string>
@@ -109,7 +116,17 @@
     <string name="stage_done">采集完成</string>
     <string name="status_stopping">正在停止</string>
     <string name="status_done">采集完成</string>
+    <string name="status_partial">采集部分完成</string>
+    <string name="status_no_data">未采集到数据</string>
     <string name="status_failed">采集失败</string>
     <string name="need_app">先选一个应用</string>
     <string name="need_root">先取得 root 权限</string>
+    <string name="mode_summary_title">本次采集</string>
+    <string name="mode_summary_value">模式：%1$s；详细选项在设置中调整</string>
+    <string name="settings_title">设置</string>
+    <string name="settings_hint">采集模式、结果路径、后台运行和兼容性说明。</string>
+    <string name="compatibility_title">兼容性说明</string>
+    <string name="compatibility_desc">当前随包 runner 仅支持 arm64-v8a 设备与 64 位 ARM 目标进程；32 位设备、32 位目标和 x86 暂不支持。最低 Android API 26 只代表 APK 可安装，不保证 eBPF 可用。full/lifecycle 还要求内核具备 eBPF map/ring buffer、uprobe/perf 能力，且设备现有 root 策略允许读取目标内存；maps-only 不挂 uprobe，但仍需 maps 和远程内存可读。没有可承诺的单一内核版本下限，须按当前内核和权限实测；内核版本号本身不能证明兼容。</string>
+    <string name="help_title">使用帮助</string>
+    <string name="help_desc">先在采集页选择目标，再到设置中确认模式、选项和结果路径；返回采集页后点击开始。运行中的会话由后台服务持有，切换页面或旋转屏幕不会主动结束它。</string>
 </resources>

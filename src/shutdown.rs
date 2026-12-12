@@ -15,6 +15,7 @@ pub fn keep_finalizing() -> bool {
 }
 
 pub fn request_stop() {
+    #[allow(deprecated)]
     let _ = STATE.fetch_update(Ordering::SeqCst, Ordering::Acquire, |cur| {
         if cur >= STATE_FORCE {
             None

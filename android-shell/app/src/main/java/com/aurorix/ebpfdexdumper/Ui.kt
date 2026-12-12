@@ -24,8 +24,7 @@ object Ui {
     const val SHEET = 0xFFFFFCF9.toInt()
 
     fun dp(context: Context, value: Float): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics)
-            .toInt()
+        Math.round(value * context.resources.displayMetrics.density)
 
     fun round(color: Int, radius: Float, context: Context): GradientDrawable =
         GradientDrawable().apply {
@@ -49,6 +48,13 @@ object Ui {
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             }
         }
+
+    /** 将已计算的像素字号换回 sp，避免屏幕密度被重复乘入。 */
+    fun sp(context: Context, pixels: Float): Float =
+        pixels / context.resources.displayMetrics.scaledDensity
+
+    fun mono(context: Context, value: String, sp: Float, color: Int) =
+        text(context, value, sp, color, false).apply { typeface = Typeface.MONOSPACE }
 
     fun col(context: Context) = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 
