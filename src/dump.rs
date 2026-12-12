@@ -1551,6 +1551,10 @@ mod imp {
                     if self.trace {
                         eprintln!("[~] skip platform dex 0x{begin:x} ({reason})");
                     }
+                    // Recorded in a file as well as in the event stream: the
+                    // user needs to see, after the run, what was left out and
+                    // why, without replaying a log.
+                    self.note_skipped_dex(begin, size, &reason);
                     super::emit_jsonl_event(
                         "warning",
                         serde_json::json!({
@@ -1696,6 +1700,25 @@ mod imp {
                 per_mod.len(),
                 self.output_dir.display()
             );
+        }
+
+        /// Appends one line to `skipped_dex.txt` for a DEX that was left out.
+        fn note_skipped_dex(&self, begin: u64, size: u32, reason: &str) {
+            let path = self.output_dir.join("skipped_dex.txt");
+            let line = format!("0x{begin:x}\t{size}\t{reason}\n");
+            let written = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut file| {
+                    use std::io::Write as _;
+                    file.write_all(line.as_bytes())
+                });
+            if let Err(error) = written {
+                if self.trace {
+                    eprintln!("[!] cannot record skipped dex: {error}");
+                }
+            }
         }
 
         /// Records that one more file reached the output directory.
