@@ -65,6 +65,8 @@ class MainActivity : AppCompatActivity() {
     // Bounded buffer: a long run emits thousands of events, and an unbounded
     // list is the easiest way for this screen to grow without limit.
     private val logLines = ArrayList<String>(LOG_CAP)
+    private var artifactsFound = 0
+    private var progressPercent = 0
     private var logDirty = false
     private val logFlush = Runnable {
         if (logDirty) {
@@ -133,6 +135,7 @@ class MainActivity : AppCompatActivity() {
         elfSwitch.isChecked = true
         statusText.text = getString(R.string.status_ready)
         renderOutputPath()
+        renderBatteryCard()
 
         // Permissions the run actually depends on. Each is requested with the
         // reason shown inline, not as an unexplained system dialog.
@@ -247,12 +250,15 @@ class MainActivity : AppCompatActivity() {
         // audio stream and the ongoing notification that keep the run from being
         // frozen when the screen turns off.
         CaptureService.start(this, getString(R.string.status_starting))
+        OverlayBallService.start(this)
 
         // Bring the target to the foreground. Probes are process-wide once
         // attached, so the target must already be running; launching it here
         // removes the guesswork about ordering.
-        launchTarget(app.packageName)
+        launchTarget(app.packageName, app.userId)
 
+        artifactsFound = 0
+        progressPercent = 0
         session = RunnerSession(this, binary)
         session.start(
             packageName = app.packageName,
@@ -330,11 +336,13 @@ class MainActivity : AppCompatActivity() {
                 if (value.isNotEmpty()) {
                     prefs.root = value
                     renderOutputPath()
+        renderBatteryCard()
                 }
             }
             .setNeutralButton(R.string.use_default) { _, _ ->
                 prefs.root = OutputLayout.defaultRoot(this).absolutePath
                 renderOutputPath()
+        renderBatteryCard()
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
@@ -351,12 +359,16 @@ class MainActivity : AppCompatActivity() {
     private fun requestBatteryExemption() {
         val power = getSystemService(android.os.PowerManager::class.java)
         if (power?.isIgnoringBatteryOptimizations(packageName) == true) {
-            appendLog("系统已经允许本应用在后台继续运行。")
+            // Nothing to do; hide the card instead of logging the same line on
+            // every tap.
+            renderBatteryCard()
+            toast(getString(R.string.battery_already_ok))
             return
         }
         val direct = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
             .setData(Uri.parse("package:$packageName"))
         val ok = runCatching { startActivity(direct) }.isSuccess
+        main.postDelayed({ renderBatteryCard() }, 800)
         if (!ok) {
             runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
                 .onFailure { toast(getString(R.string.battery_settings_missing)) }
@@ -371,6 +383,18 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
+    }
+
+    /**
+     * Shows the battery card only while an exemption is actually missing.
+     *
+     * Keeping it on screen after the user grants it turns a one-time setup step
+     * into permanent clutter, and repeated log lines made it look like an error.
+     */
+    private fun renderBatteryCard() {
+        val power = getSystemService(android.os.PowerManager::class.java)
+        val exempt = power?.isIgnoringBatteryOptimizations(packageName) == true
+        findViewById<View>(R.id.batteryCard).visibility = if (exempt) View.GONE else View.VISIBLE
     }
 
     private fun renderOutputPath() {
@@ -390,26 +414,70 @@ class MainActivity : AppCompatActivity() {
      * only way to observe the whole decrypt path. The stop needs root and is done
      * through the same su channel the runner uses.
      */
-    private fun launchTarget(packageName: String) {
+    private fun launchTarget(packageName: String, userId: Int) {
         Thread {
+            // `am start --user` is the only way to reach a cloned profile, and it
+            // also avoids the "allow this app to open other apps" system prompt
+            // that a normal startActivity triggers: the shell runs as root and
+            // launches the component directly.
+            val component = runCatching {
+                val process = ProcessBuilder(
+                    "su", "-c", "cmd package resolve-activity --brief --user $userId $packageName"
+                ).redirectErrorStream(true).start()
+                val text = process.inputStream.bufferedReader().use { it.readText() }
+                process.waitFor()
+                text.lineSequence()
+                    .map(String::trim)
+                    .lastOrNull { it.contains('/') }
+            }.getOrNull()
+
             runCatching {
-                ProcessBuilder("su", "-c", "am force-stop $packageName").start().waitFor()
+                ProcessBuilder("su", "-c", "am force-stop --user $userId $packageName")
+                    .start().waitFor()
             }
-            val launch = packageManager.getLaunchIntentForPackage(packageName)
-            if (launch == null) {
+
+            if (component == null) {
                 main.post { appendLog("这个应用没有可打开的界面，请手动打开它。") }
                 return@Thread
             }
-            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            main.post {
-                runCatching { startActivity(launch) }
-                    .onFailure { appendLog("无法自动打开目标应用：${it.message}") }
+
+            val started = runCatching {
+                ProcessBuilder(
+                    "su", "-c", "am start --user $userId -n $component"
+                ).redirectErrorStream(true).start().waitFor() == 0
+            }.getOrDefault(false)
+            if (!started) {
+                main.post { appendLog("无法自动打开目标应用，请手动打开它。") }
             }
         }.start()
     }
 
+    /** Mirrors run state into the floating panel. */
+    private fun pushOverlayState() {
+        val files = artifactsFound
+        val status = statusText.text?.toString().orEmpty().ifBlank { getString(R.string.running) }
+        OverlayBallService.update(this, status, getString(R.string.overlay_files, files), progressPercent)
+    }
+
     private fun applyEvent(event: RunnerEvent) {
+        if (event.event == "artifact") {
+            artifactsFound += 1
+            // The total is unknown up front, so the bar advances per artifact
+            // and stops short of full until the run reports it finished.
+            progressPercent = minOf(95, 10 + artifactsFound * 5)
+        }
+        // Stage names come from the core; map them to what the user needs to see
+        // so the panel never shows a raw identifier like "draining".
+        when (event.stage) {
+            "draining" -> { statusText.text = getString(R.string.stage_draining); progressPercent = 96 }
+            "flush" -> { statusText.text = getString(R.string.stage_flush); progressPercent = 97 }
+            "repair" -> { statusText.text = getString(R.string.stage_repair); progressPercent = 98 }
+            "report" -> { statusText.text = getString(R.string.stage_report); progressPercent = 99 }
+            "done" -> { statusText.text = getString(R.string.stage_done); progressPercent = 100 }
+        }
+        if (event.event == "run_finished") progressPercent = 100
         appendLog("${eventLabel(event.event)}  ${event.message ?: event.stage ?: event.path ?: ""}".trim())
+        pushOverlayState()
         when {
             event.event == "progress" && event.stage == "capturing" ->
                 statusText.text = getString(R.string.status_capturing)
@@ -422,6 +490,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun appendLog(line: String) {
         if (line.isBlank()) return
+        pushOverlayState()
         logLines.add(line)
         if (logLines.size > LOG_CAP) {
             logLines.subList(0, logLines.size - LOG_CAP).clear()
@@ -441,6 +510,21 @@ class MainActivity : AppCompatActivity() {
         Thread { session.stop() }.start()
     }
 
+    /**
+     * Brings this app back to the front once the run finishes on its own.
+     *
+     * A capture started from here usually ends while the user is looking at the
+     * target app, so the result would otherwise be found by luck. Returning
+     * automatically closes the loop the user asked for: tap start, wait, see the
+     * outcome.
+     */
+    private fun bringSelfToFront() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { startActivity(intent) }
+    }
+
     private fun finishRun(code: Int) {
         running = false
         startButton.isEnabled = true
@@ -448,10 +532,19 @@ class MainActivity : AppCompatActivity() {
         statusBar.visibility = View.GONE
         runCatching { session.destroy() }
         CaptureService.stop(this)
+        OverlayBallService.stop(this)
         if (statusText.text != getString(R.string.status_done)) {
             statusText.text = getString(if (code == 0) R.string.status_done else R.string.status_failed)
         }
         appendLog("进程退出，代码 $code")
+        if (!isFinishing) bringSelfToFront()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Coming back from the system battery screen: the card should disappear
+        // once the exemption is in place.
+        renderBatteryCard()
     }
 
     private fun toast(message: String) {
@@ -468,6 +561,7 @@ class MainActivity : AppCompatActivity() {
         if (running) {
             runCatching { session.destroy() }
             CaptureService.stop(this)
+            OverlayBallService.stop(this)
         }
     }
 }

@@ -1,3 +1,4 @@
+pub mod application;
 pub mod art;
 pub mod bytecode;
 pub mod dex;

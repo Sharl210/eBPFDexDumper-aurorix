@@ -61,6 +61,10 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <service
+            android:name=".OverlayBallService"
+            android:exported="false" />
+
         <activity
             android:name=".FilesActivity"
             android:exported="false"

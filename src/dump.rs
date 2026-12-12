@@ -774,6 +774,10 @@ mod imp {
         /// Native buffer event rate limiter: (count, reset_time)
         native_buffer_budget: std::sync::Mutex<(u32, std::time::Instant)>,
         captures_sealed: std::sync::Mutex<bool>,
+        /// Application subclasses whose constructor was actually observed.
+        live_applications: RwLock<Vec<crate::application::LiveApplication>>,
+        /// Application subclasses already recorded, so repeats are not appended.
+        live_seen: RwLock<HashSet<String>>,
     }
 
     #[derive(Default, Clone, Debug)]
@@ -910,6 +914,8 @@ mod imp {
                 jni_methods: RwLock::new(Vec::new()),
                 native_buffer_budget: std::sync::Mutex::new((200, std::time::Instant::now())),
                 captures_sealed: std::sync::Mutex::new(false),
+                live_applications: RwLock::new(Vec::new()),
+                live_seen: RwLock::new(HashSet::new()),
             }
         }
 
@@ -1039,6 +1045,7 @@ mod imp {
                 return;
             }
             let method_name = self.method_name(hdr.pid, hdr.begin, hdr.method_index);
+            self.record_live_application(hdr.pid, hdr.begin, &method_name);
 
             if self.trace {
                 if hdr.codeitem_size > 0 {
@@ -1608,6 +1615,63 @@ mod imp {
                 per_mod.len(),
                 self.output_dir.display()
             );
+        }
+
+        /// Snapshot of Application subclasses seen being constructed.
+        fn live_applications_snapshot(&self) -> Vec<crate::application::LiveApplication> {
+            self.live_applications.read().unwrap().clone()
+        }
+
+        /// Records an Application subclass when its constructor runs.
+        ///
+        /// A DEX scan can only say which classes *could* be the Application; the
+        /// framework instantiates exactly one, and calling its constructor is the
+        /// only proof of which one. Repeats are filtered by class name.
+        fn record_live_application(&self, pid: u32, begin: u64, method: &str) {
+            if !method.ends_with(".<init>()") && !method.contains(".<init>(") {
+                return;
+            }
+            // `pretty_method` renders "void com.example.App.<init>()"; the class
+            // name is the part between the return type and the method name.
+            let Some(class_name) = method
+                .split_once(' ')
+                .map(|(_, rest)| rest)
+                .and_then(|rest| rest.split(".<init>").next())
+            else {
+                return;
+            };
+            let descriptor = format!("L{};", class_name.replace('.', "/"));
+            let hierarchy: std::collections::BTreeMap<String, String> = self
+                .dex_cache
+                .read()
+                .unwrap()
+                .get(&(pid, begin))
+                .and_then(|dex| DexParser::new(dex).ok())
+                .map(|parser| parser.class_hierarchy().into_iter().collect())
+                .unwrap_or_default();
+            if !crate::application::is_live_application(&descriptor, "<init>", &hierarchy) {
+                return;
+            }
+            {
+                let mut seen = self.live_seen.write().unwrap();
+                if !seen.insert(class_name.to_owned()) {
+                    return;
+                }
+            }
+            let chain = crate::application::chain_for(&descriptor, &hierarchy);
+            let wraps = chain
+                .iter()
+                .filter(|link| link.ends_with("Application"))
+                .count()
+                > 1;
+            self.live_applications
+                .write()
+                .unwrap()
+                .push(crate::application::LiveApplication {
+                    class_name: class_name.to_owned(),
+                    chain,
+                    wraps_application: wraps,
+                });
         }
 
         fn method_name(&self, pid: u32, begin: u64, method_idx: u32) -> String {
@@ -2252,7 +2316,7 @@ mod imp {
             // not require the user to guess when to press stop. A short grace
             // window absorbs restarts and multi-process apps.
             if config.auto_stop {
-                match target_still_running(config.uid, config.pid) {
+                match target_still_running(config.pid.or(probe_scope_pid().map(|p| p as u32))) {
                     true => idle_ticks = 0,
                     false => {
                         idle_ticks += 1;
@@ -2296,18 +2360,57 @@ mod imp {
         *state.captures_sealed.lock().unwrap() = true;
         state.write_jni_symbols();
         state.flush_json()?;
+
+        // Every remaining step reports progress, so the UI and the floating panel
+        // can show what is happening instead of appearing frozen after the
+        // capture stops.
+        super::emit_jsonl_event(
+            "progress",
+            serde_json::json!({"stage": "flush", "message": "writing collected files"}),
+        );
         if config.auto_fix {
+            super::emit_jsonl_event(
+                "progress",
+                serde_json::json!({"stage": "repair", "message": "repairing dumped DEX files"}),
+            );
             println!("[+] Auto-fixing DEX files... (press Ctrl+C again to skip)");
-            fix::repair_directory(
+            // A repair failure must not discard what was already captured: report
+            // it and keep the raw files as the result of the run.
+            if let Err(error) = fix::repair_directory(
                 &config.out,
                 None,
                 fix::FixOptions {
                     force_mismatch: false,
                     dedup: true,
                 },
-            )
-            .context("automatic DEX repair failed")?;
+            ) {
+                eprintln!("[!] 自动修复没有全部完成：{error:#}");
+                super::emit_jsonl_event(
+                    "warning",
+                    serde_json::json!({
+                        "kind": "repair-incomplete",
+                        "message": format!("{error:#}")
+                    }),
+                );
+            }
         }
+        super::emit_jsonl_event(
+            "progress",
+            serde_json::json!({"stage": "report", "message": "collecting Application candidates"}),
+        );
+        // Record which Application subclasses the dumped DEX declares. A packed
+        // app declares two — the packer's and the real one — and the file states
+        // that static analysis cannot tell them apart at runtime.
+        write_application_report(
+            &config.out,
+            config.package_name.as_deref(),
+            state.live_applications_snapshot(),
+        );
+        super::emit_jsonl_event(
+            "progress",
+            serde_json::json!({"stage": "done", "message": "run complete"}),
+        );
+
         println!("DexDumper stopped");
         Ok(())
     }
@@ -3096,16 +3199,52 @@ mod imp {
         Ok(pids)
     }
 
+    /// Writes `real_application.txt` next to the dumped files.
+    ///
+    /// Failure to write is reported and ignored: a missing report must not turn a
+    /// successful dump into a failed run.
+    fn write_application_report(
+        dir: &std::path::Path,
+        package: Option<&str>,
+        live: Vec<crate::application::LiveApplication>,
+    ) {
+        let candidates = crate::application::scan_directory(dir);
+        let report =
+            crate::application::render_report(&candidates, &live, package.unwrap_or("(unknown)"));
+        let path = dir.join("real_application.txt");
+        if let Err(error) = std::fs::write(&path, report) {
+            eprintln!("[!] 无法写入 {}: {error}", path.display());
+            return;
+        }
+        super::emit_jsonl_event(
+            "artifact",
+            serde_json::json!({
+                "path": path.display().to_string(),
+                "kind": "application-report",
+                "validation": format!("{} 个 Application 候选", candidates.len())
+            }),
+        );
+        println!(
+            "[+] real_application.txt: {} 个 Application 候选",
+            candidates.len()
+        );
+    }
+
     /// Ticks the target may stay absent before the run ends by itself (about 6 s).
     const AUTO_STOP_GRACE_TICKS: u32 = 12;
 
-    /// Reports whether the target process (by pid, or any process of the uid) is alive.
-    fn target_still_running(uid: u32, pid: Option<u32>) -> bool {
+    /// Reports whether the captured target is still alive.
+    ///
+    /// When probes were scoped to a pid, that pid is the target: its exit means
+    /// the dump is done. Checking the whole UID instead (the earlier behaviour)
+    /// never fired, because packers keep resident helper processes alive long
+    /// after the main process is gone.
+    fn target_still_running(pid: Option<u32>) -> bool {
         match pid {
             Some(pid) => std::path::Path::new(&format!("/proc/{pid}")).is_dir(),
-            None => pids_for_uid(uid)
-                .map(|pids| !pids.is_empty())
-                .unwrap_or(true),
+            // No pid was captured: fall back to "still running" so auto-stop
+            // cannot end the run prematurely.
+            None => true,
         }
     }
 

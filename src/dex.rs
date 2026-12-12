@@ -436,6 +436,40 @@ fn checked_u32_add(a: u32, b: u32) -> Option<u32> {
     a.checked_add(b)
 }
 
+impl<'a> DexParser<'a> {
+    /// Returns every class declared here as `(descriptor, superclass descriptor)`.
+    ///
+    /// Class defs store a `class_idx` and a `superclass_idx`; both are type ids,
+    /// which in turn index the string table. Interfaces and classes whose ids
+    /// are out of range are skipped rather than failing the whole file, because a
+    /// partially captured DEX commonly has a few damaged entries.
+    pub fn class_hierarchy(&self) -> Vec<(String, String)> {
+        let data = self.data;
+        let mut out = Vec::new();
+        let count = self.header.class_defs_size as usize;
+        let base = self.header.class_defs_off as usize;
+        for index in 0..count {
+            let at = base + index * 32;
+            if at + 32 > data.len() {
+                break;
+            }
+            let class_idx = le32(data, at);
+            let superclass_idx = le32(data, at + 8);
+            let Some(name) = self.get_type_descriptor(class_idx).ok() else {
+                continue;
+            };
+            // superclass_idx == NO_INDEX means java.lang.Object.
+            let parent = if superclass_idx == u32::MAX {
+                String::new()
+            } else {
+                self.get_type_descriptor(superclass_idx).unwrap_or_default()
+            };
+            out.push((name, parent));
+        }
+        out
+    }
+}
+
 fn le32(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(data[offset..offset + 4].try_into().expect("slice length"))
 }

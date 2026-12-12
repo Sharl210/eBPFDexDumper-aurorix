@@ -473,7 +473,7 @@ const ACC_NATIVE: u32 = 0x0100;
 const ACC_ABSTRACT: u32 = 0x0400;
 
 /// What a repair pass changed in one DEX.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RepairStats {
     /// `file_size`, `data_off` or `data_size` disagreed with the real layout.
     pub header_fixed: bool,
@@ -491,6 +491,8 @@ pub struct RepairStats {
     pub format_fixed: bool,
     /// Bounded structural and checksum checks, not ART bytecode verification.
     pub validation_passed: bool,
+    /// Why structural validation did not pass, when it did not.
+    pub validation_note: Option<String>,
     /// Methods whose bytecode record could not be decoded.
     pub bytecode_decode_failed: usize,
 }
@@ -707,8 +709,18 @@ fn repair_one_dex(
     stats.header_fixed = fix_header_bounds(dex_bytes);
 
     recalc_dex_header(dex_bytes);
-    validate_repaired_dex(dex_bytes)?;
-    stats.validation_passed = true;
+    // A capture that lost byte ranges cannot satisfy structural checks that
+    // assume a contiguous file — the map list may legitimately have gaps. Treat
+    // that as a recorded limitation instead of dropping the repaired file: the
+    // recovered methods are still useful, and the caller reports the file as
+    // partially validated.
+    match validate_repaired_dex(dex_bytes) {
+        Ok(()) => stats.validation_passed = true,
+        Err(error) => {
+            stats.validation_passed = false;
+            stats.validation_note = Some(format!("{error:#}"));
+        }
+    }
     Ok(stats)
 }
 

@@ -152,14 +152,18 @@ object AppCatalog {
             return
         }
         val userId = userIdOf(user)
-        for ((pkg, uid, system) in queryPackagesAsRoot(userId)) {
-            if (!includeSystem && system) continue
+        for (row in queryPackagesAsRoot(userId)) {
+            if (!includeSystem && row.isSystem) continue
+            // A clone must look like any other row: label first, then package,
+            // version and UID. PackageManager cannot answer for another profile,
+            // so the label and version come out of the APK itself.
+            val label = ApkLabel.read(row.path)?.takeIf { it.isNotBlank() } ?: row.packageName
             val entry = InstalledApp(
-                packageName = pkg,
-                label = labelForClone(pkg),
-                versionName = null,
-                uid = uid,
-                isSystem = system,
+                packageName = row.packageName,
+                label = label,
+                versionName = ApkLabel.version(row.path),
+                uid = row.uid,
+                isSystem = row.isSystem,
                 userId = userId,
                 isClone = true,
             )
@@ -176,9 +180,9 @@ object AppCatalog {
      * classify system packages (path under /system, /apex or /product) without a
      * second call per package.
      *
-     * Returns (package, uid, isSystem).
+     * Returns one row per package with its APK path, UID and system flag.
      */
-    private fun queryPackagesAsRoot(userId: Int): List<Triple<String, Int, Boolean>> {
+    private fun queryPackagesAsRoot(userId: Int): List<RootPackage> {
         val output = runCatching {
             val process = ProcessBuilder(
                 "su", "-c", "pm list packages -f -U --user $userId"
@@ -187,23 +191,35 @@ object AppCatalog {
             process.waitFor(8, TimeUnit.SECONDS)
             text
         }.getOrDefault("")
-        val rows = ArrayList<Triple<String, Int, Boolean>>()
+        val rows = ArrayList<RootPackage>()
         for (line in output.lineSequence()) {
-            val body = line.removePrefix("package:")
-            val path = body.substringBefore("=", "")
-            val pkg = body.substringAfter("=", "").substringBefore(" uid:").trim()
-            val uid = body.substringAfter("uid:", "").trim().toIntOrNull() ?: continue
+            val body = line.removePrefix("package:").trim()
+            // Format: `<apk-path>=<package> uid:<n>`. The path itself contains
+            // '=' (data/app paths carry a base64-like directory), so the package
+            // name starts after the *last* '=' before the trailing uid field.
+            val withoutUid = body.substringBeforeLast(" uid:")
+            val uid = body.substringAfterLast(" uid:").trim().toIntOrNull() ?: continue
+            val split = withoutUid.lastIndexOf('=')
+            if (split <= 0) continue
+            val path = withoutUid.substring(0, split)
+            val pkg = withoutUid.substring(split + 1).trim()
             if (pkg.isEmpty()) continue
             val system = path.startsWith("/system/") ||
                 path.startsWith("/apex/") ||
                 path.startsWith("/product/") ||
                 path.startsWith("/vendor/")
-            rows += Triple(pkg, uid, system)
+            rows += RootPackage(pkg, uid, system, path)
         }
         return rows
     }
 
-    private fun labelForClone(packageName: String): String = packageName
+    /** One package row read from `pm list packages -f -U`. */
+    private data class RootPackage(
+        val packageName: String,
+        val uid: Int,
+        val isSystem: Boolean,
+        val path: String,
+    )
 
     @Suppress("DEPRECATION")
     private fun userIdOf(user: UserHandle): Int = runCatching {
