@@ -109,7 +109,7 @@ pub fn render_report(
         for item in factories {
             out.push_str(&format!("- {}\n", item.class_name));
         }
-        out.push_str("\n");
+        out.push('\n');
     }
     out.push_str("## 运行时观测到的 Application 子类（按出现顺序）\n\n");
     for item in live {
