@@ -80,7 +80,6 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then EXPECTED_VERSION="${GITHUB_REF_NAME#v}"; else EXPECTED_VERSION="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)"/\1/p' android-shell/app/build.gradle.kts)"; fi
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then EXPECTED_VERSION="${GITHUB_REF_NAME#v}"; else EXPECTED_VERSION="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)"/\1/p' android-shell/app/build.gradle.kts)"; fi
           APK=dist/eBPFDexDumper-aurorix-"$EXPECTED_VERSION"-arm64.apk
           BADGING="$("$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK")"
           grep -F "package: name='com.aurorix.ebpfdexdumper'" <<<"$BADGING"
