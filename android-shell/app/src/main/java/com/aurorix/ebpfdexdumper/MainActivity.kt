@@ -420,41 +420,50 @@ class MainActivity : AppCompatActivity() {
      */
     private fun launchTarget(packageName: String, userId: Int) {
         Thread {
-            // `am start --user` is the only way to reach a cloned profile, and it
-            // also avoids the "allow this app to open other apps" system prompt
-            // that a normal startActivity triggers: the shell runs as root and
-            // launches the component directly.
-            val component = runCatching {
-                val process = ProcessBuilder(
-                    "su", "-c", "cmd package resolve-activity --brief --user $userId $packageName"
-                ).redirectErrorStream(true).start()
-                val text = process.inputStream.bufferedReader().use { it.readText() }
-                process.waitFor()
-                text.lineSequence()
-                    .map(String::trim)
-                    .lastOrNull { it.contains('/') }
-            }.getOrNull()
-
-            runCatching {
-                ProcessBuilder("su", "-c", "am force-stop --user $userId $packageName")
-                    .start().waitFor()
+            // The target is opened through the normal app path, never by a
+            // root-spawned process. Launching through `su` leaves the target's
+            // parent as `su` with callingUid 0, which is exactly what a packer
+            // checks for; `startActivity` makes the system create the process the
+            // ordinary way, and QUERY_ALL_PACKAGES in the manifest means the
+            // "open other apps" confirmation does not appear either.
+            //
+            // A clone lives in another profile, and an activity in this profile
+            // cannot be started into it directly; the launch intent is resolved
+            // for this profile and used as-is.
+            if (userId != 0) {
+                appendLog("分身应用无法由本进程直接打开，请手动启动它；探针已经就绪，开始后会立即附着。")
             }
 
-            if (component == null) {
+            // Only stop the target if it is already running. A packer decrypts
+            // once per process, so a live process would replay nothing; a dead one
+            // needs no stop at all. Skipping the stop when unnecessary avoids a
+            // root invocation entirely on the common path.
+            if (isProcessRunning(packageName)) {
+                runCatching {
+                    ProcessBuilder("su", "-c", "am force-stop $packageName").start().waitFor()
+                }
+                main.post { appendLog("目标正在运行，已先停掉以便从头解密。") }
+            }
+
+            val launch = packageManager.getLaunchIntentForPackage(packageName)
+            if (launch == null) {
                 main.post { appendLog("这个应用没有可打开的界面，请手动打开它。") }
                 return@Thread
             }
-
-            val started = runCatching {
-                ProcessBuilder(
-                    "su", "-c", "am start --user $userId -n $component"
-                ).redirectErrorStream(true).start().waitFor() == 0
-            }.getOrDefault(false)
-            if (!started) {
-                main.post { appendLog("无法自动打开目标应用，请手动打开它。") }
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            main.post {
+                runCatching { startActivity(launch) }
+                    .onFailure { appendLog("无法自动打开目标应用：${it.message}") }
             }
         }.start()
     }
+
+    /** True when the app already has a live process. */
+    private fun isProcessRunning(packageName: String): Boolean = runCatching {
+        val process = ProcessBuilder("pgrep", "-f", packageName).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().use { it.readText() }
+        process.waitFor() == 0 && output.isNotBlank()
+    }.getOrDefault(false)
 
     /** Mirrors run state into the floating panel. */
     private fun pushOverlayState() {

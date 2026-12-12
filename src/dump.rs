@@ -2135,78 +2135,23 @@ mod imp {
             serde_json::json!({"name":"initialize","status":"started"}),
         );
 
-        if !config.probe_mode.uses_bpf() {
-            if !config.maps_scan {
-                anyhow::bail!("--probe-mode maps-only requires maps scan; remove --no-maps-scan");
-            }
-            // maps-only never touches libart: it reads the target's memory
-            // mappings directly. Resolving ART symbols here used to fail on ROMs
-            // where `DexFile::DexFile` cannot be located, which aborted a mode
-            // that does not need them at all.
+        // All three modes share one lifecycle: attach what the mode needs,
+        // announce readiness so the host launches the target, wait for the
+        // process, then collect until output goes quiet. maps-only differs only
+        // in that its "attachment" step is empty — it reads memory directly.
+        let maps_only = !config.probe_mode.uses_bpf();
+        if maps_only && !config.maps_scan {
+            anyhow::bail!("--probe-mode maps-only requires maps scan; remove --no-maps-scan");
+        }
+        if maps_only {
             println!("[+] maps-only mode: no uprobes will be attached");
             install_signal_handlers();
             super::emit_jsonl_event(
                 "progress",
-                serde_json::json!({"stage":"ready","message":"signal handlers installed"}),
+                serde_json::json!({"stage": "armed", "message": "no probes needed; launch the target"}),
             );
-            super::emit_jsonl_event(
-                "phase",
-                serde_json::json!({"name":"maps_scan","status":"started"}),
-            );
-            let state = DumpState::new(
-                config.out.clone(),
-                config.package_name.clone(),
-                config.trace,
-                config.native_buffer_scan,
-                false,
-            );
-            // A single scan races the target's startup: a mode that only reads
-            // memory still has to wait for the process to exist and for the
-            // packer to decrypt, so it scans for as long as the capture runs.
-            let deadline =
-                std::time::Instant::now() + std::time::Duration::from_secs(MAPS_ONLY_SECS);
-            let mut rounds = 0u32;
-            while std::time::Instant::now() < deadline && shutdown::keep_running() {
-                match config.pid {
-                    Some(pid) => match scan_process_maps(pid) {
-                        Ok(dexes) => state.save_scanned_dexes(Some(pid), dexes),
-                        Err(err) => {
-                            if state.trace {
-                                eprintln!("maps scan failed for pid {pid}: {err:#}");
-                            }
-                        }
-                    },
-                    None => {
-                        state.scan_uid_maps_once(config.uid);
-                    }
-                }
-                rounds += 1;
-                for _ in 0..8 {
-                    if !shutdown::keep_running() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                }
-            }
-            println!(
-                "[+] maps-only: {rounds} 轮扫描结束，共 {} 个文件",
-                state.produced_count()
-            );
-            state.flush_json()?;
-            if config.auto_fix {
-                println!("[+] Auto-fixing DEX files...");
-                fix::repair_directory(
-                    &config.out,
-                    None,
-                    fix::FixOptions {
-                        force_mismatch: false,
-                        dedup: true,
-                    },
-                )
-                .context("automatic DEX repair failed")?;
-            }
-            println!("DexDumper stopped");
-            return Ok(());
+            let pipe = run_maps_only(&config);
+            return pipe;
         }
 
         let targets =
@@ -2240,31 +2185,6 @@ mod imp {
             })?,
         };
         println!("[+] ART runtime layout: {}", runtime_layout.summary());
-        println!(
-            "[+] CodeItem fallback: {}",
-            if config.code_item_fallback {
-                "enabled"
-            } else {
-                "disabled"
-            }
-        );
-        println!(
-            "[+] Native buffer scan: {}",
-            if config.native_buffer_scan {
-                "enabled"
-            } else {
-                "disabled"
-            }
-        );
-        println!(
-            "[+] Native ELF scan: {}",
-            if config.native_elf_scan {
-                "enabled (experimental)"
-            } else {
-                "disabled"
-            }
-        );
-        println!("[+] Probe mode: {}", config.probe_mode.label());
 
         let asset_btf = load_asset_btf();
         let mut loader = EbpfLoader::new();
@@ -2730,6 +2650,135 @@ mod imp {
             pid if pid > 0 => Some(pid),
             _ => None,
         }
+    }
+
+    /// The maps-only capture, sharing the lifecycle the BPF modes use.
+    ///
+    /// Same order as everywhere else: wait for the target process, then collect
+    /// until output stops arriving. Completion is decided by output going quiet,
+    /// not by a fixed duration, so a slow target is not cut off and a fast one
+    /// does not leave the user waiting.
+    fn run_maps_only(config: &DumpConfig) -> Result<()> {
+        let target_pid = match config.pid {
+            Some(pid) => {
+                if config.wait_for_target {
+                    wait_for_process(pid, config.package_name.as_deref());
+                }
+                Some(pid)
+            }
+            None => wait_for_uid(
+                config.uid,
+                Some(&config.package_name),
+                config.wait_for_target,
+            )
+            .and_then(|pids| pids.iter().min().copied()),
+        };
+        let Some(pid) = target_pid else {
+            anyhow::bail!(
+                "目标应用没有在运行：{}。请先打开要脱壳的应用，再回来点开始采集。",
+                config.package_name.as_deref().unwrap_or("（未知包名）")
+            );
+        };
+        PROBE_TARGET_PID.store(pid as i32, std::sync::atomic::Ordering::Release);
+        super::emit_jsonl_event(
+            "progress",
+            serde_json::json!({"stage": "attached", "message": format!("scanning pid {pid}")}),
+        );
+
+        let state = DumpState::new(
+            config.out.clone(),
+            config.package_name.clone(),
+            config.trace,
+            config.native_buffer_scan,
+            false,
+        );
+        let started = std::time::Instant::now();
+        let mut idle_rounds = 0u32;
+        let mut last_count = 0u64;
+        super::emit_jsonl_event(
+            "progress",
+            serde_json::json!({"stage": "capturing", "files": 0}),
+        );
+
+        while shutdown::keep_running() {
+            match scan_process_maps(pid) {
+                Ok(dexes) => state.save_scanned_dexes(Some(pid), dexes),
+                Err(err) => {
+                    if state.trace {
+                        eprintln!("maps scan failed for pid {pid}: {err:#}");
+                    }
+                }
+            }
+            let count = state.produced_count();
+            if count != last_count {
+                last_count = count;
+                idle_rounds = 0;
+                super::emit_jsonl_event(
+                    "progress",
+                    serde_json::json!({"stage": "capturing", "files": count}),
+                );
+            } else {
+                idle_rounds += 1;
+            }
+
+            // Quiet output means the capture is done. The minimum runtime keeps a
+            // target that has not started decrypting yet from ending the run
+            // before its first file.
+            let quiet = state.seconds_since_output();
+            let runtime = started.elapsed().as_secs();
+            if count > 0 && runtime >= MIN_RUN_SECS && quiet >= IDLE_COMPLETE_SECS {
+                println!("[+] 已经 {quiet} 秒没有新的产物（共 {count} 个文件），采集完成");
+                super::emit_jsonl_event(
+                    "progress",
+                    serde_json::json!({
+                        "stage": "draining",
+                        "message": format!("no new output for {quiet}s"),
+                        "files": count,
+                    }),
+                );
+                break;
+            }
+            // A target that dies also ends the run.
+            if !std::path::Path::new(&format!("/proc/{pid}")).is_dir() {
+                println!("[+] 目标进程已经退出，采集结束");
+                break;
+            }
+            for _ in 0..8 {
+                if !shutdown::keep_running() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+
+        state.flush_json()?;
+        super::emit_jsonl_event(
+            "progress",
+            serde_json::json!({"stage": "flush", "files": state.produced_count()}),
+        );
+        if config.auto_fix {
+            super::emit_jsonl_event(
+                "progress",
+                serde_json::json!({"stage": "repair", "files": state.produced_count()}),
+            );
+            println!("[+] Auto-fixing DEX files...");
+            if let Err(error) = fix::repair_directory(
+                &config.out,
+                None,
+                fix::FixOptions {
+                    force_mismatch: false,
+                    dedup: true,
+                },
+            ) {
+                eprintln!("[!] 自动修复没有全部完成：{error:#}");
+            }
+        }
+        super::emit_jsonl_event(
+            "progress",
+            serde_json::json!({"stage": "done", "files": state.produced_count()}),
+        );
+        println!("DexDumper stopped");
+        Ok(())
     }
 
     fn attach_probe(
@@ -3544,10 +3593,6 @@ mod imp {
     /// Chosen above the slowest observed gap between DEX publications during a
     /// cold start, so ordinary startup pauses do not end a run early.
     const IDLE_COMPLETE_SECS: u64 = 45;
-
-    /// How long maps-only keeps scanning. Long enough for a cold start plus the
-    /// packer's decrypt, short enough that the user is not left waiting.
-    const MAPS_ONLY_SECS: u64 = 60;
 
     /// Never finish before this many seconds, so a target that produces one file
     /// and pauses during startup is not cut off.
