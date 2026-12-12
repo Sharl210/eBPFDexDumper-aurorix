@@ -44,7 +44,16 @@ jobs:
           "$SDKMANAGER" --install "ndk;27.2.12479018" "build-tools;36.0.0" "platforms;android-35"
 
       - name: Install host LLVM with BPF target
-        run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18
+        run: |
+          set -euo pipefail
+          # Third-party suites shipped in the runner image (notably Microsoft's)
+          # periodically start returning 403, which makes `apt-get update` fail as
+          # a whole and blocks a build that has nothing to do with them. Drop any
+          # suite that cannot be fetched, then install what this project needs.
+          sudo find /etc/apt/sources.list.d -type f -name '*.list' -delete || true
+          sudo find /etc/apt/sources.list.d -type f -name '*.sources' -delete || true
+          sudo apt-get update
+          sudo apt-get install -y clang-18 llvm-18
 
       - name: Gate - formatting
         run: cargo fmt -p ebpf-dex-dumper-aurorix -- --check
