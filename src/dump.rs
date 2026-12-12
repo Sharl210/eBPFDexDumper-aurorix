@@ -2972,7 +2972,12 @@ mod imp {
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
         });
-        not_found && !process_entry_exists(proc_root, pid)
+        let maps_path = proc_root.join(pid.to_string()).join("maps");
+        let expected_path = maps_path.display().to_string();
+        let maps_missing = error
+            .chain()
+            .any(|cause| cause.to_string().contains(&expected_path));
+        not_found && maps_missing && !process_entry_exists(proc_root, pid)
     }
 
     fn attach_failed_after_process_exit(error: &anyhow::Error, pid: u32) -> bool {
@@ -4457,9 +4462,19 @@ mod imp {
         fn only_enoent_with_missing_process_is_a_benign_attach_race() {
             let proc_root = tempfile::tempdir().unwrap();
             let pid = 24634;
-            let vanished = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound));
+            let maps_path = proc_root.path().join(pid.to_string()).join("maps");
+            let vanished = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
+                .context(maps_path.display().to_string());
             assert!(attach_failure_is_process_exit(
                 &vanished,
+                proc_root.path(),
+                pid
+            ));
+            let unrelated_missing =
+                anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
+                    .context("/tmp/unrelated-file");
+            assert!(!attach_failure_is_process_exit(
+                &unrelated_missing,
                 proc_root.path(),
                 pid
             ));
