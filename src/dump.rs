@@ -2958,6 +2958,27 @@ mod imp {
         })
     }
 
+    fn process_entry_exists(proc_root: &std::path::Path, pid: u32) -> bool {
+        proc_root.join(pid.to_string()).exists()
+    }
+
+    fn attach_failure_is_process_exit(
+        error: &anyhow::Error,
+        proc_root: &std::path::Path,
+        pid: u32,
+    ) -> bool {
+        let not_found = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+        });
+        not_found && !process_entry_exists(proc_root, pid)
+    }
+
+    fn attach_failed_after_process_exit(error: &anyhow::Error, pid: u32) -> bool {
+        attach_failure_is_process_exit(error, std::path::Path::new("/proc"), pid)
+    }
+
     fn target_processes(config: &DumpConfig) -> Result<Vec<ProcessIdentity>> {
         let all: Vec<_> = pids_for_uid(config.uid)?
             .into_iter()
@@ -3206,8 +3227,25 @@ mod imp {
                                 captures.insert(identity.clone(), capture);
                             }
                             Err(error) => {
-                                capture_error = Some(error);
-                                break;
+                                // A child of the target can exit between the
+                                // identity poll and the uprobe attach; its
+                                // /proc entry is then gone and the attach fails
+                                // with ENOENT. That is an ordinary race, not a
+                                // capture failure, so the run keeps going for
+                                // the processes that still exist. Any other
+                                // attach error still stops the run.
+                                if !attach_failed_after_process_exit(&error, identity.pid) {
+                                    capture_error = Some(error);
+                                    break;
+                                }
+                                if config.trace {
+                                    eprintln!(
+                                        "[~] target pid {} exited before its probes attached",
+                                        identity.pid
+                                    );
+                                }
+                                state.remove_process_identity(identity.pid);
+                                continue;
                             }
                         }
                     }
@@ -4416,6 +4454,33 @@ mod imp {
         use super::*;
 
         #[test]
+        fn only_enoent_with_missing_process_is_a_benign_attach_race() {
+            let proc_root = tempfile::tempdir().unwrap();
+            let pid = 24634;
+            let vanished = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound));
+            assert!(attach_failure_is_process_exit(
+                &vanished,
+                proc_root.path(),
+                pid
+            ));
+
+            std::fs::create_dir(proc_root.path().join(pid.to_string())).unwrap();
+            assert!(!attach_failure_is_process_exit(
+                &vanished,
+                proc_root.path(),
+                pid
+            ));
+
+            let other_error =
+                anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            std::fs::remove_dir(proc_root.path().join(pid.to_string())).unwrap();
+            assert!(!attach_failure_is_process_exit(
+                &other_error,
+                proc_root.path(),
+                pid
+            ));
+        }
+        #[test]
         fn target_process_name_requires_exact_package_or_android_suffix() {
             assert!(package_process("com.example.app", "com.example.app"));
             assert!(package_process("com.example.app:remote", "com.example.app"));
@@ -4468,12 +4533,27 @@ mod imp {
             assert_eq!(entry.path, "/data/app/My App/base.apk");
         }
 
+        /// Builds a header-complete DEX with a single-entry map list that ends
+        /// exactly at file_size, which is what every DEX ART loads satisfies.
+        /// The capture path rejects data without it, so fixtures must look
+        /// structurally like a real DEX rather than only carrying a header.
         fn test_dex(marker: u8) -> Vec<u8> {
-            let mut bytes = vec![0; DEX_HEADER_SIZE as usize];
+            let map_off = DEX_HEADER_SIZE as usize;
+            let map_list_len = 4 + 12; // count + one map entry
+            let file_size = map_off + map_list_len;
+            let mut bytes = vec![0; file_size];
             bytes[..8].copy_from_slice(b"dex\n035\0");
-            bytes[32..36].copy_from_slice(&DEX_HEADER_SIZE.to_le_bytes());
+            bytes[32..36].copy_from_slice(&(file_size as u32).to_le_bytes());
             bytes[36..40].copy_from_slice(&DEX_HEADER_SIZE.to_le_bytes());
+            bytes[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+            bytes[52..56].copy_from_slice(&(map_off as u32).to_le_bytes());
             bytes[8] = marker;
+            // map list: count = 1, entry type = map_list (0x1000), size 1,
+            // offset = map_off, unused = 0.
+            bytes[map_off..map_off + 4].copy_from_slice(&1u32.to_le_bytes());
+            bytes[map_off + 4..map_off + 6].copy_from_slice(&0x1000u16.to_le_bytes());
+            bytes[map_off + 8..map_off + 12].copy_from_slice(&1u32.to_le_bytes());
+            bytes[map_off + 12..map_off + 16].copy_from_slice(&(map_off as u32).to_le_bytes());
             bytes
         }
 
@@ -4521,9 +4601,12 @@ mod imp {
 
         fn method_event(pid: u32, identity: u64) -> Vec<u8> {
             let mut bytes = vec![0; METHOD_EVENT_HEADER_SIZE + 2];
+            // The size must match the fixture: a DEX captured at one size and
+            // then reported at another is treated as address reuse.
+            let size = test_dex(1).len() as u32;
             bytes[..8].copy_from_slice(&0x1000u64.to_le_bytes());
             bytes[8..12].copy_from_slice(&pid.to_le_bytes());
-            bytes[12..16].copy_from_slice(&DEX_HEADER_SIZE.to_le_bytes());
+            bytes[12..16].copy_from_slice(&size.to_le_bytes());
             bytes[36..40].copy_from_slice(&1u32.to_le_bytes());
             bytes[40..44].copy_from_slice(&1u32.to_le_bytes());
             bytes[56..64].copy_from_slice(&identity.to_le_bytes());
@@ -4547,9 +4630,12 @@ mod imp {
         }
         fn chunk_event(pid: u32, identity: u64, offset: u32, payload: &[u8]) -> Vec<u8> {
             let mut bytes = vec![0; DEX_CHUNK_HEADER_SIZE];
+            // Chunk size must match the fixture: the manifest records it as the
+            // expected total, and a mismatch quarantines the address.
+            let size = test_dex(1).len() as u32;
             bytes[..8].copy_from_slice(&0x1000u64.to_le_bytes());
             bytes[8..12].copy_from_slice(&pid.to_le_bytes());
-            bytes[12..16].copy_from_slice(&DEX_HEADER_SIZE.to_le_bytes());
+            bytes[12..16].copy_from_slice(&size.to_le_bytes());
             bytes[16..20].copy_from_slice(&offset.to_le_bytes());
             bytes[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
             bytes[24..32].copy_from_slice(&identity.to_le_bytes());
@@ -4563,21 +4649,22 @@ mod imp {
             let state = DumpState::new(dir.path().into(), None, false, false, false);
             // Identical contents must still retain both process identities.
             for pid in [101, 202] {
+                let fixture = test_dex(1);
                 state.save_dex(
                     Some(pid),
                     0x1000,
-                    DEX_HEADER_SIZE,
-                    MemoryRead::complete(test_dex(1)),
+                    fixture.len() as u32,
+                    MemoryRead::complete(fixture),
                 );
                 state.handle_method_event(&method_event(pid, 1));
             }
             assert_eq!(state.dex_cache.read().unwrap().len(), 2);
             state.flush_json().unwrap();
             for pid in [101, 202] {
-                assert!(dir.path().join(format!("dex_{pid:x}_1000_70.dex")).exists());
+                assert!(dir.path().join(format!("dex_{pid:x}_1000_80.dex")).exists());
                 assert!(dir
                     .path()
-                    .join(format!("dex_{pid:x}_1000_70_code.json"))
+                    .join(format!("dex_{pid:x}_1000_80_code.json"))
                     .exists());
             }
         }
@@ -4624,22 +4711,24 @@ mod imp {
         fn changed_content_quarantines_bytecode_without_overwriting_original() {
             let dir = tempfile::tempdir().unwrap();
             let state = DumpState::new(dir.path().into(), None, false, false, false);
+            let first = test_dex(1);
             state.save_dex(
                 Some(101),
                 0x1000,
-                DEX_HEADER_SIZE,
-                MemoryRead::complete(test_dex(1)),
+                first.len() as u32,
+                MemoryRead::complete(first),
             );
             state.handle_method_event(&method_event(101, 1));
+            let second = test_dex(2);
             state.save_dex(
                 Some(101),
                 0x1000,
-                DEX_HEADER_SIZE,
-                MemoryRead::complete(test_dex(2)),
+                second.len() as u32,
+                MemoryRead::complete(second),
             );
             state.handle_method_event(&method_event(101, 2));
             state.flush_json().unwrap();
-            let records_path = dir.path().join("dex_65_1000_70_code.json");
+            let records_path = dir.path().join("dex_65_1000_80_code.json");
             assert!(records_path.exists());
             let records: Vec<serde_json::Value> =
                 serde_json::from_slice(&fs::read(records_path).unwrap()).unwrap();
@@ -4649,10 +4738,10 @@ mod imp {
             assert_eq!(records[0]["capture_complete"], true);
             assert!(dir
                 .path()
-                .join("dex_65_1000_0000000000000001_70.dex")
+                .join("dex_65_1000_0000000000000001_80.dex")
                 .exists());
             assert_eq!(
-                fs::read(dir.path().join("dex_65_1000_70.dex")).unwrap(),
+                fs::read(dir.path().join("dex_65_1000_80.dex")).unwrap(),
                 test_dex(2)
             );
         }

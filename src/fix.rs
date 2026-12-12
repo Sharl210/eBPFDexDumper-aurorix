@@ -21,15 +21,11 @@ pub struct MethodCodeRecord {
 }
 
 impl MethodCodeRecord {
-    fn decoded(&self) -> Result<Vec<u8>> {
+    fn decoded_payload(&self) -> Result<Vec<u8>> {
         let bytes = hex::decode(&self.code).context("bytecode is not valid hex")?;
         anyhow::ensure!(
             !bytes.is_empty() && bytes.len() % 2 == 0,
             "empty or unaligned bytecode"
-        );
-        anyhow::ensure!(
-            self.capture_complete != Some(false),
-            "incomplete bytecode capture"
         );
         if let Some(expected) = self.expected_code_bytes {
             anyhow::ensure!(
@@ -38,6 +34,14 @@ impl MethodCodeRecord {
             );
         }
         Ok(bytes)
+    }
+
+    fn decoded(&self) -> Result<Vec<u8>> {
+        anyhow::ensure!(
+            self.capture_complete != Some(false),
+            "incomplete bytecode capture"
+        );
+        self.decoded_payload()
     }
 
     fn completeness_attested(&self) -> bool {
@@ -908,14 +912,47 @@ fn append_missing_code_items(
                     }
                     continue;
                 };
-                let captured = match record.decoded() {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        outcome.failed += 1;
-                        outcome.first_failure.get_or_insert_with(|| {
-                            format!("method_idx {}: {err:#}", method.method_idx)
-                        });
+                let captured = if record.capture_complete == Some(false) {
+                    // An incomplete record may still be byte-for-byte identical
+                    // to an intact method already present in the DEX. In that
+                    // case there is nothing to repair, and treating the record
+                    // as unusable must not fail the whole file. Never use such
+                    // a record to overwrite the DEX: if it differs, retain the
+                    // original and report the unusable capture.
+                    let payload = match record.decoded_payload() {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            outcome.failed += 1;
+                            outcome.first_failure.get_or_insert_with(|| {
+                                format!("method_idx {}: {err:#}", method.method_idx)
+                            });
+                            continue;
+                        }
+                    };
+                    let matches_disk = on_disk == Some(payload.len())
+                        && code_item_insns(dex_bytes, method.code_off)
+                            .is_some_and(|bytes| bytes == payload);
+                    if matches_disk {
                         continue;
+                    }
+                    outcome.failed += 1;
+                    outcome.first_failure.get_or_insert_with(|| {
+                        format!(
+                            "method_idx {}: incomplete capture differs from the on-disk code item",
+                            method.method_idx
+                        )
+                    });
+                    continue;
+                } else {
+                    match record.decoded() {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            outcome.failed += 1;
+                            outcome.first_failure.get_or_insert_with(|| {
+                                format!("method_idx {}: {err:#}", method.method_idx)
+                            });
+                            continue;
+                        }
                     }
                 };
                 if on_disk == Some(captured.len()) {
@@ -1083,25 +1120,21 @@ fn incoming_words(parser: &DexParser<'_>, method_idx: u32, access_flags: u32) ->
     u16::try_from(words).context("signature needs more than 65535 registers")
 }
 
-/// Length in bytes of the `insns` array of the `code_item` at `code_off`, when
-/// one is wholly inside the file. `None` means there is nothing usable there —
-/// a nulled offset, one pointing past the end, or a declared `insns_size` that
-/// runs off the end.
-///
-/// These are exactly the conditions [`apply_records_to_dex`] uses to skip a
-/// method, so comparing the result against a capture's length tells us whether
-/// the in-place pass has already dealt with it.
-fn code_item_insns_len(dex_bytes: &[u8], code_off: u32) -> Option<usize> {
+fn code_item_insns(bytes: &[u8], code_off: u32) -> Option<&[u8]> {
     if code_off == 0 {
         return None;
     }
     let off = code_off as usize;
-    let header = dex_bytes.get(off..off.checked_add(CODE_ITEM_HEADER_SIZE)?)?;
+    let header_end = off.checked_add(CODE_ITEM_HEADER_SIZE)?;
+    let header = bytes.get(off..header_end)?;
     let insns_bytes = (le32(&header[0x0c..]) as usize).checked_mul(2)?;
-    let end = off
-        .checked_add(CODE_ITEM_HEADER_SIZE)?
-        .checked_add(insns_bytes)?;
-    (end <= dex_bytes.len()).then_some(insns_bytes)
+    let end = header_end.checked_add(insns_bytes)?;
+    bytes.get(header_end..end)
+}
+
+/// Byte length of the instruction stream in a complete in-bounds code_item.
+fn code_item_insns_len(dex_bytes: &[u8], code_off: u32) -> Option<usize> {
+    code_item_insns(dex_bytes, code_off).map(<[u8]>::len)
 }
 
 /// One `encoded_field` of a `class_data_item`.
@@ -1518,36 +1551,39 @@ fn validate_repaired_dex(bytes: &[u8]) -> Result<()> {
             }
         }
     }
+    let mut live_spans = Vec::new();
     for (typ, offsets) in [(0x2000, classes), (0x2001, codes)] {
         if let Some(entry) = entries.iter().find(|entry| entry.typ == typ) {
             anyhow::ensure!(
                 entry.size as usize == offsets.len() && offsets.iter().min() == Some(&entry.off),
                 "live item/map mismatch for 0x{typ:x}"
             );
-            let mut ordered: Vec<_> = offsets.into_iter().collect();
-            ordered.sort_unstable();
-            let mut pos = entry.off as usize;
-            for off in ordered {
-                if typ == 0x2001 {
-                    pos = (pos + 3) & !3;
-                }
-                anyhow::ensure!(off as usize == pos, "noncontiguous map run for 0x{typ:x}");
-                pos = if typ == 0x2001 {
+            // Some ART-accepted DEXes place other mapped data between items
+            // of the same map type. The type's item count and first offset are
+            // dependable, but requiring a gapless run falsely rejects valid
+            // files. Validate each item and ensure all live class/code items
+            // are in bounds and do not overlap; gaps remain permitted.
+            for off in offsets {
+                let end = if typ == 0x2001 {
+                    anyhow::ensure!(off.is_multiple_of(4), "unaligned code_item");
                     code_item_end(bytes, off)?
                 } else {
                     parse_class_data_end(bytes, off)?.1
                 };
+                live_spans.push((off as usize, end, typ));
             }
-            let next = entries
-                .iter()
-                .filter(|other| other.off > entry.off)
-                .map(|other| other.off as usize)
-                .min()
-                .unwrap_or(bytes.len());
-            anyhow::ensure!(pos <= next, "overlapping map run for 0x{typ:x}");
         } else {
             anyhow::ensure!(offsets.is_empty(), "missing live item map for 0x{typ:x}");
         }
+    }
+    live_spans.sort_unstable_by_key(|span| span.0);
+    if let Some(pair) = live_spans.windows(2).find(|pair| pair[0].1 > pair[1].0) {
+        anyhow::bail!(
+            "overlapping live DEX items at {:#x} (map types 0x{:x} and 0x{:x})",
+            pair[1].0,
+            pair[0].2,
+            pair[1].2
+        );
     }
     Ok(())
 }
@@ -2574,35 +2610,46 @@ mod tests {
     }
 
     #[test]
-    fn noncontiguous_class_data_is_not_published_as_repaired() {
+    fn class_data_map_items_may_have_gaps() {
         let dir = tempfile::tempdir().unwrap();
-        let mut dex = vec![0u8; 0xd8];
+        let class_defs_off = 0x70usize;
+        let first_class_data = 0xc0usize;
+        let second_class_data = 0xd0usize;
+        let map_off = 0xe0usize;
+        let mut dex = vec![0u8; map_off];
         dex[..8].copy_from_slice(b"dex\n035\0");
-        put_u32(&mut dex, 0x24, 0x70);
+        put_u32(&mut dex, 0x24, DEX_HEADER_SIZE as u32);
         put_u32(&mut dex, 0x28, 0x1234_5678);
-        put_u32(&mut dex, 0x58, 2);
-        put_u32(&mut dex, 0x5c, 0x70);
         put_u32(&mut dex, 0x60, 2);
-        put_u32(&mut dex, 0x64, 0x80);
-        put_u32(&mut dex, 0x98, 0xc0);
-        put_u32(&mut dex, 0xb8, 0xd0);
-        dex[0xc0..0xc8].copy_from_slice(&[0, 0, 1, 0, 0, 0x80, 8, 0]);
-        dex[0xd0..0xd8].copy_from_slice(&[0, 0, 1, 0, 1, 0x80, 8, 0]);
-        put_u32(&mut dex, HDR_MAP_OFF, 0xd8);
+        put_u32(&mut dex, 0x64, class_defs_off as u32);
+        put_u32(&mut dex, class_defs_off + 24, first_class_data as u32);
+        put_u32(
+            &mut dex,
+            class_defs_off + CLASS_DEF_SIZE + 24,
+            second_class_data as u32,
+        );
+        dex[first_class_data..first_class_data + 4].copy_from_slice(&[0, 0, 0, 0]);
+        dex[second_class_data..second_class_data + 4].copy_from_slice(&[0, 0, 0, 0]);
+        put_u32(&mut dex, HDR_MAP_OFF, map_off as u32);
         dex.extend_from_slice(&2u32.to_le_bytes());
-        for (typ, size, off) in [(0x2000u16, 2u32, 0xc0u32), (0x1000, 1, 0xd8)] {
+        for (typ, size, off) in [
+            (0x2000u16, 2u32, first_class_data as u32),
+            (MAP_TYPE_MAP_LIST, 1, map_off as u32),
+        ] {
             dex.extend_from_slice(&typ.to_le_bytes());
             dex.extend_from_slice(&0u16.to_le_bytes());
             dex.extend_from_slice(&size.to_le_bytes());
             dex.extend_from_slice(&off.to_le_bytes());
         }
-        let size = dex.len() as u32;
-        put_u32(&mut dex, HDR_FILE_SIZE, size);
-        fs::write(dir.path().join("dex_1_70.dex"), &dex).unwrap();
-        let err = repair_directory(dir.path(), None, FixOptions::default()).unwrap_err();
-        assert!(format!("{err:#}").contains("noncontiguous"));
-        assert!(!dir.path().join("repair/dex_1_70.dex").exists());
-        assert_eq!(fs::read(dir.path().join("dex_1_70.dex")).unwrap(), dex);
+        let file_size = dex.len() as u32;
+        put_u32(&mut dex, HDR_FILE_SIZE, file_size);
+        fs::write(dir.path().join("dex_1_100.dex"), &dex).unwrap();
+
+        repair_directory(dir.path(), None, FixOptions::default()).unwrap();
+
+        let repaired = fs::read(dir.path().join("repair/dex_1_100.dex")).unwrap();
+        validate_repaired_dex(&repaired).unwrap();
+        assert_eq!(fs::read(dir.path().join("dex_1_100.dex")).unwrap(), dex);
     }
 
     #[test]
@@ -2650,6 +2697,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn incomplete_record_matching_existing_code_is_ignored_without_failing_repair() {
+        let (mut dex, code_off) = dex_with_intact_code_item(2);
+        let mut records = record("00000000");
+        records[0].capture_complete = Some(false);
+
+        let stats = repair_one_dex(&mut dex, Some(&records), FixOptions::default()).unwrap();
+
+        assert_eq!(stats.append_failed, 0);
+        assert_eq!(stats.appended, 0);
+        assert_eq!(stats.inline_applied, 0);
+        assert_eq!(
+            &dex[code_off as usize + CODE_ITEM_HEADER_SIZE..code_off as usize + 20],
+            &[0; 4]
+        );
+        validate_repaired_dex(&dex).unwrap();
+    }
+    #[test]
+    fn incomplete_record_different_from_disk_is_not_applied() {
+        let (mut dex, code_off) = dex_with_intact_code_item(2);
+        let mut records = record("0e000e00");
+        records[0].capture_complete = Some(false);
+        let before = dex.clone();
+
+        let stats = repair_one_dex(&mut dex, Some(&records), FixOptions::default()).unwrap();
+
+        assert_eq!(stats.append_failed, 1);
+        assert_eq!(stats.appended, 0);
+        assert_eq!(
+            &dex[code_off as usize + CODE_ITEM_HEADER_SIZE..code_off as usize + 20],
+            &before[code_off as usize + CODE_ITEM_HEADER_SIZE..code_off as usize + 20]
+        );
+    }
     #[test]
     fn truncated_capture_is_rejected_even_at_valid_instruction_boundary() {
         let mut dex = dex_with_method(0);
