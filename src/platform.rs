@@ -2,17 +2,40 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::process::Command;
 
+/// Classifies a mapping path as part of the platform's own code base.
+///
+/// Only paths that cannot hold third-party app code qualify. `/apex/*/javalib/`
+/// and `/system/framework/` are where the boot classpath lives — core-oj,
+/// core-libart, framework.jar and the other platform jars are mapped from there
+/// and from nowhere else — so a mapping under them is provably platform code,
+/// not a guess based on which classes a file happens to contain.
+///
+/// Everything else, including `/data/app`, `/data/data` and anonymous mappings,
+/// is left for the caller to decide: dropping an app's real code is worse than
+/// keeping a file that turns out to be uninteresting.
 pub fn is_system_dex_path(path: &str) -> bool {
-    // Conservative filter: drop only paths that exclusively host framework /
-    // boot-class-loader artifacts. Keep /system/app, /system/priv-app and
-    // /data/app paths because users may explicitly dump those system or
-    // 3rd-party apps.
     if path.is_empty() {
         return false;
     }
+    // `/apex/` covers both the platform jars under `javalib/` and the platform
+    // native libraries; neither can hold third-party app code.
     path.starts_with("/apex/")
         || path.starts_with("/system/framework/")
         || path.starts_with("/data/dalvik-cache/")
+}
+
+/// True when a mapping path belongs to the given package's own files.
+///
+/// Used to protect the app's code from any filtering: a path under its install
+/// directory or its data directory is the app's own regardless of which classes
+/// the DEX declares.
+pub fn is_package_owned_path(path: &str, package: &str) -> bool {
+    if path.is_empty() || package.is_empty() {
+        return false;
+    }
+    let in_data = format!("/data/data/{package}/");
+    let in_install = format!("/{package}-");
+    path.starts_with(&in_data) || (path.starts_with("/data/app/") && path.contains(&in_install))
 }
 
 pub fn package_name_from_pid(pid: u32) -> Option<String> {

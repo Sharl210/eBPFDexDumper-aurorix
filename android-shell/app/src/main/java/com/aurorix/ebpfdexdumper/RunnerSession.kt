@@ -22,6 +22,8 @@ data class RunnerEvent(
     val sha256: String?,
     val validation: String?,
     val success: Boolean?,
+    /** Files written so far, as reported by the core. */
+    val files: Long?,
 )
 
 /** Callbacks for one run. All methods are invoked on the reader thread. */
@@ -338,6 +340,7 @@ object RunnerEventParser {
                 sha256 = json.optString("sha256").takeIf { it.isNotEmpty() },
                 validation = json.optString("validation").takeIf { it.isNotEmpty() },
                 success = if (json.has("success")) json.optBoolean("success") else null,
+                files = if (json.has("files")) json.optLong("files") else null,
             )
         }.getOrNull()
     }

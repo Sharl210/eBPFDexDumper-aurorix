@@ -64,6 +64,10 @@
     <string name="files_empty">还没有采集结果。做一次采集，这里就会按应用分组出现。</string>
     <string name="files_by_app">按应用查看</string>
     <string name="files_by_time">按时间查看</string>
+    <string name="files_by_process">按进程查看</string>
+    <string name="files_uids_hint">同一个应用可能有多个进程被采集，各自的文件分开存放。</string>
+    <string name="files_uids_empty">这一次没有采到任何进程。</string>
+    <string name="files_uid_count">%1$d 个文件</string>
     <string name="files_runs_hint">每一次采集单独一组，点进去就是那一次抓到的文件。</string>
     <string name="files_runs_empty">这个应用还没有采集记录。</string>
     <string name="files_runs_hint_short">选一次采集看文件</string>
@@ -84,6 +88,7 @@
     <string name="battery_action">去设置后台运行</string>
     <string name="battery_already_ok">系统已经允许本应用在后台继续运行。</string>
     <string name="overlay_files">%1$d 个文件</string>
+    <string name="overlay_stop">停止采集</string>
     <string name="battery_settings_missing">没有找到电池设置页面，请手动到系统设置里允许本应用后台运行。</string>
 
     <string name="device_title">现在的设备</string>

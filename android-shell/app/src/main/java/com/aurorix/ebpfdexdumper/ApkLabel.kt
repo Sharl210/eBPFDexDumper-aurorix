@@ -22,14 +22,7 @@ import java.util.zip.ZipFile
 object ApkLabel {
 
     /** Reads `versionName` from the APK manifest. */
-    fun version(apkPath: String): String? = runCatching {
-        ZipFile(File(apkPath)).use { zip ->
-            val manifest = zip.entries().asSequence().firstOrNull { it.name == "AndroidManifest.xml" }
-                ?: return null
-            val bytes = zip.getInputStream(manifest).use { it.readBytes() }
-            BinaryXml.parse(bytes)?.versionName
-        }
-    }.getOrNull()
+    fun version(apkPath: String): String? = manifestOf(apkPath)?.versionName
 
     /** Reads the Application class the manifest declares, if any. */
     fun applicationName(apkPath: String): String? = runCatching {
@@ -41,35 +34,74 @@ object ApkLabel {
         manifestOf(apkPath)?.componentFactory?.takeIf { it.isNotBlank() }
     }.getOrNull()
 
-    private fun manifestOf(apkPath: String): BinaryXml.Result? = runCatching {
-        ZipFile(File(apkPath)).use { zip ->
-            val entry = zip.entries().asSequence().firstOrNull { it.name == "AndroidManifest.xml" }
-                ?: return null
-            val bytes = zip.getInputStream(entry).use { it.readBytes() }
-            BinaryXml.parse(bytes)
-        }
-    }.getOrNull()
-
-    fun read(apkPath: String): String? = runCatching {
-        ZipFile(File(apkPath)).use { zip ->
-            val manifest = zip.entries().asSequence().firstOrNull { it.name == "AndroidManifest.xml" }
-                ?: return null
-            val bytes = zip.getInputStream(manifest).use { it.readBytes() }
-            val parsed = BinaryXml.parse(bytes) ?: return null
-            val raw = parsed.applicationLabel ?: return null
-            when {
-                raw.startsWith("@") -> {
-                    // "@0x7f0e0001": resolve through resources.arsc.
-                    val id = raw.removePrefix("@").toLongOrNull(16) ?: return null
-                    val resEntry = zip.entries().asSequence().firstOrNull { it.name == "resources.arsc" }
-                        ?: return null
-                    val arsc = zip.getInputStream(resEntry).use { it.readBytes() }
-                    Arsc.stringForId(arsc, id.toInt())
+    private fun privilegedManifest(apkPath: String): Pair<ByteArray, ByteArray?>? {
+        val tmp = runCatching { File.createTempFile("axon", ".zip") }.getOrNull() ?: return null
+        return try {
+            val finished = runCatching {
+                ProcessBuilder("su", "-c", "cat '$apkPath' > '${tmp.absolutePath}'")
+                    .redirectErrorStream(true)
+                    .start()
+                    .waitFor(20, TimeUnit.SECONDS)
+            }.getOrDefault(false)
+            if (!finished) return null
+            // Parse the local copy directly: going back through readParts would
+            // call this function again and loop forever.
+            runCatching {
+                ZipFile(tmp).use { zip ->
+                    val entry = zip.entries().asSequence()
+                        .firstOrNull { it.name == "AndroidManifest.xml" } ?: return@runCatching null
+                    val manifest = zip.getInputStream(entry).use { it.readBytes() }
+                    val arscEntry = zip.entries().asSequence()
+                        .firstOrNull { it.name == "resources.arsc" }
+                    val arsc = arscEntry?.let { zip.getInputStream(it).use { input -> input.readBytes() } }
+                    manifest to arsc
                 }
-                else -> raw
-            }
+            }.getOrNull()
+        } finally {
+            tmp.delete()
         }
-    }.getOrNull()
+    }
+
+    /** Parses an APK's manifest, trying direct access before the privileged copy. */
+    private fun manifestOf(apkPath: String): BinaryXml.Result? {
+        val direct = runCatching {
+            ZipFile(File(apkPath)).use { zip ->
+                val entry = zip.entries().asSequence().firstOrNull { it.name == "AndroidManifest.xml" }
+                    ?: return null
+                BinaryXml.parse(zip.getInputStream(entry).use { it.readBytes() })
+            }
+        }.getOrNull()
+        if (direct != null) return direct
+        val (manifest, _) = privilegedManifest(apkPath) ?: return null
+        return BinaryXml.parse(manifest)
+    }
+
+    /** Resolves the display label, including `@string/...` references. */
+    fun read(apkPath: String): String? {
+        val (manifest, arsc) = readParts(apkPath) ?: return null
+        val parsed = BinaryXml.parse(manifest) ?: return null
+        val raw = parsed.applicationLabel ?: return null
+        if (!raw.startsWith("@")) return raw
+        val id = raw.removePrefix("@").toLongOrNull(16) ?: return null
+        val arscBytes = arsc ?: return null
+        return Arsc.stringForId(arscBytes, id.toInt())
+    }
+
+    /** Reads manifest and resources bytes, with the privileged fallback. */
+    private fun readParts(apkPath: String): Pair<ByteArray, ByteArray?>? {
+        val direct = runCatching {
+            ZipFile(File(apkPath)).use { zip ->
+                val entry = zip.entries().asSequence().firstOrNull { it.name == "AndroidManifest.xml" }
+                    ?: return null
+                val manifest = zip.getInputStream(entry).use { it.readBytes() }
+                val arscEntry = zip.entries().asSequence().firstOrNull { it.name == "resources.arsc" }
+                val arsc = arscEntry?.let { zip.getInputStream(it).use { input -> input.readBytes() } }
+                manifest to arsc
+            }
+        }.getOrNull()
+        if (direct != null) return direct
+        return privilegedManifest(apkPath)
+    }
 
     /** Minimal binary-XML reader: enough to find the application label. */
     private object BinaryXml {

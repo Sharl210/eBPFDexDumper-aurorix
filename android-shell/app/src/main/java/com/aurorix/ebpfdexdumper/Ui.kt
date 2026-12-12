@@ -52,6 +52,10 @@ object Ui {
 
     fun col(context: Context) = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 
+    fun row(context: Context) = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+    }
+
     fun lp(width: Int, height: Int) = LinearLayout.LayoutParams(width, height)
 
     fun spacer(context: Context, height: Float) =

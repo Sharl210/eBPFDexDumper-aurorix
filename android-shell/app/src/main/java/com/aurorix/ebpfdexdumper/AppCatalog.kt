@@ -106,13 +106,45 @@ object AppCatalog {
      * list, so the picker never silently shows nothing.
      */
     private fun profiles(context: Context): List<UserHandle> {
+        // `getUserProfiles()` only returns profiles this process is allowed to
+        // see, which excludes a cloning profile like ColorOS's `MultiApp` user —
+        // exactly the case a cloned app needs. The full user list is readable
+        // through UserManager regardless, and every non-owner profile is then
+        // enumerated with a privileged `pm` call.
         val manager = context.getSystemService(UserManager::class.java)
-        val visible = runCatching { manager?.userProfiles }.getOrNull().orEmpty()
-        if (visible.isEmpty()) {
+        val users = runCatching { manager?.userProfiles }.getOrNull().orEmpty().toMutableList()
+        // Add every user id the privileged shell reports, which includes cloning
+        // profiles that `getUserProfiles()` hides.
+        for (id in rootUserIds()) {
+            val existing = users.any { userIdOf(it) == id }
+            if (!existing) {
+                users += userIdToHandle(id)
+            }
+        }
+        if (users.isEmpty()) {
             @Suppress("DEPRECATION")
             return listOf(Process.myUserHandle())
         }
-        return visible.sortedBy { it.hashCode() }
+        return users.distinctBy { userIdOf(it) }.sortedBy { userIdOf(it) }
+    }
+
+    /** Reads the Android user list through the privileged shell. */
+    private fun rootUserIds(): List<Int> = runCatching {
+        val process = ProcessBuilder("su", "-c", "cmd user list").redirectErrorStream(true).start()
+        val text = process.inputStream.bufferedReader().use { it.readText() }
+        process.waitFor(5, TimeUnit.SECONDS)
+        Regex("\\bUserInfo\\{(\\d+):([^:]*):[^}]*\\}").findAll(text)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .toList()
+    }.getOrDefault(emptyList())
+
+    /** Builds a UserHandle for a numeric user id through the hidden API. */
+    private fun userIdToHandle(id: Int): UserHandle = runCatching {
+        val method = UserHandle::class.java.getMethod("of", Int::class.javaPrimitiveType)
+        method.invoke(null, id) as UserHandle
+    }.getOrElse {
+        @Suppress("DEPRECATION")
+        Process.myUserHandle()
     }
 
     /**

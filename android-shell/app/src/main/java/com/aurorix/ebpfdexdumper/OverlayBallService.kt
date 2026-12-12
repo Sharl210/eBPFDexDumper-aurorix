@@ -52,7 +52,6 @@ class OverlayBallService : Service() {
     private var lp: WindowManager.LayoutParams? = null
 
     private var expanded = false
-    private var collapsedAway = false
 
     private var screenW = 0
     private var screenH = 0
@@ -88,11 +87,6 @@ class OverlayBallService : Service() {
             ACTION_HIDE -> hide()
         }
         return START_STICKY
-    }
-
-    private val autoHide = Runnable {
-        if (root == null || expanded) return@Runnable
-        collapseAway()
     }
 
     // ---- ball / panel construction -----------------------------------------
@@ -134,7 +128,6 @@ class OverlayBallService : Service() {
         root = frame
         runCatching { windowManager.addView(frame, layout) }
         applyState()
-        scheduleHide()
     }
 
     private fun buildBall() {
@@ -160,21 +153,40 @@ class OverlayBallService : Service() {
 
     private fun buildPanel() {
         val context = this
-        tvTitle = Ui.text(context, "准备中", 13f, Ui.INK, true).apply { isSingleLine = true }
-        tvProgress = Ui.text(context, "0 个文件", 20f, Ui.ACCENT, true)
+        tvTitle = Ui.text(context, getString(R.string.running), 13f, Ui.INK, true).apply {
+            isSingleLine = true
+        }
+        tvProgress = Ui.text(context, "—", 20f, Ui.ACCENT, true)
         tvSub = Ui.text(context, "—", 11f, Ui.MUTED, false).apply { isSingleLine = true }
         barFill = View(context).apply { setBackgroundColor(Ui.ACCENT) }
         barTrack = Ui.col(context).apply {
             setBackgroundColor(0xFFF3E4D8.toInt())
             addView(barFill, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT))
         }
-        val stop = Ui.text(context, getString(R.string.stop), 13f, 0xFFFFFFFF.toInt(), true).apply {
+
+        // The close cross collapses the panel back to the ball; it never stops
+        // the run, so a mis-tap cannot cancel a capture.
+        val close = Ui.text(context, "✕", 15f, Ui.MUTED, true).apply {
+            gravity = Gravity.CENTER
+            val pad = Ui.dp(context, 6f)
+            setPadding(pad, pad, pad, pad)
+            setOnClickListener { collapse() }
+        }
+        val header = Ui.row(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(tvTitle, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(close)
+        }
+
+        // Stop is an explicit action: it ends the run, which is different from
+        // hiding the overlay.
+        val stop = Ui.text(context, getString(R.string.overlay_stop), 13f, 0xFFFFFFFF.toInt(), true).apply {
             gravity = Gravity.CENTER
             setPadding(0, Ui.dp(context, 9f), 0, Ui.dp(context, 9f))
             background = Ui.round(Ui.ACCENT, 16f, context)
             setOnClickListener {
-                CaptureService.stop(this@OverlayBallService)
-                hide()
+                val intent = Intent(ACTION_REQUEST_STOP).setPackage(packageName)
+                sendBroadcast(intent)
             }
         }
 
@@ -183,10 +195,10 @@ class OverlayBallService : Service() {
             setPadding(pad, pad, pad, pad)
             background = Ui.roundStroke(Ui.SHEET, 18f, Ui.LINE, 1f, context)
             elevation = Ui.dp(context, 10f).toFloat()
-            addView(tvTitle)
-            addView(tvProgress, Ui.lp(-2, -2).apply { topMargin = Ui.dp(context, 6f) })
-            addView(barTrack, Ui.lp(-1, Ui.dp(context, 5f)).apply { topMargin = Ui.dp(context, 8f) })
-            addView(tvSub, Ui.lp(-2, -2).apply { topMargin = Ui.dp(context, 8f) })
+            addView(header, LinearLayout.LayoutParams(-1, -2))
+            addView(tvProgress, LinearLayout.LayoutParams(-2, -2).apply { topMargin = Ui.dp(context, 6f) })
+            addView(barTrack, LinearLayout.LayoutParams(-1, Ui.dp(context, 5f)).apply { topMargin = Ui.dp(context, 8f) })
+            addView(tvSub, LinearLayout.LayoutParams(-2, -2).apply { topMargin = Ui.dp(context, 8f) })
             addView(stop, LinearLayout.LayoutParams(-1, -2).apply { topMargin = Ui.dp(context, 10f) })
             setOnClickListener { /* taps inside the panel must not collapse it */ }
             setOnTouchListener(DragTouch(onPanel = true))
@@ -218,7 +230,6 @@ class OverlayBallService : Service() {
                     moved = false
                     longFired = false
                     if (!onPanel) ui.postDelayed(longPress, 500)
-                    ui.removeCallbacks(autoHide)
                     root?.alpha = 1f
                     return true
                 }
@@ -245,7 +256,6 @@ class OverlayBallService : Service() {
                     } else if (!onPanel) {
                         expand()
                     }
-                    scheduleHide()
                     return true
                 }
             }
@@ -273,7 +283,6 @@ class OverlayBallService : Service() {
         val centerX = layout.x + width / 2
         val target = if (centerX < screenW / 2) 0 else screenW - width
         animateX(layout.x, target)
-        collapsedAway = false
         root?.alpha = 1f
     }
 
@@ -299,7 +308,6 @@ class OverlayBallService : Service() {
         val panelView = panel ?: return
         val ballView = ball ?: return
         expanded = true
-        collapsedAway = false
         frame.alpha = 1f
         ballView.visibility = View.GONE
         panelView.visibility = View.VISIBLE
@@ -331,8 +339,6 @@ class OverlayBallService : Service() {
         val panelView = panel ?: return
         val ballView = ball ?: return
         expanded = false
-        collapsedAway = false
-        ui.removeCallbacks(autoHide)
         panelView.visibility = View.GONE
         ballView.visibility = View.VISIBLE
         root?.alpha = 1f
@@ -343,27 +349,6 @@ class OverlayBallService : Service() {
         layout.x = if (leftSide) Ui.dp(this, 6f) else screenW - ballSize - Ui.dp(this, 6f)
         layout.y = maxOf(Ui.dp(this, 40f), minOf(layout.y, screenH - ballSize - Ui.dp(this, 40f)))
         safeUpdate()
-        scheduleHide()
-    }
-
-    /** Slides to the edge so only a third of the ball shows, at lower opacity. */
-    private fun collapseAway() {
-        val layout = lp ?: return
-        if (root == null || expanded) return
-        collapsedAway = true
-        val leftSide = layout.x + ballSize / 2 < screenW / 2
-        val target = if (leftSide) -ballSize + ballSize / PEEK_DIV else screenW - ballSize / PEEK_DIV
-        animateX(layout.x, target)
-        ValueAnimator.ofFloat(1f, HIDDEN_ALPHA).apply {
-            duration = 220
-            addUpdateListener { root?.alpha = it.animatedValue as Float }
-            start()
-        }
-    }
-
-    private fun scheduleHide() {
-        ui.removeCallbacks(autoHide)
-        if (!expanded) ui.postDelayed(autoHide, HIDE_DELAY.toLong())
     }
 
     // ---- state --------------------------------------------------------------
@@ -383,7 +368,6 @@ class OverlayBallService : Service() {
     }
 
     private fun hide() {
-        ui.removeCallbacks(autoHide)
         root?.let { runCatching { windowManager.removeView(it) } }
         root = null
         ball = null
@@ -399,10 +383,7 @@ class OverlayBallService : Service() {
     }
 
     companion object {
-        private const val HIDE_DELAY = 3000
-        private const val HIDDEN_ALPHA = 0.35f
-        private const val PEEK_DIV = 3
-
+        const val ACTION_REQUEST_STOP = "com.aurorix.ebpfdexdumper.OVERLAY_REQUEST_STOP"
         private const val ACTION_SHOW = "com.aurorix.ebpfdexdumper.OVERLAY_SHOW"
         private const val ACTION_UPDATE = "com.aurorix.ebpfdexdumper.OVERLAY_UPDATE"
         private const val ACTION_HIDE = "com.aurorix.ebpfdexdumper.OVERLAY_HIDE"

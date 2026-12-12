@@ -777,6 +777,15 @@ mod imp {
         /// Native buffer event rate limiter: (count, reset_time)
         native_buffer_budget: std::sync::Mutex<(u32, std::time::Instant)>,
         captures_sealed: std::sync::Mutex<bool>,
+        /// Monotonic count of files written, plus the moment the count last
+        /// changed. Used to decide that a run has finished producing output.
+        produced: std::sync::atomic::AtomicU64,
+        last_output_at: std::sync::Mutex<std::time::Instant>,
+        /// Component factories whose constructor was observed running.
+        factories: RwLock<Vec<crate::application::LiveComponentFactory>>,
+        /// Distinct DEX addresses ART registered, used to state how much of the
+        /// runtime was actually observed when reporting the Application.
+        registered_dexes: RwLock<HashSet<(u32, u64)>>,
         /// Application subclasses whose constructor was actually observed.
         live_applications: RwLock<Vec<crate::application::LiveApplication>>,
         /// Application subclasses already recorded, so repeats are not appended.
@@ -919,44 +928,45 @@ mod imp {
                 jni_methods: RwLock::new(Vec::new()),
                 native_buffer_budget: std::sync::Mutex::new((200, std::time::Instant::now())),
                 captures_sealed: std::sync::Mutex::new(false),
+                produced: std::sync::atomic::AtomicU64::new(0),
+                last_output_at: std::sync::Mutex::new(std::time::Instant::now()),
+                factories: RwLock::new(Vec::new()),
+                registered_dexes: RwLock::new(HashSet::new()),
                 live_applications: RwLock::new(Vec::new()),
                 live_seen: RwLock::new(HashSet::new()),
             }
         }
 
-        /// Decides whether a captured DEX belongs to the app being dumped.
+        /// Decides whether a captured DEX should be left out of the result.
         ///
-        /// Mapping location is not a reliable signal: vendors ship framework and
-        /// extension DEX files from paths that look like ordinary app storage, so
-        /// a path check both misses those and can drop real app code. The property
-        /// that actually holds is ownership — a DEX that belongs to this app
-        /// declares at least one class in the app's own package. A DEX holding only
-        /// `android.*`, `java.*` or third-party library classes came from the
-        /// framework or from a shared library and is not part of the app's own code.
+        /// The decision uses mapping origin only, never the file's contents: a
+        /// shell can place real code under any package name it likes, so "this
+        /// DEX declares no class of the target" would delete genuine app code.
+        /// Two facts are provable from `/proc/<pid>/maps`:
         ///
-        /// Returns `Some(reason)` when the file should be kept out of the result.
-        fn dex_ownership(&self, bytes: &[u8]) -> Option<String> {
-            let package = self.target_package.as_deref()?;
-            let parser = match DexParser::new(bytes) {
-                Ok(parser) => parser,
-                // A file that cannot be parsed is left alone: dropping it here
-                // would hide a real capture from the user.
-                Err(_) => return None,
-            };
-            let prefix = format!("L{};", package.replace('.', "/"));
-            let own_prefix = format!("L{}/", package.replace('.', "/"));
-            let hierarchy = parser.class_hierarchy();
-            if hierarchy.is_empty() {
-                return None;
+        /// - a mapping under the platform's boot-classpath directories is
+        ///   platform code and nothing else lives there;
+        /// - a mapping under the target's own install or data directory is the
+        ///   target's code and must never be dropped.
+        ///
+        /// Anything else — anonymous mappings, another app's files, shared
+        /// libraries — is kept. Missing an uninteresting file costs nothing;
+        /// deleting the app's real code cannot be undone.
+        fn dex_exclusion(&self, pid: u32, addr: u64) -> Option<String> {
+            let mut cache = self.maps_cache.write().unwrap();
+            let maps = cache.entry(pid).or_default();
+            maps.refresh(pid);
+
+            let path = maps.lookup(addr).unwrap_or("").to_owned();
+            if let Some(package) = self.target_package.as_deref() {
+                if crate::platform::is_package_owned_path(&path, package) {
+                    return None;
+                }
             }
-            let owns_class = hierarchy.iter().any(|(descriptor, _)| {
-                *descriptor == prefix || descriptor.starts_with(&own_prefix)
-            });
-            if owns_class {
-                None
-            } else {
-                Some(format!("no class declared by {package}"))
+            if !path.is_empty() && crate::platform::is_system_dex_path(&path) {
+                return Some(format!("platform boot classpath: {path}"));
             }
+            None
         }
 
         fn should_skip_system(&self, pid: u32, addr: u64, size: u32) -> Option<String> {
@@ -976,6 +986,11 @@ mod imp {
                 return;
             };
             self.observe_dex(evt.pid, evt.begin, evt.size);
+            // A DEX becomes visible here the moment ART registers it, which is
+            // before any of its classes run. Reading its class table now finds
+            // the Application subclass even when the constructor itself is AOT
+            // compiled and therefore never reaches the interpreter probe.
+            self.scan_application_classes(evt.pid, evt.begin, evt.size);
         }
 
         fn handle_dex_chunk(&self, data: &[u8]) {
@@ -1076,6 +1091,10 @@ mod imp {
             };
 
             self.observe_dex(hdr.pid, hdr.begin, hdr.size);
+            // Application detection runs before the ambiguous-DEX guard on
+            // purpose: whether a DEX is ambiguous only affects which files get
+            // saved, never whether the live Application can be identified.
+            self.record_live_application(hdr.pid, hdr.begin, hdr.size, hdr.method_index);
             if self
                 .ambiguous_dex
                 .read()
@@ -1085,7 +1104,6 @@ mod imp {
                 return;
             }
             let method_name = self.method_name(hdr.pid, hdr.begin, hdr.method_index);
-            self.record_live_application(hdr.pid, hdr.begin, &method_name);
 
             if self.trace {
                 if hdr.codeitem_size > 0 {
@@ -1459,6 +1477,7 @@ mod imp {
             let file_name = dir.join(format!("elf_pid{pid}_{base:x}_{size:x}.so"));
             match fs::write(&file_name, &bytes) {
                 Ok(()) => {
+                    self.note_output();
                     println!(
                         "[+] native ELF candidate saved: {} (base=0x{base:x}, size=0x{size:x})",
                         file_name.display()
@@ -1527,19 +1546,21 @@ mod imp {
             // mapped from. This runs after the path filter because it needs the
             // parsed class table, and it is what keeps framework DEX files out of
             // the result on devices whose framework maps look like app storage.
-            if let Some(reason) = self.dex_ownership(&bytes) {
-                if self.trace {
-                    eprintln!("[~] skip foreign dex 0x{begin:x} ({reason})");
+            if let Some(pid) = pid {
+                if let Some(reason) = self.dex_exclusion(pid, begin) {
+                    if self.trace {
+                        eprintln!("[~] skip platform dex 0x{begin:x} ({reason})");
+                    }
+                    super::emit_jsonl_event(
+                        "warning",
+                        serde_json::json!({
+                            "kind": "dex-platform",
+                            "reason": reason,
+                            "bytes": size,
+                        }),
+                    );
+                    return;
                 }
-                super::emit_jsonl_event(
-                    "warning",
-                    serde_json::json!({
-                        "kind": "dex-foreign",
-                        "message": format!("跳过不属于目标应用的 DEX：{reason}"),
-                        "bytes": size,
-                    }),
-                );
-                return;
             }
             // Validate before taking any lock so parsing a large dex can't
             // block the other event handlers.
@@ -1579,6 +1600,7 @@ mod imp {
             let sha256 = super::sha256_hex(&bytes);
             match fs::write(&file_name, &bytes) {
                 Ok(()) => {
+                    self.note_output();
                     self.pending_dex.write().unwrap().remove(&key);
                     self.method_sig_cache
                         .write()
@@ -1676,48 +1698,161 @@ mod imp {
             );
         }
 
+        /// Records that one more file reached the output directory.
+        fn note_output(&self) {
+            self.produced
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut slot) = self.last_output_at.lock() {
+                *slot = std::time::Instant::now();
+            }
+        }
+
+        /// How many files this run has written so far.
+        fn produced_count(&self) -> u64 {
+            self.produced.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// Seconds since the last file was written.
+        fn seconds_since_output(&self) -> u64 {
+            self.last_output_at
+                .lock()
+                .map(|slot| slot.elapsed().as_secs())
+                .unwrap_or(0)
+        }
+
         /// Snapshot of Application subclasses seen being constructed.
         fn live_applications_snapshot(&self) -> Vec<crate::application::LiveApplication> {
             self.live_applications.read().unwrap().clone()
         }
 
-        /// Records an Application subclass when its constructor actually runs.
-        ///
-        /// This is the runtime half of the answer: the framework instantiates one
-        /// Application per process, and only observing that construction proves
-        /// which class is live. Repeats are filtered by class name so a re-launch
-        /// does not duplicate the entry.
-        fn record_live_application(&self, pid: u32, begin: u64, method: &str) {
-            let Some((_, rest)) = method.split_once(' ') else {
-                return;
-            };
-            let Some(class_name) = rest.split(".<init>").next() else {
-                return;
-            };
-            if class_name.is_empty() {
-                return;
-            }
-            let descriptor = crate::application::class_to_descriptor(class_name);
-            // The chain comes from the DEX that declared the method, which is the
-            // only place a partially captured app still has its class table.
-            let hierarchy: std::collections::BTreeMap<String, String> = self
-                .dex_cache
+        /// Snapshot of component factories seen being constructed.
+        fn factories_snapshot(&self) -> Vec<crate::application::LiveComponentFactory> {
+            self.factories.read().unwrap().clone()
+        }
+
+        /// Number of distinct DEX files ART registered in the target process.
+        fn registered_dex_count(&self) -> u64 {
+            self.registered_dexes
                 .read()
-                .unwrap()
-                .get(&(pid, begin))
-                .and_then(|dex| DexParser::new(dex).ok())
-                .map(|parser| parser.class_hierarchy().into_iter().collect())
-                .unwrap_or_default();
-            let chain = crate::application::chain_for(&descriptor, &hierarchy);
-            if !crate::application::is_application_constructor(&descriptor, "<init>", &chain) {
+                .map(|set| set.len() as u64)
+                .unwrap_or(0)
+        }
+
+        /// Finds Application subclasses in a DEX the target has just registered.
+        ///
+        /// This is runtime information: it reads the DEX from the live process
+        /// and reports what ART is about to load, not what an APK contains on
+        /// disk. A subclass found here is one the framework can instantiate; the
+        /// constructor observation below confirms which one it actually did.
+        fn scan_application_classes(&self, pid: u32, begin: u64, size: u32) {
+            self.registered_dexes.write().unwrap().insert((pid, begin));
+            let bytes = match self.dex_cache.read().unwrap().get(&(pid, begin)) {
+                Some(bytes) => bytes.clone(),
+                None => match read_remote_mem(pid, begin, size) {
+                    Ok(bytes) if bytes.len() == size as usize => bytes,
+                    _ => return,
+                },
+            };
+            let Ok(parser) = DexParser::new(&bytes) else {
                 return;
-            }
-            {
-                let mut seen = self.live_seen.write().unwrap();
-                if !seen.insert(class_name.to_owned()) {
-                    return;
+            };
+            let hierarchy: std::collections::BTreeMap<String, String> =
+                parser.class_hierarchy().into_iter().collect();
+            for (descriptor, _) in hierarchy.iter() {
+                let chain = crate::application::chain_for(descriptor, &hierarchy);
+                if chain.is_empty()
+                    || chain.last().map(String::as_str) != Some("android.app.Application")
+                {
+                    continue;
+                }
+                let class_name = crate::application::descriptor_to_class(descriptor);
+                {
+                    let mut seen = self.live_seen.write().unwrap();
+                    if !seen.insert(format!("declared:{class_name}")) {
+                        continue;
+                    }
+                }
+                if self.trace {
+                    println!("[app] {class_name} registered in dex 0x{begin:x}");
+                }
+                // Kept in the same table as the constructed classes so the
+                // report shows one ordered list: a class registered by ART and a
+                // class whose constructor ran are two observations of the same
+                // candidate, not two candidates.
+                let mut list = self.live_applications.write().unwrap();
+                if !list.iter().any(|row| row.class_name == class_name) {
+                    let order = list.len() as u64 + 1;
+                    list.push(crate::application::LiveApplication {
+                        order,
+                        class_name: class_name.clone(),
+                        chain,
+                        wraps_application: false,
+                        lifecycle: Vec::new(),
+                    });
                 }
             }
+        }
+
+        /// Records an Application subclass when its constructor actually runs.
+        ///
+        /// Reads the method table directly instead of parsing a rendered name:
+        /// `get_method_info` already returns the declaring class and the method
+        /// name, so there is no string round trip to get wrong.
+        fn record_live_application(&self, pid: u32, begin: u64, size: u32, method_idx: u32) {
+            // The cached copy only exists after a DEX has been saved, and the
+            // Application constructor runs before that in a cold start. Reading
+            // the file straight out of the target process covers that window, so
+            // identification does not depend on which event arrived first.
+            let cached = self.dex_cache.read().unwrap().get(&(pid, begin)).cloned();
+            let bytes = match cached {
+                Some(bytes) => bytes,
+                None => match read_remote_mem(pid, begin, size) {
+                    Ok(bytes) if bytes.len() == size as usize => bytes,
+                    _ => return,
+                },
+            };
+            let Ok(parser) = DexParser::new(&bytes) else {
+                return;
+            };
+            let Ok(info) = parser.get_method_info(method_idx) else {
+                return;
+            };
+            let hierarchy: std::collections::BTreeMap<String, String> =
+                parser.class_hierarchy().into_iter().collect();
+            // Framework lifecycle calls are the proof of which instance is live:
+            // the class whose constructor ran is only a candidate, while a class
+            // that received `attachBaseContext` is the object the framework
+            // attached and the app actually uses.
+            let is_lifecycle = matches!(
+                info.method_name.as_str(),
+                "attachBaseContext" | "onCreate" | "onConfigurationChanged" | "onLowMemory"
+            );
+            if info.method_name != "<init>" && !is_lifecycle {
+                return;
+            }
+            // A component factory is installed by subclassing the framework's
+            // factory; its constructor running is the runtime proof that this
+            // class is the one intercepting component creation.
+            let is_factory = crate::application::inherits(
+                &info.class_name,
+                "Landroid/app/AppComponentFactory;",
+                &hierarchy,
+            );
+            if is_factory {
+                let name = crate::application::descriptor_to_class(&info.class_name);
+                let mut list = self.factories.write().unwrap();
+                if !list.iter().any(|f| f.class_name == name) {
+                    list.push(crate::application::LiveComponentFactory { class_name: name });
+                }
+            }
+            let descriptor = info.class_name.clone();
+            let chain = crate::application::chain_for(&descriptor, &hierarchy);
+            if chain.is_empty()
+                || chain.last().map(String::as_str) != Some("android.app.Application")
+            {
+                return;
+            }
+            let class_name = chain.first().cloned().unwrap_or_else(|| descriptor.clone());
             let wraps = chain
                 .iter()
                 .filter(|link| {
@@ -1725,14 +1860,28 @@ mod imp {
                 })
                 .count()
                 > 0;
-            self.live_applications
-                .write()
-                .unwrap()
-                .push(crate::application::LiveApplication {
-                    class_name: class_name.to_owned(),
-                    chain,
-                    wraps_application: wraps,
-                });
+
+            let mut list = self.live_applications.write().unwrap();
+            if let Some(existing) = list.iter_mut().find(|row| row.class_name == class_name) {
+                // Same class seen again: record the lifecycle call if it is new
+                // rather than adding a duplicate row.
+                if is_lifecycle && !existing.lifecycle.iter().any(|m| m == &info.method_name) {
+                    existing.lifecycle.push(info.method_name.clone());
+                }
+                return;
+            }
+            let order = list.len() as u64 + 1;
+            list.push(crate::application::LiveApplication {
+                order,
+                class_name,
+                chain,
+                wraps_application: wraps,
+                lifecycle: if is_lifecycle {
+                    vec![info.method_name.clone()]
+                } else {
+                    Vec::new()
+                },
+            });
         }
 
         fn method_name(&self, pid: u32, begin: u64, method_idx: u32) -> String {
@@ -2348,6 +2497,9 @@ mod imp {
         );
         // Tracks consecutive ticks with no target process, so a restart or a
         // short-lived helper process does not end the run immediately.
+        let run_started = std::time::Instant::now();
+        let mut last_reported_count = 0u64;
+        let mut last_report = std::time::Instant::now();
         let mut idle_ticks: u32 = 0;
         while shutdown::keep_running() {
             drain_ring(&mut events, |data| state.handle_dex_event(data));
@@ -2362,6 +2514,19 @@ mod imp {
             });
             drain_ring(&mut jni_events, |data| state.handle_jni_event(data));
 
+            // Publish the file count so the host can show real progress instead
+            // of an invented percentage. Rate-limited: one event per second is
+            // plenty for a human reading a panel.
+            let now_count = state.produced_count();
+            if now_count != last_reported_count && last_report.elapsed() >= Duration::from_secs(1) {
+                last_reported_count = now_count;
+                last_report = std::time::Instant::now();
+                super::emit_jsonl_event(
+                    "progress",
+                    serde_json::json!({"stage": "capturing", "files": now_count}),
+                );
+            }
+
             // Clean up stale pending_dex entries (30s timeout)
             {
                 use std::time::Duration;
@@ -2373,9 +2538,32 @@ mod imp {
                     println!("[pending-dex] cleaned up {} stale entries", removed);
                 }
             }
-            // Stop on its own once the target is gone: a finished dump should
-            // not require the user to guess when to press stop. A short grace
-            // window absorbs restarts and multi-process apps.
+            // Finish when the app stops producing. Waiting for the target to
+            // exit never fires for an app that stays open — which is the normal
+            // case — so completion is defined by output going quiet: once files
+            // have been produced and nothing new arrived for a while, the dump
+            // is done.
+            if config.auto_stop {
+                let produced = state.produced_count();
+                let runtime = run_started.elapsed().as_secs();
+                let quiet = state.seconds_since_output();
+                if produced > 0 && runtime >= MIN_RUN_SECS && quiet >= IDLE_COMPLETE_SECS {
+                    println!(
+                        "[+] 已经 {quiet} 秒没有新的产物（共 {produced} 个文件），采集完成，正在收尾…"
+                    );
+                    super::emit_jsonl_event(
+                        "progress",
+                        serde_json::json!({
+                            "stage": "draining",
+                            "message": format!("no new output for {quiet}s; finishing"),
+                            "files": produced,
+                        }),
+                    );
+                    break;
+                }
+            }
+            // Separate condition: the target process disappearing is also a
+            // completion signal, kept for short-lived targets.
             if config.auto_stop {
                 match target_still_running(config.pid.or(probe_scope_pid().map(|p| p as u32))) {
                     true => idle_ticks = 0,
@@ -2466,6 +2654,8 @@ mod imp {
             &config.out,
             config.package_name.as_deref(),
             state.live_applications_snapshot(),
+            state.factories_snapshot(),
+            state.registered_dex_count(),
         );
         super::emit_jsonl_event(
             "progress",
@@ -3268,8 +3458,15 @@ mod imp {
         dir: &std::path::Path,
         package: Option<&str>,
         live: Vec<crate::application::LiveApplication>,
+        factories: Vec<crate::application::LiveComponentFactory>,
+        dexes_seen: u64,
     ) {
-        let report = crate::application::render_report(&live, package.unwrap_or("(unknown)"));
+        let report = crate::application::render_report(
+            &live,
+            &factories,
+            package.unwrap_or("(unknown)"),
+            dexes_seen,
+        );
         let path = dir.join("real_application.txt");
         if let Err(error) = std::fs::write(&path, report) {
             eprintln!("[!] 无法写入 {}: {error}", path.display());
@@ -3291,6 +3488,15 @@ mod imp {
 
     /// Ticks the target may stay absent before the run ends by itself (about 6 s).
     const AUTO_STOP_GRACE_TICKS: u32 = 12;
+
+    /// A run that has produced nothing for this long is considered finished.
+    /// Chosen above the slowest observed gap between DEX publications during a
+    /// cold start, so ordinary startup pauses do not end a run early.
+    const IDLE_COMPLETE_SECS: u64 = 45;
+
+    /// Never finish before this many seconds, so a target that produces one file
+    /// and pauses during startup is not cut off.
+    const MIN_RUN_SECS: u64 = 20;
 
     /// Reports whether the captured target is still alive.
     ///

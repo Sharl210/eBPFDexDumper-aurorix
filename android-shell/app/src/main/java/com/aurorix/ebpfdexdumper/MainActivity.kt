@@ -142,6 +142,7 @@ class MainActivity : AppCompatActivity() {
         // Permissions the run actually depends on. Each is requested with the
         // reason shown inline, not as an unexplained system dialog.
         requestRuntimePermissions()
+        registerOverlayStopReceiver()
 
         Thread {
             val result = runCatching { RunnerSession.materialize(this) }
@@ -462,11 +463,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyEvent(event: RunnerEvent) {
+        // The core reports the file count it has actually written; the panel
+        // shows that number and derives the bar from it instead of inventing a
+        // percentage.
+        event.files?.let { count ->
+            artifactsFound = count.toInt()
+            progressPercent = minOf(95, 10 + artifactsFound.coerceAtMost(17) * 5)
+        }
         if (event.event == "artifact") {
-            artifactsFound += 1
-            // The total is unknown up front, so the bar advances per artifact
-            // and stops short of full until the run reports it finished.
-            progressPercent = minOf(95, 10 + artifactsFound * 5)
+            if (event.files == null) artifactsFound += 1
+            progressPercent = minOf(95, 10 + artifactsFound.coerceAtMost(17) * 5)
         }
         // Stage names come from the core; map them to what the user needs to see
         // so the panel never shows a raw identifier like "draining".
@@ -512,6 +518,37 @@ class MainActivity : AppCompatActivity() {
             main.removeCallbacks(logFlush)
             main.postDelayed(logFlush, 200)
         }
+    }
+
+    /**
+     * Listens for the floating panel's stop action.
+     *
+     * The panel lives in another service, so its stop button cannot touch the
+     * session directly. It broadcasts instead, and the stop happens here where
+     * the run actually lives — the same path the on-screen button uses, ending
+     * the capture and returning to the app rather than only hiding the overlay.
+     */
+    private fun registerOverlayStopReceiver() {
+        val filter = android.content.IntentFilter(OverlayBallService.ACTION_REQUEST_STOP)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(overlayStopReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(overlayStopReceiver, filter)
+        }
+    }
+
+    private val overlayStopReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (running) stopRun()
+            OverlayBallService.stop(this@MainActivity)
+            bringSelfToFront()
+        }
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(overlayStopReceiver) }
+        super.onDestroy()
     }
 
     private fun stopRun() {
@@ -567,11 +604,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
         if (running) {
             runCatching { session.destroy() }
             CaptureService.stop(this)
             OverlayBallService.stop(this)
         }
+        super.onDestroy()
     }
 }

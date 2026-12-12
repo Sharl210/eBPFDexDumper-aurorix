@@ -21,14 +21,19 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Browses captured results in three levels:
+ * Browses captured results.
  *
- * 1. applications that have at least one capture,
- * 2. capture timestamps for the chosen application,
- * 3. the files of one capture, openable through the system's share/open dialog.
+ * The on-disk layout produced by a run is
  *
- * Each level is a plain list; the toolbar title and the back button carry the
- * current position so the structure never needs extra explanation.
+ * ```
+ * <root>/<package>/<yyyy-MM-dd_HH-mm-ss>/<uid_xxxxx>/<files>
+ * ```
+ *
+ * so the browser walks exactly those levels: applications, then runs, then the
+ * per-UID folder (a run can cover several processes of one app), then files.
+ * Walking the real structure is what keeps the screen honest — a level that
+ * finds nothing shows nothing rather than pretending the tree is flatter than
+ * it is.
  */
 class FilesActivity : AppCompatActivity() {
 
@@ -40,8 +45,9 @@ class FilesActivity : AppCompatActivity() {
     private var level = Level.APPS
     private var currentPackage: String? = null
     private var currentRun: File? = null
+    private var currentUidDir: File? = null
 
-    private enum class Level { APPS, RUNS, FILES }
+    private enum class Level { APPS, RUNS, UIDS, FILES }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,74 +63,84 @@ class FilesActivity : AppCompatActivity() {
         val rootPath = intent.getStringExtra(EXTRA_ROOT)
         root = if (rootPath != null) File(rootPath) else OutputLayout.defaultRoot(this)
         currentPackage = intent.getStringExtra(EXTRA_PACKAGE)
+        if (currentPackage != null) level = Level.RUNS
 
         list = findViewById(R.id.fileList)
         empty = findViewById(R.id.filesEmpty)
         summary = findViewById(R.id.filesSummary)
 
         list.setOnItemClickListener { _, _, position, _ ->
+            val items = currentItems()
             when (level) {
-                Level.APPS -> enterPackage(position)
-                Level.RUNS -> enterRun(position)
-                Level.FILES -> openFile(position)
+                Level.APPS -> {
+                    currentPackage = items.getOrNull(position)?.name ?: return@setOnItemClickListener
+                    level = Level.RUNS
+                    render()
+                }
+                Level.RUNS -> {
+                    currentRun = items.getOrNull(position) ?: return@setOnItemClickListener
+                    enterRun()
+                }
+                Level.UIDS -> {
+                    currentUidDir = items.getOrNull(position) ?: return@setOnItemClickListener
+                    level = Level.FILES
+                    render()
+                }
+                Level.FILES -> openFile(items.getOrNull(position) ?: return@setOnItemClickListener)
             }
         }
 
-        // Jumping straight into a package keeps the entry point from the run screen.
-        if (currentPackage != null) {
-            level = Level.RUNS
+        render()
+    }
+
+    /**
+     * Enters a run. When the run holds a single UID folder, that level is
+     * skipped: making the user tap through a folder that has exactly one child
+     * adds a step and nothing else.
+     */
+    private fun enterRun() {
+        val children = currentRun?.listChildrenDirs().orEmpty()
+        currentUidDir = when (children.size) {
+            1 -> children.first()
+            else -> null
         }
+        level = if (children.size == 1) Level.FILES else Level.UIDS
         render()
     }
 
-    private fun packages(): List<File> =
-        root.listFiles()
-            ?.filter { it.isDirectory }
-            ?.sortedByDescending { it.lastModified() }
-            ?: emptyList()
+    private fun runDirs(): List<File> = currentPackage?.let { pkg ->
+        File(root, pkg).listChildrenDirs()
+    }.orEmpty()
 
-    private fun runs(): List<File> {
-        val dir = root.resolve(currentPackage ?: return emptyList())
-        return dir.listFiles()
-            ?.filter { it.isDirectory }
-            ?.sortedByDescending { it.name }
-            ?: emptyList()
+    private fun uidDirs(): List<File> = currentRun?.listChildrenDirs().orEmpty()
+
+    private fun files(): List<File> = currentUidDir?.listFiles()
+        ?.filter { it.isFile }
+        ?.sortedWith(
+            compareByDescending<File> { it.extension == "dex" }
+                .thenByDescending { it.length() }
+        )
+        .orEmpty()
+
+    private fun currentItems(): List<File> = when (level) {
+        Level.APPS -> root.listChildrenDirs()
+        Level.RUNS -> runDirs()
+        Level.UIDS -> uidDirs()
+        Level.FILES -> files()
     }
 
-    private fun files(): List<File> =
-        currentRun?.listFiles()
-            ?.filter { it.isFile }
-            ?.sortedWith(compareByDescending<File> { it.extension == "dex" }.thenBy { it.name })
-            ?: emptyList()
-
-    private fun enterPackage(position: Int) {
-        val app = packages().getOrNull(position) ?: return
-        currentPackage = app.name
-        level = Level.RUNS
-        render()
-    }
-
-    private fun enterRun(position: Int) {
-        val run = runs().getOrNull(position) ?: return
-        currentRun = run
-        level = Level.FILES
-        render()
-    }
-
-    /** Hands the file to whichever app the user picks from the system sheet. */
-    private fun openFile(position: Int) {
-        val file = files().getOrNull(position) ?: return
-        val uri: Uri = runCatching {
+    /** Opens a captured file through whichever app the user picks. */
+    private fun openFile(file: File) {
+        val uri = runCatching {
             FileProvider.getUriForFile(this, "$packageName.files", file)
         }.getOrElse {
             Toast.makeText(this, getString(R.string.open_failed, it.message ?: ""), Toast.LENGTH_LONG).show()
             return
         }
         val mime = when (file.extension) {
-            "dex" -> "application/octet-stream"
             "json" -> "application/json"
-            "so" -> "application/octet-stream"
-            else -> "*/*"
+            "txt", "log" -> "text/plain"
+            else -> "application/octet-stream"
         }
         val intent = Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri, mime)
@@ -137,14 +153,11 @@ class FilesActivity : AppCompatActivity() {
     }
 
     private fun render() {
-        val items: List<File> = when (level) {
-            Level.APPS -> packages()
-            Level.RUNS -> runs()
-            Level.FILES -> files()
-        }
+        val items = currentItems()
         supportActionBar?.title = when (level) {
             Level.APPS -> getString(R.string.files_by_app)
             Level.RUNS -> currentPackage ?: getString(R.string.files_by_time)
+            Level.UIDS -> getString(R.string.files_by_process)
             Level.FILES -> currentRun?.name ?: getString(R.string.files_title)
         }
         supportActionBar?.setDisplayHomeAsUpEnabled(true)
@@ -152,12 +165,14 @@ class FilesActivity : AppCompatActivity() {
         summary.text = when (level) {
             Level.APPS -> getString(R.string.files_hint)
             Level.RUNS -> getString(R.string.files_runs_hint)
+            Level.UIDS -> getString(R.string.files_uids_hint)
             Level.FILES -> getString(R.string.files_files_hint)
         }
         empty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
         empty.text = when (level) {
             Level.APPS -> getString(R.string.files_empty)
             Level.RUNS -> getString(R.string.files_runs_empty)
+            Level.UIDS -> getString(R.string.files_uids_empty)
             Level.FILES -> getString(R.string.files_files_empty)
         }
         list.adapter = ItemAdapter(items)
@@ -175,31 +190,37 @@ class FilesActivity : AppCompatActivity() {
             view.findViewById<TextView>(R.id.fileName).text = when (level) {
                 Level.APPS -> item.name
                 Level.RUNS -> item.name
+                Level.UIDS -> item.name
                 Level.FILES -> item.name
             }
             val detail = view.findViewById<TextView>(R.id.fileDetail)
             detail.text = when (level) {
-                Level.APPS -> getString(R.string.files_app_count, runsOf(item.name).size)
-                Level.RUNS -> getString(R.string.files_run_count, item.listFiles()?.size ?: 0, formatTime(item))
+                Level.APPS -> getString(R.string.files_app_count, File(item, "").listChildrenDirs().size)
+                Level.RUNS -> {
+                    val files = item.walkTopDown().count { it.isFile }
+                    getString(R.string.files_run_count, files, formatTime(item))
+                }
+                Level.UIDS -> getString(R.string.files_uid_count, item.listFiles()?.count { it.isFile } ?: 0)
                 Level.FILES -> getString(R.string.files_file_detail, formatSize(item.length()), item.extension.ifBlank { "file" })
             }
             val path = view.findViewById<TextView>(R.id.filePath)
-            path.text = when (level) {
-                Level.FILES -> item.absolutePath
-                else -> null
+            if (level == Level.FILES) {
+                path.text = item.absolutePath
+                path.visibility = View.VISIBLE
+            } else {
+                path.text = null
+                path.visibility = View.GONE
             }
-            path.visibility = if (path.text.isNullOrEmpty()) View.GONE else View.VISIBLE
             return view
         }
     }
 
-    private fun runsOf(packageName: String): List<File> =
-        root.resolve(packageName).listFiles()?.filter { it.isDirectory } ?: emptyList()
+    private fun File.listChildrenDirs(): List<File> =
+        listFiles()?.filter { it.isDirectory }?.sortedByDescending { it.name }.orEmpty()
 
-    private fun formatTime(dir: File): String =
-        runCatching {
-            SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(dir.lastModified()))
-        }.getOrDefault(dir.name)
+    private fun formatTime(dir: File): String = runCatching {
+        SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(dir.lastModified()))
+    }.getOrDefault(dir.name)
 
     private fun formatSize(bytes: Long): String = when {
         bytes >= 1024 * 1024 -> "%.1f MB".format(bytes / 1024.0 / 1024.0)
