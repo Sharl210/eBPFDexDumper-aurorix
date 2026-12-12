@@ -2135,6 +2135,56 @@ mod imp {
             serde_json::json!({"name":"initialize","status":"started"}),
         );
 
+        if !config.probe_mode.uses_bpf() {
+            if !config.maps_scan {
+                anyhow::bail!("--probe-mode maps-only requires maps scan; remove --no-maps-scan");
+            }
+            // maps-only never touches libart: it reads the target's memory
+            // mappings directly. Resolving ART symbols here used to fail on ROMs
+            // where `DexFile::DexFile` cannot be located, which aborted a mode
+            // that does not need them at all.
+            println!("[+] maps-only mode: no uprobes will be attached");
+            install_signal_handlers();
+            super::emit_jsonl_event(
+                "progress",
+                serde_json::json!({"stage":"ready","message":"signal handlers installed"}),
+            );
+            super::emit_jsonl_event(
+                "phase",
+                serde_json::json!({"name":"maps_scan","status":"started"}),
+            );
+            let state = DumpState::new(
+                config.out.clone(),
+                config.package_name.clone(),
+                config.trace,
+                config.native_buffer_scan,
+                false,
+            );
+            if let Some(pid) = config.pid {
+                match scan_process_maps(pid) {
+                    Ok(dexes) => state.save_scanned_dexes(Some(pid), dexes),
+                    Err(err) => eprintln!("maps scan failed for pid {pid}: {err:#}"),
+                }
+            } else {
+                state.scan_uid_maps_once(config.uid);
+            }
+            state.flush_json()?;
+            if config.auto_fix {
+                println!("[+] Auto-fixing DEX files...");
+                fix::repair_directory(
+                    &config.out,
+                    None,
+                    fix::FixOptions {
+                        force_mismatch: false,
+                        dedup: true,
+                    },
+                )
+                .context("automatic DEX repair failed")?;
+            }
+            println!("DexDumper stopped");
+            return Ok(());
+        }
+
         let targets =
             art::find_art_offsets(&config.libart, config.execute_offset, config.nterp_offset)
                 .with_context(|| {
@@ -2191,52 +2241,6 @@ mod imp {
             }
         );
         println!("[+] Probe mode: {}", config.probe_mode.label());
-
-        if !config.probe_mode.uses_bpf() {
-            if !config.maps_scan {
-                anyhow::bail!("--probe-mode maps-only requires maps scan; remove --no-maps-scan");
-            }
-            println!("[+] maps-only mode: no uprobes will be attached");
-            install_signal_handlers();
-            super::emit_jsonl_event(
-                "progress",
-                serde_json::json!({"stage":"ready","message":"signal handlers installed"}),
-            );
-            super::emit_jsonl_event(
-                "phase",
-                serde_json::json!({"name":"maps_scan","status":"started"}),
-            );
-            let state = DumpState::new(
-                config.out.clone(),
-                config.package_name.clone(),
-                config.trace,
-                config.native_buffer_scan,
-                false,
-            );
-            if let Some(pid) = config.pid {
-                match scan_process_maps(pid) {
-                    Ok(dexes) => state.save_scanned_dexes(Some(pid), dexes),
-                    Err(err) => eprintln!("maps scan failed for pid {pid}: {err:#}"),
-                }
-            } else {
-                state.scan_uid_maps_once(config.uid);
-            }
-            state.flush_json()?;
-            if config.auto_fix {
-                println!("[+] Auto-fixing DEX files...");
-                fix::repair_directory(
-                    &config.out,
-                    None,
-                    fix::FixOptions {
-                        force_mismatch: false,
-                        dedup: true,
-                    },
-                )
-                .context("automatic DEX repair failed")?;
-            }
-            println!("DexDumper stopped");
-            return Ok(());
-        }
 
         let asset_btf = load_asset_btf();
         let mut loader = EbpfLoader::new();

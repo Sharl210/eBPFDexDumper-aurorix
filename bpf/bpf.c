@@ -754,6 +754,12 @@ int uprobe_libc_memcpy(struct pt_regs *ctx)
 SEC("uretprobe/libc_memcpy")
 int uretprobe_libc_memcpy(struct pt_regs *ctx)
 {
+    // Same uid/pid gate as every other probe: an unretsuffix runs on every
+    // process that calls into libc, and without this check the map lookup and
+    // bytecode scan below would run device-wide on each call.
+    if (!trace_allowed(get_config(), current_tgid(), bpf_get_current_uid_gid())) {
+        return 0;
+    }
     u64 pid_tgid = bpf_get_current_pid_tgid();
     struct native_copy_args_t *args = (struct native_copy_args_t *)bpf_map_lookup_elem(&native_copy_args_map, &pid_tgid);
     if (!args) {
@@ -793,6 +799,12 @@ int uprobe_libc_memmove(struct pt_regs *ctx)
 SEC("uretprobe/libc_memmove")
 int uretprobe_libc_memmove(struct pt_regs *ctx)
 {
+    // Same uid/pid gate as every other probe: an unretsuffix runs on every
+    // process that calls into libc, and without this check the map lookup and
+    // bytecode scan below would run device-wide on each call.
+    if (!trace_allowed(get_config(), current_tgid(), bpf_get_current_uid_gid())) {
+        return 0;
+    }
     u64 pid_tgid = bpf_get_current_pid_tgid();
     struct native_copy_args_t *args = (struct native_copy_args_t *)bpf_map_lookup_elem(&native_copy_args_map, &pid_tgid);
     if (!args) {
@@ -831,6 +843,12 @@ int uprobe_libc_mmap(struct pt_regs *ctx)
 SEC("uretprobe/libc_mmap")
 int uretprobe_libc_mmap(struct pt_regs *ctx)
 {
+    // Same uid/pid gate as every other probe: an unretsuffix runs on every
+    // process that calls into libc, and without this check the map lookup and
+    // bytecode scan below would run device-wide on each call.
+    if (!trace_allowed(get_config(), current_tgid(), bpf_get_current_uid_gid())) {
+        return 0;
+    }
     u64 pid_tgid = bpf_get_current_pid_tgid();
     struct native_alloc_args_t *args = (struct native_alloc_args_t *)bpf_map_lookup_elem(&native_alloc_args_map, &pid_tgid);
     if (!args) {

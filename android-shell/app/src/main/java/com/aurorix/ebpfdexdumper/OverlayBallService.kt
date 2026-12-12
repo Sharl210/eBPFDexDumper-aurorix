@@ -159,19 +159,23 @@ class OverlayBallService : Service() {
         val context = this
         // Inner dimensions are fractions of the panel width in pixels, matching
         // the reference rule. `panelW` is already pixels, so no dp() here.
+        // Padding and control sizes are pixel fractions of the panel width, as
+        // the reference documents. Text sizes are sp values: feeding a pixel
+        // fraction into a sp field multiplies it by the density again, which is
+        // what made the panel render as oversized text.
         fun px(ratio: Float) = (panelW * ratio).toInt()
 
-        tvTitle = Ui.text(context, getString(R.string.running), px(0.11f).toFloat(), Ui.INK, true).apply {
+        tvTitle = Ui.text(context, getString(R.string.running), 13f, Ui.INK, true).apply {
             isSingleLine = true
         }
-        tvProgress = Ui.text(context, "—", px(0.16f).toFloat(), Ui.ACCENT, true)
-        tvSub = Ui.text(context, "—", px(0.09f).toFloat(), Ui.MUTED, false).apply { isSingleLine = true }
+        tvProgress = Ui.text(context, "—", 20f, Ui.ACCENT, true)
+        tvSub = Ui.text(context, "—", 11f, Ui.MUTED, false).apply { isSingleLine = true }
         barFill = View(context).apply { setBackgroundColor(Ui.ACCENT) }
         barTrack = Ui.col(context).apply {
             setBackgroundColor(0xFFF3E4D8.toInt())
             addView(barFill, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT))
         }
-        val close = CloseCross(context, px(0.055f), Ui.MUTED).apply {
+        val close = CloseCross(context, Ui.dp(context, 18f), Ui.MUTED).apply {
             setOnClickListener { collapse() }
         }
         closeButton = close
@@ -180,10 +184,10 @@ class OverlayBallService : Service() {
             addView(tvTitle, LinearLayout.LayoutParams(0, -2, 1f))
             addView(close)
         }
-        val stop = Ui.text(context, getString(R.string.overlay_stop), px(0.11f).toFloat(), Color.WHITE, true)
+        val stop = Ui.text(context, getString(R.string.overlay_stop), 13f, Color.WHITE, true)
             .apply {
                 gravity = Gravity.CENTER
-                setPadding(0, px(0.07f), 0, px(0.07f))
+                setPadding(0, Ui.dp(context, 9f), 0, Ui.dp(context, 9f))
                 background = Ui.round(Ui.ACCENT, px(0.12f).toFloat(), context)
                 setOnClickListener {
                     sendBroadcast(Intent(ACTION_REQUEST_STOP).setPackage(packageName))
