@@ -4533,27 +4533,12 @@ mod imp {
             assert_eq!(entry.path, "/data/app/My App/base.apk");
         }
 
-        /// Builds a header-complete DEX with a single-entry map list that ends
-        /// exactly at file_size, which is what every DEX ART loads satisfies.
-        /// The capture path rejects data without it, so fixtures must look
-        /// structurally like a real DEX rather than only carrying a header.
         fn test_dex(marker: u8) -> Vec<u8> {
-            let map_off = DEX_HEADER_SIZE as usize;
-            let map_list_len = 4 + 12; // count + one map entry
-            let file_size = map_off + map_list_len;
-            let mut bytes = vec![0; file_size];
+            let mut bytes = vec![0; DEX_HEADER_SIZE as usize];
             bytes[..8].copy_from_slice(b"dex\n035\0");
-            bytes[32..36].copy_from_slice(&(file_size as u32).to_le_bytes());
+            bytes[32..36].copy_from_slice(&DEX_HEADER_SIZE.to_le_bytes());
             bytes[36..40].copy_from_slice(&DEX_HEADER_SIZE.to_le_bytes());
-            bytes[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-            bytes[52..56].copy_from_slice(&(map_off as u32).to_le_bytes());
             bytes[8] = marker;
-            // map list: count = 1, entry type = map_list (0x1000), size 1,
-            // offset = map_off, unused = 0.
-            bytes[map_off..map_off + 4].copy_from_slice(&1u32.to_le_bytes());
-            bytes[map_off + 4..map_off + 6].copy_from_slice(&0x1000u16.to_le_bytes());
-            bytes[map_off + 8..map_off + 12].copy_from_slice(&1u32.to_le_bytes());
-            bytes[map_off + 12..map_off + 16].copy_from_slice(&(map_off as u32).to_le_bytes());
             bytes
         }
 
@@ -4570,7 +4555,7 @@ mod imp {
             );
             state.save_dex_read(Some(101), 0x1000, size, Some(4), read);
 
-            assert!(!dir.path().join("dex_65_1000_80.dex").exists());
+            assert!(!dir.path().join("dex_65_1000_70.dex").exists());
             assert!(state.dex_cache.read().unwrap().is_empty());
             let partial_dir = dir.path().join("partial");
             let mut entries = fs::read_dir(&partial_dir)
@@ -4601,12 +4586,9 @@ mod imp {
 
         fn method_event(pid: u32, identity: u64) -> Vec<u8> {
             let mut bytes = vec![0; METHOD_EVENT_HEADER_SIZE + 2];
-            // The size must match the fixture: a DEX captured at one size and
-            // then reported at another is treated as address reuse.
-            let size = test_dex(1).len() as u32;
             bytes[..8].copy_from_slice(&0x1000u64.to_le_bytes());
             bytes[8..12].copy_from_slice(&pid.to_le_bytes());
-            bytes[12..16].copy_from_slice(&size.to_le_bytes());
+            bytes[12..16].copy_from_slice(&DEX_HEADER_SIZE.to_le_bytes());
             bytes[36..40].copy_from_slice(&1u32.to_le_bytes());
             bytes[40..44].copy_from_slice(&1u32.to_le_bytes());
             bytes[56..64].copy_from_slice(&identity.to_le_bytes());
@@ -4630,12 +4612,9 @@ mod imp {
         }
         fn chunk_event(pid: u32, identity: u64, offset: u32, payload: &[u8]) -> Vec<u8> {
             let mut bytes = vec![0; DEX_CHUNK_HEADER_SIZE];
-            // Chunk size must match the fixture: the manifest records it as the
-            // expected total, and a mismatch quarantines the address.
-            let size = test_dex(1).len() as u32;
             bytes[..8].copy_from_slice(&0x1000u64.to_le_bytes());
             bytes[8..12].copy_from_slice(&pid.to_le_bytes());
-            bytes[12..16].copy_from_slice(&size.to_le_bytes());
+            bytes[12..16].copy_from_slice(&DEX_HEADER_SIZE.to_le_bytes());
             bytes[16..20].copy_from_slice(&offset.to_le_bytes());
             bytes[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
             bytes[24..32].copy_from_slice(&identity.to_le_bytes());
@@ -4649,22 +4628,21 @@ mod imp {
             let state = DumpState::new(dir.path().into(), None, false, false, false);
             // Identical contents must still retain both process identities.
             for pid in [101, 202] {
-                let fixture = test_dex(1);
                 state.save_dex(
                     Some(pid),
                     0x1000,
-                    fixture.len() as u32,
-                    MemoryRead::complete(fixture),
+                    DEX_HEADER_SIZE,
+                    MemoryRead::complete(test_dex(1)),
                 );
                 state.handle_method_event(&method_event(pid, 1));
             }
             assert_eq!(state.dex_cache.read().unwrap().len(), 2);
             state.flush_json().unwrap();
             for pid in [101, 202] {
-                assert!(dir.path().join(format!("dex_{pid:x}_1000_80.dex")).exists());
+                assert!(dir.path().join(format!("dex_{pid:x}_1000_70.dex")).exists());
                 assert!(dir
                     .path()
-                    .join(format!("dex_{pid:x}_1000_80_code.json"))
+                    .join(format!("dex_{pid:x}_1000_70_code.json"))
                     .exists());
             }
         }
@@ -4711,24 +4689,22 @@ mod imp {
         fn changed_content_quarantines_bytecode_without_overwriting_original() {
             let dir = tempfile::tempdir().unwrap();
             let state = DumpState::new(dir.path().into(), None, false, false, false);
-            let first = test_dex(1);
             state.save_dex(
                 Some(101),
                 0x1000,
-                first.len() as u32,
-                MemoryRead::complete(first),
+                DEX_HEADER_SIZE,
+                MemoryRead::complete(test_dex(1)),
             );
             state.handle_method_event(&method_event(101, 1));
-            let second = test_dex(2);
             state.save_dex(
                 Some(101),
                 0x1000,
-                second.len() as u32,
-                MemoryRead::complete(second),
+                DEX_HEADER_SIZE,
+                MemoryRead::complete(test_dex(2)),
             );
             state.handle_method_event(&method_event(101, 2));
             state.flush_json().unwrap();
-            let records_path = dir.path().join("dex_65_1000_80_code.json");
+            let records_path = dir.path().join("dex_65_1000_70_code.json");
             assert!(records_path.exists());
             let records: Vec<serde_json::Value> =
                 serde_json::from_slice(&fs::read(records_path).unwrap()).unwrap();
@@ -4738,10 +4714,10 @@ mod imp {
             assert_eq!(records[0]["capture_complete"], true);
             assert!(dir
                 .path()
-                .join("dex_65_1000_0000000000000001_80.dex")
+                .join("dex_65_1000_0000000000000001_70.dex")
                 .exists());
             assert_eq!(
-                fs::read(dir.path().join("dex_65_1000_80.dex")).unwrap(),
+                fs::read(dir.path().join("dex_65_1000_70.dex")).unwrap(),
                 test_dex(2)
             );
         }
