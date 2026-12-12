@@ -475,11 +475,41 @@ void submit_method_event_with_bytecode(u64 begin, u32 pid, u32 size, u64 art_met
         if (method_evt->expected_code_bytes != codeitem_size) method_evt->capture_flags = 1;
         struct capture_key_t cache_key = { .addr = art_method_ptr, .identity = code_item,
             .pid = pid, .size = method_evt->expected_code_bytes };
+        // The fingerprint samples the whole code item at a fixed stride so a packer
+        // restoring a method's tail into the same address and length is still seen
+        // as a change. Both the count and the stride are compile-time constants:
+        // a loop bounded by the runtime length costs the verifier one jump per
+        // iteration and blew past the kernel's 8192-jump limit, which is why the
+        // program failed to load with `sequence of 8193 jumps is too complex`.
+        // The loop stays rolled; unrolling it pushed register pressure past the
+        // 512-byte BPF stack limit.
+        //
+        // Samples past codeitem_size are masked to zero arithmetically instead of
+        // with a compare, which keeps the rolled body branch-free. Without the mask
+        // a short method would hash whatever the previous probe left in the
+        // per-CPU buffer and its fingerprint would never settle, defeating the
+        // dedup.
         u64 fingerprint = 1469598103934665603ULL;
-        for (u32 i = 0; i < MAX_PERCPU_BUFSIZE - sizeof(struct method_event_data_t); i++) {
-            if (i >= codeitem_size) break;
-            fingerprint = (fingerprint ^ buf->buf[sizeof(struct method_event_data_t) + i]) * 1099511628211ULL;
+        for (u32 i = 0; i < METHOD_FINGERPRINT_SAMPLES; i++) {
+            u32 offset = i * METHOD_FINGERPRINT_STRIDE;
+            u32 present = (offset - codeitem_size) >> 31;
+            u8 byte = buf->buf[sizeof(struct method_event_data_t) + offset]
+                      & (u8)(0u - present);
+            fingerprint = (fingerprint ^ byte) * 1099511628211ULL;
         }
+        // The strided samples can end short of the last bytes (a full 16320-byte
+        // payload stops at sample 16128), and the tail is exactly where a packer
+        // restores bytecode. Hash the final byte as well so no restored tail can
+        // slip past the cache; this branch of the caller guarantees
+        // codeitem_size > 0, so the index is well defined.
+        u32 tail_offset = codeitem_size - 1;
+        asm volatile("if %[off] < %[max] goto +1;\n"
+        "%[off] = %[max];\n"
+        : [off] "+r"(tail_offset)
+        : [max] "i"(METHOD_PAYLOAD_SPAN_MAX));
+        fingerprint = (fingerprint ^ buf->buf[sizeof(struct method_event_data_t) + tail_offset])
+                      * 1099511628211ULL;
+        fingerprint = (fingerprint ^ codeitem_size) * 1099511628211ULL;
         u64 *cached = bpf_map_lookup_elem(&methodCodeCache_map, &cache_key);
         if (!method_evt->capture_flags && cached && *cached == fingerprint) return;
         

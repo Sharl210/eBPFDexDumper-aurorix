@@ -9,6 +9,26 @@
 #define MAX_ARGS_NUM 16
 #define MAX_PERCPU_BUFSIZE  (1 << 14)     // 16KB - kernel limit
 
+// Dedup fingerprint sampling. The fingerprint exists so a method whose bytecode
+// is re-read unchanged is not submitted twice. Packers restore bytecode into the
+// same address with the same length, so hashing only the first bytes would treat
+// a restored tail as "unchanged" and silently drop that method. The samples
+// therefore stride across the whole code item instead of covering a prefix.
+//
+// The sample count and stride are compile-time constants because the kernel
+// verifier charges roughly one jump per loop iteration and rejects a program
+// past 8192 jumps: a loop bounded by the runtime length (up to 16320 bytes)
+// expanded into 8193 jumps and the object never loaded. Hashing every byte is
+// impossible for the same reason, so a change confined to the bytes between two
+// samples is not detected here; user space still compares the full bytecode
+// before treating a record as a duplicate.
+#define METHOD_FINGERPRINT_SAMPLES 64
+#define METHOD_FINGERPRINT_STRIDE 256
+// Highest sampling index the verifier must accept: the last payload byte that
+// still fits behind the event header. Expanding at the use site keeps it an
+// integer constant for the verifier's immediate operand.
+#define METHOD_PAYLOAD_SPAN_MAX (MAX_PERCPU_BUFSIZE - sizeof(struct method_event_data_t) - 1)
+
 #define RINGBUF_SIZE (1 << 17)   // 128KB per chunk
 
 // One event per JNI native method seen at RegisterNatives. User space maps
