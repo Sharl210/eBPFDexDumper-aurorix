@@ -31,6 +31,25 @@ object ApkLabel {
         }
     }.getOrNull()
 
+    /** Reads the Application class the manifest declares, if any. */
+    fun applicationName(apkPath: String): String? = runCatching {
+        manifestOf(apkPath)?.applicationName?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    /** Reads `android:appComponentFactory`, the packer hook when present. */
+    fun componentFactory(apkPath: String): String? = runCatching {
+        manifestOf(apkPath)?.componentFactory?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    private fun manifestOf(apkPath: String): BinaryXml.Result? = runCatching {
+        ZipFile(File(apkPath)).use { zip ->
+            val entry = zip.entries().asSequence().firstOrNull { it.name == "AndroidManifest.xml" }
+                ?: return null
+            val bytes = zip.getInputStream(entry).use { it.readBytes() }
+            BinaryXml.parse(bytes)
+        }
+    }.getOrNull()
+
     fun read(apkPath: String): String? = runCatching {
         ZipFile(File(apkPath)).use { zip ->
             val manifest = zip.entries().asSequence().firstOrNull { it.name == "AndroidManifest.xml" }
@@ -64,7 +83,14 @@ object ApkLabel {
          */
         private const val ATTR_LABEL_ID = 0x0101000f
 
-        data class Result(val applicationLabel: String?, val versionName: String? = null)
+        data class Result(
+            val applicationLabel: String?,
+            val versionName: String? = null,
+            /** `android:name` on <application>, empty when the app declares none. */
+            val applicationName: String? = null,
+            /** `android:appComponentFactory`; the packer entry point when present. */
+            val componentFactory: String? = null,
+        )
 
         fun parse(bytes: ByteArray): Result? {
             val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -73,6 +99,8 @@ object ApkLabel {
             var strings: List<String> = emptyList()
             var label: String? = null
             var version: String? = null
+            var appName: String? = null
+            var factory: String? = null
 
             while (pos + 8 <= bytes.size) {
                 val type = buf.getShort(pos).toInt() and 0xFFFF
@@ -85,14 +113,18 @@ object ApkLabel {
                         if (elementName == "manifest" && version == null) {
                             version = readAttribute(buf, pos, strings, "versionName")
                         }
-                        if (elementName == "application" && label == null) {
-                            label = readLabelAttribute(buf, pos, strings)
+                        if (elementName == "application") {
+                            if (label == null) label = readLabelAttribute(buf, pos, strings)
+                            if (appName == null) appName = readAttribute(buf, pos, strings, "name")
+                            if (factory == null) {
+                                factory = readAttribute(buf, pos, strings, "appComponentFactory")
+                            }
                         }
                     }
                 }
                 pos += size
             }
-            return Result(label, version)
+            return Result(label, version, appName, factory)
         }
 
         private fun readStringPool(buf: ByteBuffer, start: Int): List<String> {

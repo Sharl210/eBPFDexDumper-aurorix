@@ -1,222 +1,106 @@
-//! Finds `android.app.Application` subclasses inside dumped DEX files.
+//! Runtime identification of the live `android.app.Application` instance.
 //!
-//! A packed APK usually declares two applications: the packer's own one, which
-//! runs first and does the unpacking, and the real application it later hands
-//! control to through `attachBaseContext`. Both are subclasses of
-//! `android.app.Application`, so the DEX alone cannot say which is which — that
-//! distinction only exists at runtime, in which class the system actually
-//! instantiated.
+//! Only runtime observation is recorded here, because a packer's whole job is to
+//! make the DEX disagree with what actually runs: the manifest names one class,
+//! the DEX may contain several, and the one that matters is whichever the
+//! framework actually instantiated. Static analysis cannot answer that, and an
+//! answer derived from static inspection would be the packer's own decoy.
 //!
-//! This module therefore does what static analysis can do: it lists every
-//! candidate with its inheritance chain and the DEX it came from, so the answer
-//! is visible instead of buried in a log line. The chain also shows when a class
-//! extends another app class (a packer wrapping the real one), which is the usual
-//! shape of a protected APK.
+//! The signal is the constructor. The framework creates exactly one Application
+//! per process by calling that class's `<init>`, so observing an `<init>` call
+//! whose declaring class descends from `android.app.Application` identifies the
+//! instance that is really live.
 
-use std::collections::BTreeMap;
-use std::path::Path;
-
-/// A class observed running at runtime that derives from Application.
-///
-/// Unlike a DEX-only scan, this records what the app actually instantiated: the
-/// constructor of an Application subclass only runs when the framework creates
-/// the object, so seeing it proves the class is live.
+/// One Application class observed being constructed at runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveApplication {
-    /// Dotted class name.
+    /// Dotted class name, exactly as the executing method reported it.
     pub class_name: String,
-    /// Superclass chain observed from the DEX that declared the class.
+    /// Inheritance chain from this class up to `android.app.Application`.
     pub chain: Vec<String>,
-    /// True when the class wraps another Application subclass, which is how a
-    /// packer delegates to the real app.
+    /// True when another Application subclass appears in the chain, which is how
+    /// a packer wraps the real app and delegates to it.
     pub wraps_application: bool,
 }
 
-/// One class that eventually derives from `android.app.Application`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ApplicationClass {
-    /// DEX-readable name, e.g. `Lcom/example/App;`.
-    pub descriptor: String,
-    /// Human-readable name, e.g. `com.example.App`.
-    pub class_name: String,
-    /// Direct superclass descriptor, or empty for `java.lang.Object`.
-    pub superclass: String,
-    /// Full chain from this class up to `android.app.Application`, inclusive.
-    pub chain: Vec<String>,
-    /// DEX file the class was found in.
-    pub source: String,
-}
-
-const APPLICATION_DESCRIPTOR: &str = "Landroid/app/Application;";
-const MAX_CHAIN: usize = 64;
-
-/// Recognises an Application subclass being constructed at runtime.
-///
-/// The app framework creates exactly one Application per process, and it does so
-/// by calling the class's `<init>`. Watching method execution for an `<init>`
-/// whose declaring class descends from `android.app.Application` therefore
-/// answers the question a DEX scan cannot: which of the declared candidates was
-/// actually instantiated.
-pub fn is_live_application(
-    descriptor: &str,
-    method_name: &str,
-    hierarchy: &BTreeMap<String, String>,
-) -> bool {
+/// Decides whether an observed `<init>` belongs to an Application subclass.
+pub fn is_application_constructor(descriptor: &str, method_name: &str, chain: &[String]) -> bool {
     if method_name != "<init>" {
         return false;
     }
-    walk_chain(descriptor, hierarchy).is_some()
+    if descriptor.is_empty() {
+        return false;
+    }
+    chain.iter().any(|link| link == "android.app.Application")
 }
 
-/// Builds the runtime section of the report.
-pub fn render_live_section(live: &[LiveApplication]) -> String {
+/// Renders `real_application.txt` from runtime observations only.
+///
+/// When nothing was observed the file says so and lists what would prevent it;
+/// it never substitutes a static guess for the missing measurement.
+pub fn render_report(live: &[LiveApplication], package: &str) -> String {
     let mut out = String::new();
-    out.push_str("\n## 运行时确认\n\n");
+    out.push_str("# 运行时确认的 Application\n");
+    out.push_str(&format!("# 包名: {package}\n#\n"));
+    out.push_str("# 本文件只记录运行时观测到的结果，不做静态推断。\n");
+    out.push_str("# 依据：android.app.Application 的实例由系统在进程启动时构造，\n");
+    out.push_str("# 因此捕获到某个 Application 子类的构造，就等于证明了进程里真正生效的是它。\n");
+    out.push_str("#\n\n");
+
     if live.is_empty() {
-        out.push_str("没有观察到任何 Application 子类的构造。\n");
-        out.push_str("这通常意味着目标在采集窗口内没有启动，或探针挂上之前它已经完成初始化。\n");
+        out.push_str("## 结果：没有观测到 Application 的构造\n\n");
+        out.push_str("这不是“应用没有 Application”的结论，而是本次没有测到。常见原因：\n\n");
+        out.push_str("1. 探针挂上的时刻晚于进程启动，构造已经完成；\n");
+        out.push_str("2. 目标进程在采集窗口内从未启动；\n");
+        out.push_str("3. 该 ROM 的 ART 实现里，构造走的路径没有被现有探针覆盖。\n\n");
+        out.push_str("要拿到答案，请让应用在探针就绪之后再启动。\n");
         return out;
     }
-    out.push_str("以下类在运行时被实际构造过，因此是进程里真正生效的 Application：\n\n");
+
+    out.push_str("## 结果：运行时生效的 Application\n\n");
     for (index, item) in live.iter().enumerate() {
         out.push_str(&format!("[{}] {}\n", index + 1, item.class_name));
         out.push_str(&format!("    继承链: {}\n", item.chain.join(" → ")));
         if item.wraps_application {
-            out.push_str(
-                "    形态:   壳把真实 Application 包在里面（继承链中有多级 Application 子类）\n",
-            );
+            out.push_str("    形态:   壳在链上包了一层，真实应用是它下面那一级\n");
         }
+        out.push(' ');
         out.push('\n');
     }
-    out
-}
-
-/// Scans every `.dex` file under `dir` (recursively) for Application subclasses.
-///
-/// Unreadable or damaged DEX files are skipped rather than aborting the scan: a
-/// dump routinely contains partial files, and one bad file must not hide the rest.
-pub fn scan_directory(dir: &Path) -> Vec<ApplicationClass> {
-    let mut files = Vec::new();
-    collect_dex_files(dir, 0, &mut files);
-    files.sort();
-
-    let mut candidates = Vec::new();
-    let mut hierarchy: BTreeMap<String, String> = BTreeMap::new();
-    let mut sources: BTreeMap<String, String> = BTreeMap::new();
-
-    // First pass: read every class -> superclass edge, so a chain can be walked
-    // even when the parent lives in a different DEX.
-    for file in &files {
-        let Ok(bytes) = std::fs::read(file) else {
-            continue;
-        };
-        let Ok(parser) = crate::dex::DexParser::new(&bytes) else {
-            continue;
-        };
-        let label = file
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("dex")
-            .to_owned();
-        for (descriptor, superclass) in parser.class_hierarchy() {
-            sources.insert(descriptor.clone(), label.clone());
-            hierarchy.insert(descriptor, superclass);
-        }
-    }
-
-    for (descriptor, _) in hierarchy.iter() {
-        if descriptor == APPLICATION_DESCRIPTOR {
-            continue;
-        }
-        if let Some(chain) = walk_chain(descriptor, &hierarchy) {
-            candidates.push(ApplicationClass {
-                descriptor: descriptor.clone(),
-                class_name: descriptor_to_class(descriptor),
-                superclass: hierarchy.get(descriptor).cloned().unwrap_or_default(),
-                chain: chain.iter().map(|d| descriptor_to_class(d)).collect(),
-                source: sources.get(descriptor).cloned().unwrap_or_default(),
-            });
-        }
-    }
-
-    candidates.sort_by(|a, b| {
-        // Deepest chains first: a packer's class wrapping the real one is deeper
-        // than the plain app class, and is the more interesting row.
-        b.chain
-            .len()
-            .cmp(&a.chain.len())
-            .then_with(|| a.class_name.cmp(&b.class_name))
-    });
-    candidates
-}
-
-/// Renders the scan as the contents of `real_application.txt`.
-///
-/// The heading explains what this file can and cannot prove, because a reader
-/// will otherwise assume the first row is "the real one".
-pub fn render_report(
-    candidates: &[ApplicationClass],
-    live: &[LiveApplication],
-    package: &str,
-) -> String {
-    let mut out = String::new();
-    out.push_str("# android.app.Application 候选类\n");
-    out.push_str(&format!("# 包名: {package}\n"));
-    out.push_str("#\n");
-    out.push_str("# 说明：一个加了壳的应用通常声明两个 Application —— 壳自己的一个，\n");
-    out.push_str("# 和它解密后交还控制权的真实应用的那一个。两者在 DEX 里都是\n");
-    out.push_str("# android.app.Application 的子类，静态分析无法判定运行时实例化的是谁，\n");
-    out.push_str("# 所以这里按继承链深度排列，链越长越可能是壳把真实应用包在里面。\n");
-    out.push_str("# 要确定哪一个真正生效，看系统实际创建的实例（运行时探针能给出答案）。\n");
-    out.push_str("#\n");
-    if candidates.is_empty() {
-        out.push_str("# 没有在任何 DEX 里找到 android.app.Application 的子类。\n");
+    if live.len() > 1 {
         out.push_str(
-            "# 可能原因：只抓到了壳的启动 DEX、抓取不完整，或应用没有自定义 Application。\n",
+            "> 观测到多个 Application 构造：壳通常先构造自己的一层，再把控制权交给真实应用，\n",
         );
-        return out;
+        out.push_str("> 因此最后出现的那一个更接近真实应用。\n");
     }
-    out.push_str(&format!("# 共 {} 个候选\n\n", candidates.len()));
-    for (index, item) in candidates.iter().enumerate() {
-        out.push_str(&format!("[{}] {}\n", index + 1, item.class_name));
-        out.push_str(&format!("    描述符: {}\n", item.descriptor));
-        out.push_str(&format!("    来源:   {}\n", item.source));
-        out.push_str(&format!("    继承链: {}\n", item.chain.join(" → ")));
-        out.push('\n');
-    }
-    out.push_str(&render_live_section(live));
     out
 }
 
-fn walk_chain<'a>(start: &'a str, hierarchy: &'a BTreeMap<String, String>) -> Option<Vec<&'a str>> {
-    // Both the class names and their parents live in `hierarchy` for the whole
-    // scan, so every step can borrow from it instead of copying strings.
-    let mut chain: Vec<&'a str> = Vec::new();
-    let mut current: &'a str = start;
-    for _ in 0..MAX_CHAIN {
-        chain.push(current);
-        if current == APPLICATION_DESCRIPTOR {
-            return Some(chain);
-        }
-        let parent = hierarchy.get(current)?;
-        if parent.is_empty() {
-            return None;
-        }
-        // Reuse the key's own allocation so the chain borrows from the map.
-        current = hierarchy
-            .get_key_value(parent.as_str())
-            .map(|(key, _)| key.as_str())?;
-    }
-    None
-}
-
-/// Returns the dotted inheritance chain from `descriptor` up to Application.
+/// Walks a class's DEX inheritance chain up to `android.app.Application`.
 ///
-/// Empty when the class is not part of the Application hierarchy.
-pub fn chain_for(descriptor: &str, hierarchy: &BTreeMap<String, String>) -> Vec<String> {
-    walk_chain(descriptor, hierarchy)
-        .map(|chain| chain.iter().map(|item| descriptor_to_class(item)).collect())
-        .unwrap_or_default()
+/// The chain is supplied by the observer from the DEX that declared the class and
+/// is used only to confirm the hierarchy; the fact that the constructor ran is
+/// what proves the class is live.
+pub fn chain_for(
+    descriptor: &str,
+    hierarchy: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut current = descriptor.to_owned();
+    for _ in 0..64 {
+        chain.push(descriptor_to_class(&current));
+        if current == "Landroid/app/Application;" {
+            return chain;
+        }
+        let Some(parent) = hierarchy.get(&current) else {
+            return Vec::new();
+        };
+        if parent.is_empty() || *parent == current {
+            return Vec::new();
+        }
+        current = parent.clone();
+    }
+    Vec::new()
 }
 
 fn descriptor_to_class(descriptor: &str) -> String {
@@ -226,100 +110,84 @@ fn descriptor_to_class(descriptor: &str) -> String {
         .replace('/', ".")
 }
 
-fn collect_dex_files(dir: &Path, depth: u8, out: &mut Vec<std::path::PathBuf>) {
-    if depth > 6 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            collect_dex_files(&path, depth + 1, out);
-            continue;
-        }
-        if path.extension().is_some_and(|ext| ext == "dex") {
-            out.push(path);
-        }
-    }
+/// Converts a dotted class name back to its DEX descriptor.
+pub fn class_to_descriptor(class_name: &str) -> String {
+    format!("L{};", class_name.replace('.', "/"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{descriptor_to_class, render_report, walk_chain, ApplicationClass};
-    use std::collections::BTreeMap;
+    use super::{
+        class_to_descriptor, descriptor_to_class, is_application_constructor, render_report,
+        LiveApplication,
+    };
 
     #[test]
-    fn converts_descriptor_to_dotted_name() {
+    fn converts_between_dotted_and_descriptor_forms() {
         assert_eq!(descriptor_to_class("Lcom/example/App;"), "com.example.App");
-        assert_eq!(
-            descriptor_to_class("Landroid/app/Application;"),
-            "android.app.Application"
-        );
+        assert_eq!(class_to_descriptor("com.example.App"), "Lcom/example/App;");
     }
 
     #[test]
-    fn walks_a_multi_level_chain() {
-        let mut map = BTreeMap::new();
-        map.insert(
-            "Lcom/real/App;".to_string(),
-            "Lcom/packer/Wrapper;".to_string(),
-        );
-        map.insert(
-            "Lcom/packer/Wrapper;".to_string(),
-            "Landroid/app/Application;".to_string(),
-        );
-        map.insert(
-            "Landroid/app/Application;".to_string(),
-            "Landroid/content/ContextWrapper;".to_string(),
-        );
-        let chain = walk_chain("Lcom/real/App;", &map).expect("chain reaches Application");
-        assert_eq!(
-            chain,
-            vec![
-                "Lcom/real/App;",
-                "Lcom/packer/Wrapper;",
-                "Landroid/app/Application;"
-            ]
-        );
+    fn accepts_constructor_of_a_subclass() {
+        let chain = vec![
+            "com.example.App".to_string(),
+            "android.app.Application".to_string(),
+        ];
+        assert!(is_application_constructor(
+            "Lcom/example/App;",
+            "<init>",
+            &chain
+        ));
     }
 
     #[test]
-    fn ignores_classes_outside_the_application_hierarchy() {
-        let mut map = BTreeMap::new();
-        map.insert(
-            "Lcom/plain/Thing;".to_string(),
-            "Ljava/lang/Object;".to_string(),
-        );
-        map.insert("Ljava/lang/Object;".to_string(), String::new());
-        assert!(walk_chain("Lcom/plain/Thing;", &map).is_none());
+    fn rejects_methods_that_are_not_constructors() {
+        let chain = vec![
+            "com.example.App".to_string(),
+            "android.app.Application".to_string(),
+        ];
+        assert!(!is_application_constructor(
+            "Lcom/example/App;",
+            "onCreate",
+            &chain
+        ));
     }
 
     #[test]
-    fn report_states_that_static_analysis_cannot_pick_the_live_one() {
-        let report = render_report(&[], &[], "com.example");
-        assert!(report.contains("静态分析无法判定"));
-        assert!(report.contains("没有在任何 DEX 里找到"));
+    fn rejects_classes_outside_the_application_hierarchy() {
+        let chain = vec![
+            "com.example.Helper".to_string(),
+            "java.lang.Object".to_string(),
+        ];
+        assert!(!is_application_constructor(
+            "Lcom/example/Helper;",
+            "<init>",
+            &chain
+        ));
     }
 
     #[test]
-    fn report_lists_each_candidate_with_its_chain() {
-        let rows = vec![ApplicationClass {
-            descriptor: "Lcom/real/App;".into(),
+    fn empty_observation_states_it_was_not_measured() {
+        let report = render_report(&[], "com.example");
+        assert!(report.contains("没有观测到"));
+        assert!(report.contains("不是“应用没有 Application”的结论"));
+        assert!(!report.contains("android.app.Application 本身"));
+    }
+
+    #[test]
+    fn report_marks_a_wrapping_chain() {
+        let live = vec![LiveApplication {
             class_name: "com.real.App".into(),
-            superclass: "Landroid/app/Application;".into(),
-            chain: vec!["com.real.App".into(), "android.app.Application".into()],
-            source: "classes.dex".into(),
+            chain: vec![
+                "com.real.App".into(),
+                "com.packer.Wrapper".into(),
+                "android.app.Application".into(),
+            ],
+            wraps_application: true,
         }];
-        let report = render_report(&rows, &[], "com.example");
+        let report = render_report(&live, "com.example");
         assert!(report.contains("com.real.App"));
-        assert!(report.contains("com.real.App → android.app.Application"));
+        assert!(report.contains("壳在链上包了一层"));
     }
 }

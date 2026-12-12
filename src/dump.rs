@@ -758,6 +758,9 @@ mod imp {
 
     struct DumpState {
         output_dir: PathBuf,
+        /// Target package, used to decide whether a captured DEX belongs to the
+        /// app being dumped (see `dex_belongs_to_target`).
+        target_package: Option<String>,
         trace: bool,
         native_buffer_scan: bool,
         native_elf_scan: bool,
@@ -893,12 +896,14 @@ mod imp {
     impl DumpState {
         fn new(
             output_dir: PathBuf,
+            target_package: Option<String>,
             trace: bool,
             native_buffer_scan: bool,
             native_elf_scan: bool,
         ) -> Self {
             Self {
                 output_dir,
+                target_package,
                 trace,
                 native_buffer_scan,
                 native_elf_scan,
@@ -916,6 +921,41 @@ mod imp {
                 captures_sealed: std::sync::Mutex::new(false),
                 live_applications: RwLock::new(Vec::new()),
                 live_seen: RwLock::new(HashSet::new()),
+            }
+        }
+
+        /// Decides whether a captured DEX belongs to the app being dumped.
+        ///
+        /// Mapping location is not a reliable signal: vendors ship framework and
+        /// extension DEX files from paths that look like ordinary app storage, so
+        /// a path check both misses those and can drop real app code. The property
+        /// that actually holds is ownership — a DEX that belongs to this app
+        /// declares at least one class in the app's own package. A DEX holding only
+        /// `android.*`, `java.*` or third-party library classes came from the
+        /// framework or from a shared library and is not part of the app's own code.
+        ///
+        /// Returns `Some(reason)` when the file should be kept out of the result.
+        fn dex_ownership(&self, bytes: &[u8]) -> Option<String> {
+            let package = self.target_package.as_deref()?;
+            let parser = match DexParser::new(bytes) {
+                Ok(parser) => parser,
+                // A file that cannot be parsed is left alone: dropping it here
+                // would hide a real capture from the user.
+                Err(_) => return None,
+            };
+            let prefix = format!("L{};", package.replace('.', "/"));
+            let own_prefix = format!("L{}/", package.replace('.', "/"));
+            let hierarchy = parser.class_hierarchy();
+            if hierarchy.is_empty() {
+                return None;
+            }
+            let owns_class = hierarchy.iter().any(|(descriptor, _)| {
+                *descriptor == prefix || descriptor.starts_with(&own_prefix)
+            });
+            if owns_class {
+                None
+            } else {
+                Some(format!("no class declared by {package}"))
             }
         }
 
@@ -1482,6 +1522,25 @@ mod imp {
                     return;
                 }
             }
+            // Ownership check: a DEX that declares none of the target's classes
+            // belongs to the framework or a shared library, whatever path it was
+            // mapped from. This runs after the path filter because it needs the
+            // parsed class table, and it is what keeps framework DEX files out of
+            // the result on devices whose framework maps look like app storage.
+            if let Some(reason) = self.dex_ownership(&bytes) {
+                if self.trace {
+                    eprintln!("[~] skip foreign dex 0x{begin:x} ({reason})");
+                }
+                super::emit_jsonl_event(
+                    "warning",
+                    serde_json::json!({
+                        "kind": "dex-foreign",
+                        "message": format!("跳过不属于目标应用的 DEX：{reason}"),
+                        "bytes": size,
+                    }),
+                );
+                return;
+            }
             // Validate before taking any lock so parsing a large dex can't
             // block the other event handlers.
             if let Err(err) = DexParser::new(&bytes) {
@@ -1622,25 +1681,25 @@ mod imp {
             self.live_applications.read().unwrap().clone()
         }
 
-        /// Records an Application subclass when its constructor runs.
+        /// Records an Application subclass when its constructor actually runs.
         ///
-        /// A DEX scan can only say which classes *could* be the Application; the
-        /// framework instantiates exactly one, and calling its constructor is the
-        /// only proof of which one. Repeats are filtered by class name.
+        /// This is the runtime half of the answer: the framework instantiates one
+        /// Application per process, and only observing that construction proves
+        /// which class is live. Repeats are filtered by class name so a re-launch
+        /// does not duplicate the entry.
         fn record_live_application(&self, pid: u32, begin: u64, method: &str) {
-            if !method.ends_with(".<init>()") && !method.contains(".<init>(") {
-                return;
-            }
-            // `pretty_method` renders "void com.example.App.<init>()"; the class
-            // name is the part between the return type and the method name.
-            let Some(class_name) = method
-                .split_once(' ')
-                .map(|(_, rest)| rest)
-                .and_then(|rest| rest.split(".<init>").next())
-            else {
+            let Some((_, rest)) = method.split_once(' ') else {
                 return;
             };
-            let descriptor = format!("L{};", class_name.replace('.', "/"));
+            let Some(class_name) = rest.split(".<init>").next() else {
+                return;
+            };
+            if class_name.is_empty() {
+                return;
+            }
+            let descriptor = crate::application::class_to_descriptor(class_name);
+            // The chain comes from the DEX that declared the method, which is the
+            // only place a partially captured app still has its class table.
             let hierarchy: std::collections::BTreeMap<String, String> = self
                 .dex_cache
                 .read()
@@ -1649,7 +1708,8 @@ mod imp {
                 .and_then(|dex| DexParser::new(dex).ok())
                 .map(|parser| parser.class_hierarchy().into_iter().collect())
                 .unwrap_or_default();
-            if !crate::application::is_live_application(&descriptor, "<init>", &hierarchy) {
+            let chain = crate::application::chain_for(&descriptor, &hierarchy);
+            if !crate::application::is_application_constructor(&descriptor, "<init>", &chain) {
                 return;
             }
             {
@@ -1658,12 +1718,13 @@ mod imp {
                     return;
                 }
             }
-            let chain = crate::application::chain_for(&descriptor, &hierarchy);
             let wraps = chain
                 .iter()
-                .filter(|link| link.ends_with("Application"))
+                .filter(|link| {
+                    link.as_str() != "android.app.Application" && link.ends_with("Application")
+                })
                 .count()
-                > 1;
+                > 0;
             self.live_applications
                 .write()
                 .unwrap()
@@ -1975,6 +2036,7 @@ mod imp {
             );
             let state = DumpState::new(
                 config.out.clone(),
+                config.package_name.clone(),
                 config.trace,
                 config.native_buffer_scan,
                 false,
@@ -2036,54 +2098,6 @@ mod imp {
             )?;
         layout_map.insert(0, runtime_layout, 0)?;
         println!("[+] Filtering on uid {}", config.uid);
-
-        // A uprobe on libart.so is process-wide once attached: every app that
-        // starts afterwards runs through the instrumented interpreter while the
-        // probe is live. Attaching before the target process exists therefore
-        // instruments unrelated apps, which can crash them and slow the device.
-        // Wait for the target to be running so the probe footprint stays bounded
-        // to that one process.
-        if config.probe_mode.uses_bpf() {
-            let target_pid = match config.pid {
-                Some(pid) => {
-                    if config.wait_for_target {
-                        wait_for_process(pid, config.package_name.as_deref());
-                    }
-                    Some(pid as i32)
-                }
-                None => match wait_for_uid(
-                    config.uid,
-                    Some(&config.package_name),
-                    config.wait_for_target,
-                ) {
-                    Some(pids) => {
-                        println!("[+] Target process detected: pid {pids:?}");
-                        // Scope probes to the app's main process: its UID's
-                        // lowest pid, which is the one ART initialises first.
-                        pids.iter().min().map(|pid| *pid as i32)
-                    }
-                    None => {
-                        println!(
-                            "[!] 目标应用还没在运行：先打开它，再回来点开始。没有目标进程时不会挂探针，避免影响其他应用。"
-                        );
-                        None
-                    }
-                },
-            };
-            match target_pid {
-                Some(pid) => {
-                    PROBE_TARGET_PID.store(pid, std::sync::atomic::Ordering::Release);
-                    println!("[+] 探针只作用于 pid {pid}");
-                }
-                None => {
-                    anyhow::bail!(
-                        "目标应用没有在运行：{}\
-                         请先在手机上打开要脱壳的应用，再回来点开始采集。",
-                        config.package_name.as_deref().unwrap_or("（未知包名）")
-                    );
-                }
-            }
-        }
 
         let mut attached_art = 0usize;
         if config.probe_mode.attaches_interpreter() {
@@ -2237,6 +2251,7 @@ mod imp {
 
         let state = Arc::new(DumpState::new(
             config.out.clone(),
+            config.package_name.clone(),
             config.trace,
             config.native_buffer_scan,
             config.native_elf_scan,
@@ -2247,6 +2262,52 @@ mod imp {
         // the first Ctrl+C; whatever is left in flight gets reaped on process exit.
         if config.maps_scan {
             let _ = state.spawn_maps_scan(config.uid, config.pid);
+        }
+
+        // Probes are attached but there is no target process yet. Announce that
+        // the instrumentation is armed so the host can launch the app now: the
+        // Application constructor runs within the first moments of process start,
+        // so attaching after the launch would always miss it.
+        super::emit_jsonl_event(
+            "progress",
+            serde_json::json!({"stage": "armed", "message": "probes attached; launch the target"}),
+        );
+        if config.probe_mode.uses_bpf() {
+            let target_pid = match config.pid {
+                Some(pid) => {
+                    if config.wait_for_target {
+                        wait_for_process(pid, config.package_name.as_deref());
+                    }
+                    Some(pid as i32)
+                }
+                None => match wait_for_uid(
+                    config.uid,
+                    Some(&config.package_name),
+                    config.wait_for_target,
+                ) {
+                    Some(pids) => {
+                        println!("[+] Target process detected: pid {pids:?}");
+                        pids.iter().min().map(|pid| *pid as i32)
+                    }
+                    None => None,
+                },
+            };
+            match target_pid {
+                Some(pid) => {
+                    PROBE_TARGET_PID.store(pid, std::sync::atomic::Ordering::Release);
+                    println!("[+] 探针只作用于 pid {pid}");
+                    super::emit_jsonl_event(
+                        "progress",
+                        serde_json::json!({"stage": "attached", "message": format!("scoped to pid {pid}")}),
+                    );
+                }
+                None => {
+                    anyhow::bail!(
+                        "目标应用没有在运行：{}。请先打开要脱壳的应用，再回来点开始采集。",
+                        config.package_name.as_deref().unwrap_or("（未知包名）")
+                    );
+                }
+            }
         }
 
         let mut events =
@@ -3208,9 +3269,7 @@ mod imp {
         package: Option<&str>,
         live: Vec<crate::application::LiveApplication>,
     ) {
-        let candidates = crate::application::scan_directory(dir);
-        let report =
-            crate::application::render_report(&candidates, &live, package.unwrap_or("(unknown)"));
+        let report = crate::application::render_report(&live, package.unwrap_or("(unknown)"));
         let path = dir.join("real_application.txt");
         if let Err(error) = std::fs::write(&path, report) {
             eprintln!("[!] 无法写入 {}: {error}", path.display());
@@ -3221,12 +3280,12 @@ mod imp {
             serde_json::json!({
                 "path": path.display().to_string(),
                 "kind": "application-report",
-                "validation": format!("{} 个 Application 候选", candidates.len())
+                "validation": format!("运行时观测到 {} 个 Application", live.len())
             }),
         );
         println!(
-            "[+] real_application.txt: {} 个 Application 候选",
-            candidates.len()
+            "[+] real_application.txt: 运行时观测到 {} 个 Application",
+            live.len()
         );
     }
 
@@ -3538,7 +3597,7 @@ mod imp {
         #[test]
         fn incomplete_read_is_written_only_as_partial_with_manifest() {
             let dir = tempfile::tempdir().unwrap();
-            let state = DumpState::new(dir.path().into(), false, false, false);
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
             // A capture smaller than a DEX header is quarantined as an invalid
             // identity, so use a realistic length for the coverage assertion.
             let size = 0x80u32;
@@ -3601,7 +3660,7 @@ mod imp {
         #[test]
         fn same_address_isolated_by_process_through_json_output() {
             let dir = tempfile::tempdir().unwrap();
-            let state = DumpState::new(dir.path().into(), false, false, false);
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
             // Identical contents must still retain both process identities.
             for pid in [101, 202] {
                 state.save_dex(
@@ -3626,7 +3685,7 @@ mod imp {
         #[test]
         fn interleaved_chunks_do_not_mix_processes() {
             let dir = tempfile::tempdir().unwrap();
-            let state = DumpState::new(dir.path().into(), false, false, false);
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
             let a = test_dex(1);
             let b = test_dex(2);
             state.handle_dex_chunk(&chunk_event(101, 0, &a[..56]));
@@ -3643,7 +3702,7 @@ mod imp {
         #[test]
         fn changed_content_quarantines_bytecode_without_overwriting_original() {
             let dir = tempfile::tempdir().unwrap();
-            let state = DumpState::new(dir.path().into(), false, false, false);
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
             state.save_dex(
                 Some(101),
                 0x1000,
@@ -3670,7 +3729,7 @@ mod imp {
         #[test]
         fn conflicting_chunks_and_size_changes_are_quarantined() {
             let dir = tempfile::tempdir().unwrap();
-            let state = DumpState::new(dir.path().into(), false, false, false);
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
             state.handle_dex_chunk(&chunk_event(101, 0, &test_dex(1)[..56]));
             state.handle_dex_chunk(&chunk_event(101, 0, &test_dex(2)[..56]));
             assert!(state.pending_dex.read().unwrap().is_empty());
@@ -3683,7 +3742,7 @@ mod imp {
         #[test]
         fn invalid_chunk_range_does_not_allocate_or_panic() {
             let dir = tempfile::tempdir().unwrap();
-            let state = DumpState::new(dir.path().into(), false, false, false);
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
             state.handle_dex_chunk(&chunk_event(101, u32::MAX, &[1, 2]));
             assert!(state.pending_dex.read().unwrap().is_empty());
         }

@@ -66,6 +66,8 @@ class MainActivity : AppCompatActivity() {
     // list is the easiest way for this screen to grow without limit.
     private val logLines = ArrayList<String>(LOG_CAP)
     private var artifactsFound = 0
+    /** Target awaiting the core's "armed" signal, as (package, userId). */
+    private var pendingLaunch: Pair<String, Int>? = null
     private var progressPercent = 0
     private var logDirty = false
     private val logFlush = Runnable {
@@ -252,10 +254,10 @@ class MainActivity : AppCompatActivity() {
         CaptureService.start(this, getString(R.string.status_starting))
         OverlayBallService.start(this)
 
-        // Bring the target to the foreground. Probes are process-wide once
-        // attached, so the target must already be running; launching it here
-        // removes the guesswork about ordering.
-        launchTarget(app.packageName, app.userId)
+        // The target is launched when the core reports "armed", not here: the
+        // Application constructor runs in the first moments of process start, so
+        // starting the app before the probes exist means never observing it.
+        pendingLaunch = app.packageName to app.userId
 
         artifactsFound = 0
         progressPercent = 0
@@ -469,6 +471,14 @@ class MainActivity : AppCompatActivity() {
         // Stage names come from the core; map them to what the user needs to see
         // so the panel never shows a raw identifier like "draining".
         when (event.stage) {
+            "armed" -> {
+                statusText.text = getString(R.string.stage_armed)
+                progressPercent = 5
+                // Probes are attached now; launching here is what makes the
+                // Application construction observable at runtime.
+                pendingLaunch?.let { (pkg, user) -> launchTarget(pkg, user) }
+                pendingLaunch = null
+            }
             "draining" -> { statusText.text = getString(R.string.stage_draining); progressPercent = 96 }
             "flush" -> { statusText.text = getString(R.string.stage_flush); progressPercent = 97 }
             "repair" -> { statusText.text = getString(R.string.stage_repair); progressPercent = 98 }

@@ -96,6 +96,7 @@
     <string name="status_ready">准备就绪</string>
     <string name="status_starting">正在启动采集程序</string>
     <string name="status_capturing">正在采集</string>
+    <string name="stage_armed">探针已就绪，正在启动目标应用</string>
     <string name="stage_draining">目标已退出，正在收尾</string>
     <string name="stage_flush">正在写入文件</string>
     <string name="stage_repair">正在修复 DEX</string>

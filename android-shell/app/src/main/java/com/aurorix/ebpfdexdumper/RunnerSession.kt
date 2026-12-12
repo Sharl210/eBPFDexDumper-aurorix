@@ -71,10 +71,13 @@ class RunnerSession(
             // A cloned app shares the package name with its owner but has its own
             // UID, so the UID is what actually selects the instance. Pass it when
             // known and keep the name only as a human-readable hint.
+            // A clone shares the package name with its owner but has its own UID,
+            // so the UID selects the instance. The name is passed as well: the
+            // report needs it to say which app a DEX belongs to, and the core uses
+            // `--uid` for targeting regardless of `-n`.
+            add("-n"); add(packageName)
             if (uid > 0) {
                 add("--uid"); add(uid.toString())
-            } else {
-                add("-n"); add(packageName)
             }
             add("-o"); add(outputDir)
             add("--probe-mode"); add(probeMode)

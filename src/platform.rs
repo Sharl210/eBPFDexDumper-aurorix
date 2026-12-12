@@ -26,6 +26,27 @@ pub fn package_name_from_pid(pid: u32) -> Option<String> {
 
 /// Strict whitelist for Android package identifiers before passing package
 /// names to privileged on-device commands.
+/// Returns the on-device path of a package's base APK.
+///
+/// `pm path` prints `package:/data/app/.../base.apk`; only the first entry (the
+/// base APK) is used, because split APKs carry no manifest of their own.
+pub fn apk_path_for_package(pkg: &str) -> Option<String> {
+    if !is_valid_android_package_name(pkg) {
+        return None;
+    }
+    if let Ok(output) = run_command("pm", &["path", pkg]) {
+        for line in output.lines() {
+            if let Some(path) = line.strip_prefix("package:") {
+                let path = path.trim();
+                if path.ends_with(".apk") {
+                    return Some(path.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn is_valid_android_package_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 255 {
         return false;
