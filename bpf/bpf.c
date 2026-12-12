@@ -462,7 +462,11 @@ void submit_method_event_with_bytecode(u64 begin, u32 pid, u32 size, u64 art_met
         method_evt->expected_code_bytes = codeitem_size;
         method_evt->capture_flags = 0;
         method_evt->code_begin = 0;
-        method_evt->dex_identity = dex_key(pid, begin, size).identity;
+        // The identity is resolved in user space. Reading it here cost the
+        // verifier a user-memory read on every method event, which pushed the
+        // program past the 1,000,000-instruction verification budget and made
+        // it fail to load with "BPF program is too large".
+        method_evt->dex_identity = METHOD_DEX_IDENTITY_UNRESOLVED;
         u64 code_item = 0;
         struct art_layout_t *layout = get_art_layout();
         u32 insns = 0;
@@ -540,7 +544,11 @@ void submit_method_event_with_bytecode(u64 begin, u32 pid, u32 size, u64 art_met
             method_evt->expected_code_bytes = 0;
             method_evt->capture_flags = 0;
             method_evt->code_begin = 0;
-            method_evt->dex_identity = dex_key(pid, begin, size).identity;
+            // The identity is resolved in user space. Reading it here cost the
+        // verifier a user-memory read on every method event, which pushed the
+        // program past the 1,000,000-instruction verification budget and made
+        // it fail to load with "BPF program is too large".
+        method_evt->dex_identity = METHOD_DEX_IDENTITY_UNRESOLVED;
             struct art_layout_t *layout = get_art_layout();
             u64 item = 0;
             u32 insns = 0;

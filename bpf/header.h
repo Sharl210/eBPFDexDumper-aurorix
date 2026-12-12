@@ -9,6 +9,10 @@
 #define MAX_ARGS_NUM 16
 #define MAX_PERCPU_BUFSIZE  (1 << 14)     // 16KB - kernel limit
 
+// Marker for a DEX identity the probe does not resolve itself. User space
+// replaces it with the checksum/signature word read from the same DEX.
+#define METHOD_DEX_IDENTITY_UNRESOLVED 0xFFFFFFFFFFFFFFFFULL
+
 // Dedup fingerprint sampling. The fingerprint exists so a method whose bytecode
 // is re-read unchanged is not submitted twice. Packers restore bytecode into the
 // same address with the same length, so hashing only the first bytes would treat
@@ -21,7 +25,9 @@
 // expanded into 8193 jumps and the object never loaded. Hashing every byte is
 // impossible for the same reason, so a change confined to the bytes between two
 // samples is not detected here; user space still compares the full bytecode
-// before treating a record as a duplicate.
+// before treating a record as a duplicate. This budget was measured on device:
+// 64 samples load, and the cost that actually broke the load was resolving the
+// DEX identity inside the probe, which now happens in user space.
 #define METHOD_FINGERPRINT_SAMPLES 64
 #define METHOD_FINGERPRINT_STRIDE 256
 // Highest sampling index the verifier must accept: the last payload byte that

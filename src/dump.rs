@@ -1201,8 +1201,24 @@ mod imp {
             } else {
                 None
             };
-            let generation_matches =
-                self.accept_method_generation(hdr.pid, hdr.begin, hdr.dex_identity);
+            // The BPF side reports an unresolved identity because reading it in
+            // the probe cost the verifier a user-memory read per method event and
+            // the program stopped loading. Resolve it here from the same DEX
+            // bytes instead; the value is identical to what the probe used to
+            // read (the checksum/signature word at begin + 8).
+            let identity = if hdr.dex_identity == u64::MAX {
+                let head = read_remote_range(hdr.pid, hdr.begin.saturating_add(8), 8);
+                if head.is_complete() && head.bytes.len() == 8 {
+                    let mut word = [0u8; 8];
+                    word.copy_from_slice(&head.bytes);
+                    u64::from_le_bytes(word)
+                } else {
+                    u64::MAX
+                }
+            } else {
+                hdr.dex_identity
+            };
+            let generation_matches = self.accept_method_generation(hdr.pid, hdr.begin, identity);
             let (bytecode, bytecode_complete) = match expanded.as_ref() {
                 Some(read) if read.is_complete() => (read.bytes.as_slice(), true),
                 Some(_) => (inline, false),
