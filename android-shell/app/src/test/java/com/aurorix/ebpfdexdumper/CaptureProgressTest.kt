@@ -150,7 +150,7 @@ class CaptureProgressTest {
             val now = 1_000L + second * 1_000L
             tracker.event("capturing", now)
             tracker.event("unpack", now, "unfinished", rounds = second.toLong(), pending = 0,
-                discovered = 40 + second, saved = 40 + second)
+                discovered = 40L + second, saved = 40L + second)
         }
         assertFalse(tracker.current.stopping)
         assertEquals(0, tracker.current.completed)
