@@ -4,10 +4,8 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Service
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -57,16 +55,14 @@ class OverlayBallService : Service() {
     private var ballY = 0
     private var anchorOnLeft = false
     private var dragging = false
-    private var status = ""
-    private var count = ""
-    private var percent = -1
-    private var stateReceiverRegistered = false
-    private val stateReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != ACTION_UPDATE) return
-            status = intent.getStringExtra(EXTRA_STATUS).orEmpty()
-            count = intent.getStringExtra(EXTRA_COUNT).orEmpty()
-            percent = intent.getIntExtra(EXTRA_PERCENT, -1).takeIf { it in 0..100 } ?: -1
+    private var stopText: TextView? = null
+    private var elapsed: android.widget.Chronometer? = null
+    private var rendered: CaptureState? = null
+    private val observer: (CaptureState) -> Unit = { state ->
+        val old = rendered
+        if (old == null || old.progress != state.progress || old.status != state.status ||
+            old.files != state.files || old.capturePageVisible != state.capturePageVisible ||
+            old.running != state.running || old.stopping != state.stopping) {
             applyState()
         }
     }
@@ -79,19 +75,8 @@ class OverlayBallService : Service() {
     override fun onCreate() {
         super.onCreate()
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        registerStateReceiver()
         refreshMetrics()
-    }
-
-    private fun registerStateReceiver() {
-        val filter = IntentFilter(ACTION_UPDATE)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(stateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            registerReceiver(stateReceiver, filter)
-        }
-        stateReceiverRegistered = true
+        CaptureStateStore.observe(observer)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -131,10 +116,11 @@ class OverlayBallService : Service() {
             return
         }
         refreshMetrics()
-        val frame = FrameLayout(this)
+        val frame = FrameLayout(this).apply { setBackgroundColor(android.graphics.Color.TRANSPARENT) }
         val surface = FrameLayout(this).apply {
+            // The window fits the shape exactly; a cast shadow would be clipped at its rectangular bounds.
+            elevation = 0f
             clipToOutline = true
-            elevation = Ui.dp(this@OverlayBallService, 8f).toFloat()
         }
         background = GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
@@ -188,8 +174,12 @@ class OverlayBallService : Service() {
     }
 
     private fun buildBall(): FrameLayout = FrameLayout(this).apply {
-        ballText = Ui.text(this@OverlayBallService, "…", Ui.sp(this@OverlayBallService, ballSize * 0.38f), Ui.ACCENT, true)
-            .apply { gravity = Gravity.CENTER }
+        ballText = Ui.text(this@OverlayBallService, "…", Ui.sp(this@OverlayBallService, ballSize * 0.30f), Ui.ACCENT, true)
+            .apply {
+                gravity = Gravity.CENTER
+                isSingleLine = true
+                includeFontPadding = false
+            }
         addView(ballText, FrameLayout.LayoutParams(-1, -1))
         isClickable = true
         isFocusable = true
@@ -205,8 +195,8 @@ class OverlayBallService : Service() {
             setPadding(px(0.055f), px(0.045f), px(0.055f), px(0.045f))
             isClickable = true
             val head = Ui.row(context).apply { gravity = Gravity.CENTER_VERTICAL }
-            titleText = Ui.text(context, getString(R.string.running), sp(0.105f), Ui.INK, true).apply {
-                isSingleLine = true
+            titleText = Ui.text(context, getString(R.string.running), sp(0.103f), Ui.INK, true).apply {
+                maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
             }
             head.addView(titleText, LinearLayout.LayoutParams(0, -2, 1f))
@@ -220,9 +210,10 @@ class OverlayBallService : Service() {
                 leftMargin = px(0.035f)
             })
             addView(head, LinearLayout.LayoutParams(-1, -2))
-            countText = Ui.mono(context, "—", sp(0.165f), Ui.ACCENT).apply {
+            countText = Ui.text(context, "—", sp(0.118f), Ui.ACCENT, true).apply {
                 isSingleLine = true
-                ellipsize = TextUtils.TruncateAt.END
+                setAutoSizeTextTypeUniformWithConfiguration(px(0.09f).coerceAtLeast(1),
+                    px(0.12f).coerceAtLeast(2), 1, android.util.TypedValue.COMPLEX_UNIT_PX)
             }
             addView(countText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(0.035f) })
             track = FrameLayout(context).apply {
@@ -236,17 +227,20 @@ class OverlayBallService : Service() {
                 ellipsize = TextUtils.TruncateAt.END
             }
             addView(detailText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(0.035f) })
-            val stop = Ui.text(context, getString(R.string.overlay_stop), sp(0.105f), Ui.SHEET, true).apply {
+            elapsed = android.widget.Chronometer(context).apply {
+                format = getString(R.string.elapsed_format)
+                setTextColor(Ui.MUTED)
+                textSize = sp(0.092f)
+            }
+            addView(elapsed, LinearLayout.LayoutParams(-1, -2))
+            stopText = Ui.text(context, getString(R.string.overlay_stop), sp(0.105f), Ui.SHEET, true).apply {
                 gravity = Gravity.CENTER
                 setPadding(0, px(0.065f), 0, px(0.065f))
                 background = Ui.round(Ui.ACCENT, 40f, context)
                 isFocusable = true
-                setOnClickListener {
-                    // 请求由会话宿主处理；不将隐藏/收起窗口冒充停止成功。
-                    sendBroadcast(Intent(ACTION_REQUEST_STOP).setPackage(packageName))
-                }
+                setOnClickListener { CaptureStateStore.onPanelStop?.invoke() }
             }
-            addView(stop, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(0.055f) })
+            addView(stopText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(0.055f) })
             setOnTouchListener(DragTouch(true))
         }
     }
@@ -275,6 +269,7 @@ class OverlayBallService : Service() {
         layout.x = (ballX + (panelX() - ballX) * p).roundToInt()
         layout.y = (ballY + (panelY() - ballY) * p).roundToInt()
         background?.cornerRadius = ballSize / 2f + (cornerPanel - ballSize / 2f) * p
+        card?.invalidateOutline()
         card?.invalidate()
         val contentGravity = Gravity.TOP or if (anchorOnLeft) Gravity.LEFT else Gravity.RIGHT
         ballLayer?.apply {
@@ -450,19 +445,30 @@ class OverlayBallService : Service() {
     }
 
     private fun applyState() {
-        if (root == null) return
-        titleText?.text = status.ifBlank { getString(R.string.running) }
-        countText?.text = count.ifBlank { "—" }
-        detailText?.text = if (percent >= 0) "$percent%" else ""
-        detailText?.visibility = if (percent >= 0) View.VISIBLE else View.GONE
-        ballText?.text = if (percent >= 0) "$percent%" else "…"
-        ballLayer?.contentDescription = "${status.ifBlank { getString(R.string.running) }}，${count.ifBlank { "暂无计数" }}，点按展开"
-        // 未知总量不渲染一个有确定长度的进度条，0%则确实为空而不是最小两像素。
-        track?.visibility = if (percent >= 0) View.VISIBLE else View.GONE
+        val frame = root ?: return
+        val state = CaptureStateStore.state
+        rendered = state
+        frame.visibility = if (state.running && !(state.stopping && state.capturePageVisible)) View.VISIBLE else View.GONE
+        val run = state.progress ?: return
+        titleText?.text = state.status
+        countText?.text = "${run.phase} ${run.percent}%"
+        detailText?.text = "${run.completed}/${run.total} · ${getString(R.string.overlay_files, state.files)}"
+        ballText?.text = "${run.percent}%"
+        ballLayer?.contentDescription = "${state.description}，点按展开"
+        stopText?.apply {
+            setText(if (state.stopping) R.string.status_stopping else R.string.overlay_stop)
+            isEnabled = !state.stopping
+            alpha = if (state.stopping) 0.7f else 1f
+        }
+        elapsed?.apply {
+            if (base != run.startedAt) base = run.startedAt
+            if (state.running) start() else stop()
+        }
         val trackWidth = (panelW - (panelW * 0.055f).roundToInt() * 2).coerceAtLeast(0)
-        fill?.layoutParams = FrameLayout.LayoutParams(if (percent >= 0) trackWidth * percent / 100 else 0, -1)
+        fill?.layoutParams = FrameLayout.LayoutParams(trackWidth * run.percent / 100, -1)
+        val previousHeight = panelH
         measurePanel()
-        if (!dragging) applyProgress(progress)
+        if (panelH != previousHeight && !dragging) applyProgress(progress)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -478,6 +484,7 @@ class OverlayBallService : Service() {
         if (root == null) return
         dragging = false
         val surface = card ?: return
+        elapsed?.stop()
         surface.removeAllViews()
         ballLayer = buildBall()
         panelLayer = buildPanel()
@@ -503,6 +510,10 @@ class OverlayBallService : Service() {
         titleText = null
         countText = null
         detailText = null
+        stopText = null
+        elapsed?.stop()
+        elapsed = null
+        rendered = null
         track = null
         fill = null
         params = null
@@ -510,10 +521,7 @@ class OverlayBallService : Service() {
     }
 
     override fun onDestroy() {
-        if (stateReceiverRegistered) {
-            unregisterReceiver(stateReceiver)
-            stateReceiverRegistered = false
-        }
+        CaptureStateStore.remove(observer)
         dismiss()
         super.onDestroy()
     }
@@ -540,24 +548,12 @@ class OverlayBallService : Service() {
 
     companion object {
         private const val TAG = "CaptureOverlay"
-        const val ACTION_REQUEST_STOP = "com.aurorix.ebpfdexdumper.OVERLAY_REQUEST_STOP"
         private const val ACTION_SHOW = "com.aurorix.ebpfdexdumper.OVERLAY_SHOW"
-        const val ACTION_UPDATE = "com.aurorix.ebpfdexdumper.OVERLAY_UPDATE"
         private const val ACTION_HIDE = "com.aurorix.ebpfdexdumper.OVERLAY_HIDE"
-        private const val EXTRA_STATUS = "status"
-        private const val EXTRA_COUNT = "count"
-        private const val EXTRA_PERCENT = "percent"
 
         fun start(context: Context) {
             if (!android.provider.Settings.canDrawOverlays(context)) return
             context.startService(Intent(context, OverlayBallService::class.java).setAction(ACTION_SHOW))
-        }
-
-        /** percent=-1 表示没有可信分母；只能展示阶段和实际计数。 */
-        fun update(context: Context, status: String, count: String, percent: Int = -1) {
-            if (!android.provider.Settings.canDrawOverlays(context)) return
-            context.sendBroadcast(Intent(ACTION_UPDATE).setPackage(context.packageName)
-                .putExtra(EXTRA_STATUS, status).putExtra(EXTRA_COUNT, count).putExtra(EXTRA_PERCENT, percent))
         }
 
         fun stop(context: Context) {

@@ -18,13 +18,38 @@ data class CaptureState(
     val runnerPid: Long? = null,
     val completion: String? = null,
     val completionSuccess: Boolean? = null,
-    val logs: List<String> = emptyList(),
-)
+    val progress: CaptureProgress? = null,
+    val logRevision: Long = 0,
+    val capturePageVisible: Boolean = false,
+) {
+    val description: String get() = progress?.let { "$status · ${it.label}" } ?: status
+}
 
 object CaptureStateStore {
+    // Both services and the activity share the main looper. A tap must reach the
+    // owner synchronously, before Android decides whether to show the activity.
+    internal var onPanelStop: (() -> Unit)? = null
+
+    fun setCapturePageVisible(visible: Boolean) {
+        if (visible != state.capturePageVisible) publish(state.copy(capturePageVisible = visible))
+    }
     var state = CaptureState()
         private set
+    private val log = SessionLog()
     private val observers = LinkedHashSet<(CaptureState) -> Unit>()
+
+    fun begin(next: CaptureState, header: String) {
+        log.clear()
+        appendLog(header, next)
+    }
+
+    fun appendLog(line: String, next: CaptureState = state) {
+        log.append(line)
+        publish(next.copy(logRevision = state.logRevision + 1))
+    }
+
+    fun logPreview() = log.preview()
+    fun logSnapshot() = log.snapshot()
     // Accessed exclusively on Android's main thread.
     fun publish(next: CaptureState) {
         state = next

@@ -28,6 +28,9 @@ data class RunnerEvent(
     val launchReady: Boolean?,
     val probeMode: String?,
     val attachedArt: Long?,
+    val checksPassed: Int?,
+    val checksRequired: Int?,
+    val reason: String?,
 )
 
 /** Events and exit are ordered on one reader; diagnostic pumps may call concurrently. */
@@ -296,11 +299,14 @@ object RunnerEventParser {
                 sha256 = json.optString("sha256").takeIf { it.isNotEmpty() },
                 validation = json.optString("validation").takeIf { it.isNotEmpty() },
                 success = if (json.has("success")) json.optBoolean("success") else null,
-                files = if (json.has("files")) json.optLong("files") else null,
+                files = json.optLong("files", -1L).takeIf { it >= 0L },
                 pid = if (json.has("runner_pid")) json.optLong("runner_pid") else if (json.has("pid")) json.optLong("pid") else null,
                 status = json.optString("status").takeIf { it.isNotEmpty() },
                 launchReady = if (json.has("launch_ready")) json.optBoolean("launch_ready") else null,
                 probeMode = json.optString("probe_mode").takeIf { it.isNotEmpty() && it != "null" },
+                checksPassed = json.optInt("checks_passed", -1).takeIf { it >= 0 },
+                checksRequired = json.optInt("checks_required", -1).takeIf { it > 0 },
+                reason = json.optString("reason").takeIf { it.isNotBlank() && it != "null" },
                 attachedArt = if (json.has("attached_art") && !json.isNull("attached_art")) {
                     json.optLong("attached_art")
                 } else {

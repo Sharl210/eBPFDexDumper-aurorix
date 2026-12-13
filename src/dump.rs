@@ -3076,10 +3076,38 @@ mod imp {
             .is_some_and(|text| matches!(text.trim(), "stop" | "request_stop"))
     }
 
+    const REQUIRED_CHECKS: u64 = 2;
+
+    /// Only completed rounds wholly after the last reset can count. A poll that
+    /// sees both a change and a completion cannot establish their ordering.
+    #[derive(Default)]
+    struct StabilityChecks {
+        passed: u64,
+        discard_active: bool,
+    }
+
+    impl StabilityChecks {
+        fn observe(&mut self, finished: u64, active: bool, reset: bool) {
+            if reset {
+                self.passed = 0;
+                self.discard_active = active;
+            } else if finished > 0 {
+                let valid = finished.saturating_sub(u64::from(self.discard_active));
+                self.discard_active = false;
+                self.passed = self.passed.saturating_add(valid).min(REQUIRED_CHECKS);
+            }
+        }
+
+        fn ready(&self) -> bool {
+            self.passed == REQUIRED_CHECKS
+        }
+    }
+
     #[derive(Default)]
     struct ScanProgress {
         rounds: u64,
         active: bool,
+        interrupted: bool,
         failed: bool,
         mapping_version: u64,
     }
@@ -3147,6 +3175,8 @@ mod imp {
                     progress.active = false;
                     if complete && keep_running() {
                         progress.rounds += 1;
+                    } else {
+                        progress.interrupted = true;
                     }
                     drop(progress);
                     // Inter-round pacing bounds sustained I/O, not coverage.
@@ -3234,7 +3264,8 @@ mod imp {
         let mut last_activity = 0;
         let mut last_round = 0;
         let mut last_mapping_version = 0;
-        let mut quiet_rounds = 0;
+        let mut checks = StabilityChecks::default();
+        let mut last_status = None;
         let mut capture_error: Option<anyhow::Error> = None;
         let mut stop_reason = "requested";
         while !initial.is_empty() && keep_running() && !control_requested(&config) {
@@ -3245,9 +3276,8 @@ mod imp {
                     break;
                 }
             };
-            if current != identities {
-                last_change = std::time::Instant::now();
-                quiet_rounds = 0;
+            let mut changed = current != identities;
+            if changed {
                 // Detach before any PID can be rebound to a different birth identity.
                 captures.retain(|identity, capture| {
                     if current.contains(identity) {
@@ -3342,38 +3372,35 @@ mod imp {
             }
             let count = state.produced_count();
             let activity = state.activity.load(std::sync::atomic::Ordering::Acquire);
-            if activity != last_activity {
-                last_activity = activity;
-                last_change = std::time::Instant::now();
-                quiet_rounds = 0;
-            }
+            changed |= activity != last_activity || count != last_count;
+            last_activity = activity;
             if count != last_count {
                 last_count = count;
-                last_change = std::time::Instant::now();
-                quiet_rounds = 0;
                 super::emit_jsonl_event(
                     "progress",
                     serde_json::json!({"stage":"capturing","files":count}),
                 );
             }
-            let mut scanning = false;
-            if let Some(scanner) = &scanner {
-                let progress = scanner.progress.lock().unwrap();
-                scanning = progress.active;
-                if progress.mapping_version != last_mapping_version {
-                    last_mapping_version = progress.mapping_version;
-                    last_change = std::time::Instant::now();
-                    quiet_rounds = 0;
-                }
-                if progress.rounds != last_round {
-                    quiet_rounds += progress.rounds - last_round;
-                    last_round = progress.rounds;
-                }
+            let (finished, scanning, interrupted) = if let Some(worker) = &scanner {
+                let mut progress = worker.progress.lock().unwrap();
+                changed |= progress.mapping_version != last_mapping_version;
+                last_mapping_version = progress.mapping_version;
+                let finished = progress.rounds - last_round;
+                last_round = progress.rounds;
+                (
+                    finished,
+                    progress.active,
+                    std::mem::take(&mut progress.interrupted),
+                )
             } else {
-                // Without maps, a full drained event-poll is the observation round.
-                quiet_rounds += 1;
+                // The explicit idle mode can count a drained poll. Adaptive mode cannot.
+                (u64::from(config.idle_seconds != 0), false, false)
+            };
+            if changed {
+                last_change = std::time::Instant::now();
             }
-            if identities.is_empty() {
+            let absent_now = identities.is_empty();
+            if absent_now {
                 let absent = absent_since.get_or_insert_with(std::time::Instant::now);
                 if config.auto_stop && absent.elapsed() >= Duration::from_secs(2) {
                     stop_reason = "target_exited";
@@ -3382,32 +3409,68 @@ mod imp {
             } else {
                 absent_since = None;
             }
-            let content_quiet = state.seconds_since_output() >= config.idle_seconds;
-            let observation_ready = if config.idle_seconds == 0 {
-                // Adaptive completion is based on two whole unchanged scans,
-                // not two 50ms polls (which cannot prove maps stability).
-                scanner.is_some() && quiet_rounds >= 2
-            } else {
-                quiet_rounds >= 2
-                    && last_change.elapsed() >= Duration::from_secs(config.idle_seconds)
-            };
-            if config.auto_stop
-                && count > 0
-                && observation_ready
-                && !scanning
-                && content_quiet
-                && state.pending_dex.read().unwrap().is_empty()
-            {
+            let adaptive = config.idle_seconds == 0;
+            let unavailable = adaptive
+                && scanner
+                    .as_ref()
+                    .and_then(|worker| worker.handle.as_ref())
+                    .is_none_or(thread::JoinHandle::is_finished);
+            let pending = count > 0 && !state.pending_dex.read().unwrap().is_empty();
+            checks.observe(
+                finished,
+                scanning,
+                changed || interrupted || absent_now || unavailable || count == 0 || pending,
+            );
+            let idle = adaptive
+                || (last_change.elapsed() >= Duration::from_secs(config.idle_seconds)
+                    && state.seconds_since_output() >= config.idle_seconds);
+            let ready = checks.ready() && !scanning && idle;
+            if config.auto_stop && adaptive {
+                let reason = if absent_now {
+                    "absent"
+                } else if unavailable {
+                    "unavailable"
+                } else if interrupted {
+                    "incomplete"
+                } else if count == 0 {
+                    "no_output"
+                } else if pending {
+                    "pending"
+                } else if changed {
+                    "changed"
+                } else if scanning {
+                    "checking"
+                } else if ready {
+                    "ready"
+                } else {
+                    "waiting"
+                };
+                let status = (checks.passed, reason);
+                if last_status != Some(status) {
+                    last_status = Some(status);
+                    super::emit_jsonl_event(
+                        "progress",
+                        serde_json::json!({
+                            "stage":"stability", "checks_passed":checks.passed,
+                            "checks_required":REQUIRED_CHECKS, "reason":reason
+                        }),
+                    );
+                }
+            }
+            if config.auto_stop && ready {
                 stop_reason = "observation_quiet";
                 break;
             }
             thread::sleep(Duration::from_millis(50));
         }
+        if capture_error.is_some() {
+            stop_reason = "error";
+        }
         super::emit_jsonl_event(
             "progress",
             serde_json::json!({
                 "stage":"draining", "reason":stop_reason,
-                "message":"本轮已稳定；已排空可见数据，不代表未执行的方法已被捕获"
+                "message":"正在停止并处理剩余数据，尚未确认结果"
             }),
         );
         // Both producers stop before any output is sealed or repaired.
@@ -3497,7 +3560,8 @@ mod imp {
                 "attached_art": outcome.attached_art,
                 "target_elf_class": TARGET_ELF_CLASS, "runner_abi": RUNNER_ABI,
                 "abi_scope": ABI_SCOPE,
-                "success":status == "completed", "coverage":"本轮已稳定的可见数据；未执行的方法未被证明捕获"
+                "success":status == "completed", "reason":stop_reason,
+                "coverage":"仅反映本次已观察到的数据，不代表完整覆盖"
             }),
         );
         Ok(outcome)
@@ -4523,6 +4587,37 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn stability_never_counts_a_poll_or_a_round_crossing_a_change() {
+            let mut checks = StabilityChecks::default();
+            checks.observe(1, false, false);
+            for _ in 0..200 {
+                checks.observe(0, false, false);
+            }
+            assert_eq!(checks.passed, 1);
+            checks.observe(1, false, true);
+            assert_eq!(checks.passed, 0);
+            checks.observe(0, true, true);
+            checks.observe(1, false, false);
+            assert_eq!(checks.passed, 0);
+            checks.observe(1, false, false);
+            assert!(!checks.ready());
+            checks.observe(1, false, false);
+            assert!(checks.ready());
+            checks.observe(1, false, false);
+            assert_eq!(checks.passed, REQUIRED_CHECKS);
+        }
+
+        #[test]
+        fn incomplete_check_breaks_the_streak_even_without_new_output() {
+            let mut checks = StabilityChecks::default();
+            checks.observe(1, false, false);
+            checks.observe(0, false, true);
+            checks.observe(1, false, false);
+            assert_eq!(checks.passed, 1);
+            assert!(!checks.ready());
+        }
 
         #[test]
         fn only_enoent_with_missing_process_is_a_benign_attach_race() {

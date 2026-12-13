@@ -65,15 +65,12 @@ class MainActivity : AppCompatActivity() {
     private var rootGranted = false
     private var running = false
     private var selectedTab = TAB_CAPTURE
-    // Bounded buffer: a long run emits thousands of events, and an unbounded
-    // list is the easiest way for this screen to grow without limit.
-    private val logLines = ArrayList<String>(LOG_CAP)
+    private var resumed = false
+    private var logRevision = -1L
     private var logDirty = false
     private val logFlush = Runnable {
-        if (logDirty) {
-            logDirty = false
-            logView.text = logLines.joinToString("\n")
-        }
+        logDirty = false
+        logView.text = CaptureStateStore.logPreview()
     }
 
     private val pickTarget = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -110,6 +107,7 @@ class MainActivity : AppCompatActivity() {
         statusText = findViewById(R.id.statusText)
         statusBar = findViewById(R.id.statusBar)
         logView = findViewById(R.id.logView)
+        findViewById<Button>(R.id.copyLogButton).setOnClickListener { copyLog() }
         startButton = findViewById(R.id.startButton)
         modeGroup = findViewById(R.id.modeGroup)
         modeGroup.check(prefs.mode.radioButtonId(
@@ -171,7 +169,26 @@ class MainActivity : AppCompatActivity() {
         renderTarget()
         renderModeSummary()
         showTab(savedInstanceState?.getInt("selectedTab", TAB_CAPTURE) ?: TAB_CAPTURE)
+        showRequestedPage(intent)
         if (!CaptureStateStore.state.running) checkRootQuietly()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        showRequestedPage(intent)
+    }
+
+    private fun showRequestedPage(intent: Intent) {
+        if (intent.action != ACTION_SHOW_CAPTURE) return
+        intent.action = null
+        showTab(TAB_CAPTURE)
+        // The previous scroll position may be deep inside a long session log.
+        statusText.post {
+            val area = android.graphics.Rect()
+            statusText.getDrawingRect(area)
+            statusText.requestRectangleOnScreen(area, true)
+        }
     }
 
     /**
@@ -215,6 +232,7 @@ class MainActivity : AppCompatActivity() {
         tabCapture.isSelected = selectedTab == TAB_CAPTURE
         tabSettings.isSelected = selectedTab == TAB_SETTINGS
         supportActionBar?.title = getString(if (selectedTab == TAB_CAPTURE) R.string.tab_work else R.string.tab_settings)
+        if (resumed) CaptureStateStore.setCapturePageVisible(selectedTab == TAB_CAPTURE)
         if (selectedTab == TAB_SETTINGS) renderBatteryCard()
     }
     /** Asks the device's superuser manager for one root shell and remembers the answer. */
@@ -404,19 +422,47 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private val stateObserver: (CaptureState) -> Unit = { state ->
+    private var displayed: CaptureState? = null
+    private val stateObserver: (CaptureState) -> Unit = render@{ state ->
+        if (logRevision != state.logRevision) {
+            logRevision = state.logRevision
+            scheduleLogRefresh()
+        }
+        val old = displayed
+        if (old != null && old.request === state.request && old.progress == state.progress &&
+            old.status == state.status && old.files == state.files && old.running == state.running &&
+            old.stopping == state.stopping) return@render
+        displayed = state
         running = state.running
         state.request?.let { request ->
-            if (selected == null || state.running) {
+            if (selected == null || (state.running && old?.request !== request)) {
                 selected = InstalledApp(request.packageName, request.label, request.versionName, request.uid,
                     false, request.userId, request.isClone)
                 renderTarget()
             }
         }
-        statusText.text = state.status
+        val progress = state.progress
+        statusText.text = if (state.request == null) state.status else
+            "${state.description}\n${getString(R.string.overlay_files, state.files)}"
         statusBar.visibility = if (state.running) View.VISIBLE else View.GONE
-        statusBar.isIndeterminate = true
-        startButton.text = getString(if (state.running) R.string.stop else R.string.start)
+        statusBar.isIndeterminate = progress == null
+        statusBar.progress = progress?.percent ?: 0
+        val timer = findViewById<android.widget.Chronometer>(R.id.elapsedTime)
+        if (state.running && progress != null) {
+            if (timer.base != progress.startedAt || timer.visibility != View.VISIBLE) {
+                timer.base = progress.startedAt
+                timer.visibility = View.VISIBLE
+                timer.start()
+            }
+        } else {
+            timer.stop()
+            timer.visibility = View.GONE
+        }
+        startButton.text = getString(when {
+            state.stopping -> R.string.status_stopping
+            state.running -> R.string.stop
+            else -> R.string.start
+        })
         startButton.isEnabled = !state.stopping
         modeGroup.isEnabled = !state.running
         traceSwitch.isEnabled = !state.running
@@ -426,9 +472,6 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.rootCheckButton).isEnabled = !state.running
         findViewById<View>(R.id.batteryButton).isEnabled = !state.running
         findViewById<View>(R.id.targetRow).isEnabled = !state.running
-        logLines.clear()
-        logLines.addAll(state.logs)
-        scheduleLogRefresh()
     }
 
     private fun scheduleLogRefresh() {
@@ -438,11 +481,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun appendLog(line: String) {
-        if (line.isBlank()) return
-        logLines.add(line)
-        if (logLines.size > LOG_CAP) logLines.subList(0, logLines.size - LOG_CAP).clear()
-        scheduleLogRefresh()
+    private fun appendLog(line: String) = CaptureStateStore.appendLog(line)
+
+    private fun copyLog() {
+        val text = CaptureStateStore.logSnapshot()
+        if (text.isBlank()) return toast(getString(R.string.log_empty))
+        runCatching {
+            val clip = android.content.ClipData.newPlainText(getString(R.string.session_log), text)
+            clip.description.extras = android.os.PersistableBundle().apply {
+                putBoolean("android.content.extra.IS_SENSITIVE", true)
+            }
+            checkNotNull(getSystemService(android.content.ClipboardManager::class.java)).setPrimaryClip(clip)
+        }.onSuccess { toast(getString(R.string.log_copied)) }
+            .onFailure { toast(getString(R.string.log_copy_failed)) }
     }
 
     private fun stopRun() {
@@ -450,8 +501,16 @@ class MainActivity : AppCompatActivity() {
             .onFailure { appendLog("无法提交停止请求：${it.message}") }
     }
 
+    override fun onPause() {
+        resumed = false
+        CaptureStateStore.setCapturePageVisible(false)
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
+        resumed = true
+        CaptureStateStore.setCapturePageVisible(selectedTab == TAB_CAPTURE)
         // Coming back from the system battery screen: the card should disappear
         // once the exemption is in place.
         renderBatteryCard()
@@ -461,11 +520,15 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
-    private companion object {
-        const val TAB_CAPTURE = 0
-        const val TAB_SETTINGS = 1
-        /** Keeps the on-screen log bounded; older lines are dropped first. */
-        const val LOG_CAP = 200
+    companion object {
+        private const val TAB_CAPTURE = 0
+        private const val TAB_SETTINGS = 1
+        private const val ACTION_SHOW_CAPTURE = "com.aurorix.ebpfdexdumper.SHOW_CAPTURE"
+
+        fun captureIntent(context: android.content.Context): Intent = Intent(context, MainActivity::class.java)
+            .setAction(ACTION_SHOW_CAPTURE)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
