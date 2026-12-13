@@ -463,12 +463,16 @@ class OverlayBallService : Service() {
         detailText?.text = when {
             work != null -> "写入 ${work.written} · 失败 ${work.failed}\n跳过重复 ${work.skipped}"
             run.stopping -> listOfNotNull(stopLabel(run.reason), "原始写入 ${state.files} 个").joinToString("\n")
-            else -> listOfNotNull(state.outputs.size, run.rounds?.let { "已检查 $it 轮" },
-                run.pending?.let { "待处理 $it 项" }).joinToString("\n")
+            else -> listOfNotNull(run.discovered?.takeIf { it > 0 }?.let { total ->
+                "已发现 $total 个 DEX" + (run.saved?.let { "\n已完整落盘 ${minOf(it, total)} 个" } ?: "")
+            }, run.pending?.takeIf { it > 0 }?.let { "待拼装 $it 项" },
+                state.outputs.size).joinToString("\n")
         }
+        val unpackTotal = run.discovered?.takeIf { it > 0 }
         ballText?.text = when {
             percent != null -> "$percent%"
             run.stopping -> "收尾"
+            unpackTotal != null -> "${minOf(run.saved ?: 0, unpackTotal)}/$unpackTotal"
             state.files > 0 -> "${state.files}个"
             else -> "等待"
         }
@@ -479,7 +483,7 @@ class OverlayBallService : Service() {
             alpha = if (state.stopping) 0.7f else 1f
         }
         elapsed?.apply {
-            if (base != run.startedAt) base = run.startedAt
+            if (base != run.sessionStartedAt) base = run.sessionStartedAt
             if (state.running) start() else stop()
         }
         val trackWidth = (panelW - (panelW * 0.055f).roundToInt() * 2).coerceAtLeast(0)

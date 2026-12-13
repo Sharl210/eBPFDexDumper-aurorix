@@ -85,15 +85,6 @@ struct DumpArgs {
     #[arg(long, value_name = "PATH")]
     control_file: Option<PathBuf>,
 
-    /// The Android host stops on an explicit request, target exit, or error, never quietness.
-    #[arg(long, hide = true)]
-    stop_on_exit_only: bool,
-
-    /// Finish after an adaptive quiet/stable scan decision. Zero uses the
-    /// adaptive two-round stability rule; `--no-auto-stop` disables it.
-    #[arg(long, default_value_t = 0)]
-    idle_seconds: u64,
-
     /// Print executed methods while dumping.
     #[arg(short, long)]
     trace: bool,
@@ -147,11 +138,12 @@ struct DumpArgs {
     #[arg(long, value_enum, default_value_t = ProbeModeArg::Full)]
     probe_mode: ProbeModeArg,
 
-    /// End the run by itself once the target process exits.
+    /// End the run by itself once unpacking is complete: every DEX the target
+    /// still maps is fully saved and that set stops growing.
     #[arg(long, default_value_t = true)]
     auto_stop: bool,
 
-    /// Keep dumping after the target exits (for --watch style use).
+    /// Keep dumping instead of ending automatically when unpacking completes.
     #[arg(long)]
     no_auto_stop: bool,
 
@@ -646,8 +638,6 @@ fn dispatch(cli: Cli) -> Result<Option<dump::RunOutcome>> {
                 auto_stop: args.auto_stop && !args.no_auto_stop,
                 wait_for_target: args.wait_for_target,
                 control_file: args.control_file,
-                stop_on_exit_only: args.stop_on_exit_only,
-                idle_seconds: args.idle_seconds,
                 probe_mode: args.probe_mode.into(),
                 libc: args.libc,
             };

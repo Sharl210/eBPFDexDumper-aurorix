@@ -53,6 +53,7 @@ data class CaptureState(
     val progress: CaptureProgress? = null,
     val logRevision: Long = 0,
     val capturePageVisible: Boolean = false,
+    val conflictingReports: Boolean = false,
 ) {
     val stopReason: String? get() = progress?.takeIf { it.stopping }?.reason
     val description: String get() = listOfNotNull(
@@ -61,9 +62,11 @@ data class CaptureState(
     ).joinToString(" · ")
     val details: String get() = buildList {
         add(description)
+        if (!running && (completion == "completed" || stopReason != null || conflictingReports)) {
+            add("是否采集完整：未确认")
+        }
         if (request == null) return@buildList
         add("原始累计写入 $files 个 · ${outputs.size}")
-        if (!running && stopReason != null) add("本次采集的覆盖范围未知")
         val current = progress
         if (current != null && current.repair != null) {
             val work = current.repair
@@ -73,9 +76,17 @@ data class CaptureState(
         outputs.issues.takeIf { it.isNotEmpty() }?.let { add(it) }
     }.joinToString("\n")
 
+    /** Replaying a result is harmless. A conflicting report invalidates success for this session. */
+    fun withResultReport(reportedStatus: String?, success: Boolean?): CaptureState {
+        val reported = reportedStatus ?: "failed"
+        if (completion == null) return copy(completion = reported, completionSuccess = success)
+        if (conflictingReports || (completion == reported && completionSuccess == success)) return this
+        return copy(conflictingReports = true)
+    }
+
     /** A clean process exit cannot override missing checkpoints or reported failures. */
     fun resultAtExit(code: Int, launchFailed: Boolean, confirmed: CaptureProgress?): String = when {
-        launchFailed || code != 0 || runnerPid == null || runnerPid <= 0 -> "failed"
+        conflictingReports || launchFailed || code != 0 || runnerPid == null || runnerPid <= 0 -> "failed"
         completion == "partial" -> "partial"
         completion == "no_data" -> "no_data"
         completion != "completed" || completionSuccess != true -> "failed"

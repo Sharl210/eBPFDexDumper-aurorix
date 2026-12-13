@@ -213,8 +213,11 @@ fn log_summary(fields: &serde_json::Value) -> String {
         "files",
         "rounds",
         "pending",
-        "checks_passed",
-        "checks_required",
+        "discovered",
+        "saved",
+        "registered",
+        "settled_rounds",
+        "settled_required",
         "total",
         "written",
         "failed",
@@ -658,7 +661,8 @@ pub struct DumpConfig {
     pub maps_scan: bool,
     pub native_buffer_scan: bool,
     pub native_elf_scan: bool,
-    /// End the run automatically once the target process exits.
+    /// End the run automatically once unpacking is complete: every DEX the
+    /// target still maps is fully saved and the set stops growing.
     pub auto_stop: bool,
     /// Wait for the target process before attaching probes, instead of failing
     /// fast when it is absent. The APK host uses this: it launches the target
@@ -667,10 +671,6 @@ pub struct DumpConfig {
     pub probe_mode: ProbeMode,
     pub libc: Option<PathBuf>,
     pub control_file: Option<PathBuf>,
-    /// For the Android host, automatic normal stop requires observed process exit.
-    pub stop_on_exit_only: bool,
-    /// Quiet observation window; zero uses consecutive stable complete scan rounds.
-    pub idle_seconds: u64,
 }
 
 /// ABI boundary for the checked-in eBPF object and ART register layout.
@@ -876,7 +876,6 @@ mod imp {
         /// changed. Used to decide that a run has finished producing output.
         produced: std::sync::atomic::AtomicU64,
         activity: std::sync::atomic::AtomicU64,
-        last_output_at: std::sync::Mutex<std::time::Instant>,
         /// Component factories whose constructor was observed running.
         factories: RwLock<Vec<crate::application::LiveComponentFactory>>,
         /// Distinct DEX addresses ART registered, used to state how much of the
@@ -1027,7 +1026,6 @@ mod imp {
                 captures_sealed: std::sync::Mutex::new(false),
                 produced: std::sync::atomic::AtomicU64::new(0),
                 activity: std::sync::atomic::AtomicU64::new(0),
-                last_output_at: std::sync::Mutex::new(std::time::Instant::now()),
                 factories: RwLock::new(Vec::new()),
                 registered_dexes: RwLock::new(HashSet::new()),
                 live_applications: RwLock::new(Vec::new()),
@@ -1360,7 +1358,6 @@ mod imp {
                 }
                 self.activity
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                *self.last_output_at.lock().unwrap() = std::time::Instant::now();
             }
         }
 
@@ -2417,22 +2414,11 @@ mod imp {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.produced
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if let Ok(mut slot) = self.last_output_at.lock() {
-                *slot = std::time::Instant::now();
-            }
         }
 
         /// How many files this run has written so far.
         fn produced_count(&self) -> u64 {
             self.produced.load(std::sync::atomic::Ordering::Relaxed)
-        }
-
-        /// Seconds since the last file was written.
-        fn seconds_since_output(&self) -> u64 {
-            self.last_output_at
-                .lock()
-                .map(|slot| slot.elapsed().as_secs())
-                .unwrap_or(0)
         }
 
         /// Snapshot of Application subclasses seen being constructed.
@@ -3118,95 +3104,90 @@ mod imp {
         }
     }
 
-    /// Remembers which concrete processes (PID *and* start time) were observed,
-    /// so the run can end on their real exit instead of on elapsed time or on a
-    /// quiet counter. A PID reused by a new process is not the old target.
+    /// What this run has actually unpacked so far. Unpacking is only finished
+    /// when DEX files have been saved, nothing is still being reassembled from
+    /// chunks, and every saved file is still completely on disk. A running app
+    /// never exits, so its exit says nothing about this: the DEX set going
+    /// still is the finish line, not the process going away.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct DexCaptureSnapshot {
+        saved: u64,
+        registered: u64,
+        pending: u64,
+    }
+
+    impl DexCaptureSnapshot {
+        fn settled(&self) -> bool {
+            self.saved > 0 && self.pending == 0
+        }
+    }
+
+    /// How many further complete rounds must repeat the same fully saved DEX
+    /// set, after the round that first established it, before unpacking counts
+    /// as finished.
+    const REQUIRED_SETTLED_ROUNDS: u64 = 2;
+
+    /// How long a run keeps waiting after the target stops being observable.
+    /// This is a give-up on a vanished target, and the result stays unconfirmed;
+    /// it is never treated as a finished copy.
+    const ABSENT_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// One DEX found in the target's maps: `(pid, begin, size)`.
+    type DexMapping = (u32, u64, u32);
+
+    /// The DEX set of one completed round together with what was saved for it.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct DexRound {
+        dexes: Vec<DexMapping>,
+        snapshot: DexCaptureSnapshot,
+    }
+
+    /// The finish line is not time and not silence: it is that every DEX the
+    /// target still maps is completely on disk, nothing is still being
+    /// reassembled, and two consecutive complete rounds agree on that set. A
+    /// copy that keeps growing resets the streak, so an app that is still
+    /// unpacking never looks finished.
     #[derive(Default)]
-    struct ObservedProcesses {
-        identities: std::collections::HashSet<ProcessIdentity>,
-        seen: bool,
+    struct DexSettle {
+        last: Option<DexRound>,
+        settled_rounds: u64,
     }
 
-    impl ObservedProcesses {
-        fn observe(&mut self, current: impl IntoIterator<Item = ProcessIdentity>) {
-            for identity in current {
-                self.seen = true;
-                self.identities.insert(identity);
+    impl DexSettle {
+        /// Returns true once the streak is complete. `unfinished` is how many
+        /// of the round's DEX addresses are not yet fully saved.
+        fn observe(
+            &mut self,
+            dexes: &[DexMapping],
+            unfinished: u64,
+            snapshot: DexCaptureSnapshot,
+            finished_rounds: u64,
+            interrupted: bool,
+        ) -> bool {
+            let current = DexRound {
+                dexes: dexes.to_vec(),
+                snapshot,
+            };
+            if interrupted || unfinished != 0 || !snapshot.settled() {
+                self.last = Some(current);
+                self.settled_rounds = 0;
+                return false;
             }
-        }
-
-        /// A single discovery miss is not proof of exit: only a lookup that
-        /// reports "no such process" removes an observed identity. A still
-        /// present identity, or one that cannot be inspected, keeps it alive.
-        fn all_exited(&mut self, lookup: impl Fn(u32) -> ProcessIdentityState) -> bool {
-            self.identities
-                .retain(|identity| match lookup(identity.pid) {
-                    ProcessIdentityState::Present(start_time) => start_time == identity.start_time,
-                    ProcessIdentityState::Gone => false,
-                    ProcessIdentityState::Unknown => true,
-                });
-            self.seen && self.identities.is_empty()
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum ProcessIdentityState {
-        Present(u64),
-        Gone,
-        Unknown,
-    }
-
-    /// Distinguishes "that exact process still runs" from "it is gone" and from
-    /// "cannot tell". A zombie has already finished its work, so it counts as
-    /// gone even while its /proc entry waits for the parent to reap it.
-    fn live_process_state(pid: u32) -> ProcessIdentityState {
-        let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => stat,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return ProcessIdentityState::Gone
+            if self.last.as_ref() != Some(&current) {
+                self.last = Some(current);
+                self.settled_rounds = 0;
+                return false;
             }
-            Err(_) => return ProcessIdentityState::Unknown,
-        };
-        let Some(rest) = stat.rsplit_once(") ").map(|(_, rest)| rest) else {
-            return ProcessIdentityState::Unknown;
-        };
-        let fields: Vec<_> = rest.split_whitespace().collect();
-        let Some(state) = fields.first() else {
-            return ProcessIdentityState::Unknown;
-        };
-        let Some(start_time) = fields.get(19).and_then(|field| field.parse().ok()) else {
-            return ProcessIdentityState::Unknown;
-        };
-        if matches!(*state, "Z" | "X" | "x") {
-            return ProcessIdentityState::Gone;
-        }
-        ProcessIdentityState::Present(start_time)
-    }
-
-    const REQUIRED_CHECKS: u64 = 2;
-
-    /// Only completed rounds wholly after the last reset can count. A poll that
-    /// sees both a change and a completion cannot establish their ordering.
-    #[derive(Default)]
-    struct StabilityChecks {
-        passed: u64,
-        discard_active: bool,
-    }
-
-    impl StabilityChecks {
-        fn observe(&mut self, finished: u64, active: bool, reset: bool) {
-            if reset {
-                self.passed = 0;
-                self.discard_active = active;
-            } else if finished > 0 {
-                let valid = finished.saturating_sub(u64::from(self.discard_active));
-                self.discard_active = false;
-                self.passed = self.passed.saturating_add(valid).min(REQUIRED_CHECKS);
+            if finished_rounds == 0 {
+                // Between rounds nothing changes, so an already reached streak
+                // stays reached; a fresh baseline needs further rounds.
+                return self.settled_rounds == REQUIRED_SETTLED_ROUNDS;
             }
-        }
-
-        fn ready(&self) -> bool {
-            self.passed == REQUIRED_CHECKS
+            self.settled_rounds = self
+                .settled_rounds
+                .saturating_add(finished_rounds)
+                .min(REQUIRED_SETTLED_ROUNDS);
+            self.settled_rounds == REQUIRED_SETTLED_ROUNDS
         }
     }
 
@@ -3217,6 +3198,9 @@ mod imp {
         interrupted: bool,
         failed: bool,
         mapping_version: u64,
+        /// Every valid DEX address the last fully completed round read out of
+        /// the target's maps. This is the denominator of the real progress.
+        round_dexes: Vec<DexMapping>,
     }
 
     struct MapsWorker {
@@ -3254,6 +3238,7 @@ mod imp {
                     }
                     thread_progress.lock().unwrap().active = true;
                     let mut complete = !targets.is_empty();
+                    let mut round_dexes = Vec::new();
                     for identity in targets {
                         if !keep_running() || thread_stop.load(std::sync::atomic::Ordering::Acquire)
                         {
@@ -3265,8 +3250,11 @@ mod imp {
                             complete = false;
                             continue;
                         }
+                        let pid = identity.pid;
+                        let mut seen_here = Vec::new();
                         if let Err(error) =
                             scan_process_map_candidates(identity.pid, |begin, size| {
+                                seen_here.push((pid, begin, size));
                                 state.capture_remote_dex(&identity, config.uid, begin, size, None)
                             })
                         {
@@ -3276,12 +3264,16 @@ mod imp {
                                 eprintln!("[maps] pid {}: {error:#}", identity.pid);
                             }
                         }
+                        round_dexes.append(&mut seen_here);
                         state.scan_anonymous_exec(identity.pid);
                     }
                     let mut progress = thread_progress.lock().unwrap();
                     progress.active = false;
                     if complete && keep_running() {
                         progress.rounds += 1;
+                        // Only a fully completed round publishes its set, so the
+                        // main loop never compares half a round with a whole one.
+                        progress.round_dexes = round_dexes;
                     } else {
                         progress.interrupted = true;
                     }
@@ -3366,17 +3358,13 @@ mod imp {
         let mut attached_art_total = 0u64;
         let mut scanner: Option<MapsWorker> = None;
         let mut identities = Vec::new();
-        let mut last_change = std::time::Instant::now();
         let mut absent_since = None;
-        let mut observed = ObservedProcesses::default();
-        if config.stop_on_exit_only {
-            observed.observe(initial.iter().cloned());
-        }
         let mut last_count = 0;
         let mut last_activity = 0;
         let mut last_round = 0;
         let mut last_mapping_version = 0;
-        let mut checks = StabilityChecks::default();
+        let mut settle = DexSettle::default();
+        let mut last_saved = 0u64;
         let mut last_status = None;
         let mut capture_error: Option<anyhow::Error> = None;
         while !initial.is_empty() && keep_running() && !control_requested(&config) {
@@ -3483,7 +3471,7 @@ mod imp {
             }
             let count = state.produced_count();
             let activity = state.activity.load(std::sync::atomic::Ordering::Acquire);
-            changed |= activity != last_activity || count != last_count;
+            changed |= activity != last_activity;
             last_activity = activity;
             if count != last_count {
                 last_count = count;
@@ -3492,7 +3480,7 @@ mod imp {
                     serde_json::json!({"stage":"capturing","files":count}),
                 );
             }
-            let (finished, scanning, interrupted) = if let Some(worker) = &scanner {
+            let (finished, scanning, interrupted, round_dexes) = if let Some(worker) = &scanner {
                 let mut progress = worker.progress.lock().unwrap();
                 changed |= progress.mapping_version != last_mapping_version;
                 last_mapping_version = progress.mapping_version;
@@ -3502,87 +3490,95 @@ mod imp {
                     finished,
                     progress.active,
                     std::mem::take(&mut progress.interrupted),
+                    progress.round_dexes.clone(),
                 )
             } else {
-                // The explicit idle mode can count a drained poll. Adaptive mode cannot.
-                (u64::from(config.idle_seconds != 0), false, false)
+                // Without maps scanning there is no DEX set to settle, so the
+                // run can only end on a request or an error.
+                (0, false, false, Vec::new())
             };
-            if changed {
-                last_change = std::time::Instant::now();
-            }
             let absent_now = identities.is_empty();
-            if config.stop_on_exit_only {
-                observed.observe(identities.iter().cloned());
-                if observed.all_exited(live_process_state) && config.auto_stop {
-                    stop_reason = "target_exited";
-                    break;
-                }
-            } else if absent_now {
+            // Losing the target is not completion, but it cannot leave the run
+            // waiting forever either. It stops as an unconfirmed run.
+            if absent_now {
                 let absent = absent_since.get_or_insert_with(std::time::Instant::now);
-                if config.auto_stop && absent.elapsed() >= Duration::from_secs(2) {
-                    stop_reason = "target_exited";
+                if config.auto_stop && absent.elapsed() >= ABSENT_GIVE_UP {
+                    state
+                        .incomplete
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    stop_reason = "absent";
                     break;
                 }
             } else {
                 absent_since = None;
             }
-            let adaptive = config.idle_seconds == 0;
-            let unavailable = adaptive
-                && scanner
-                    .as_ref()
-                    .and_then(|worker| worker.handle.as_ref())
-                    .is_none_or(thread::JoinHandle::is_finished);
             let pending_count = state.pending_dex.read().unwrap().len();
-            let pending = pending_count != 0;
-            checks.observe(
-                finished,
-                scanning,
-                changed || interrupted || absent_now || unavailable || count == 0 || pending,
-            );
-            let idle = adaptive
-                || (last_change.elapsed() >= Duration::from_secs(config.idle_seconds)
-                    && state.seconds_since_output() >= config.idle_seconds);
-            let ready = checks.ready() && !scanning && idle;
-            if config.stop_on_exit_only || (config.auto_stop && adaptive) {
-                let reason = if absent_now {
-                    "absent"
-                } else if unavailable {
-                    "unavailable"
-                } else if interrupted {
-                    "incomplete"
-                } else if count == 0 {
-                    "no_output"
-                } else if pending {
-                    "pending"
-                } else if changed {
-                    "changed"
-                } else if scanning {
-                    "checking"
-                } else if ready && !config.stop_on_exit_only {
-                    "ready"
-                } else {
-                    "waiting"
-                };
-                let status = (
-                    reason,
-                    last_round,
-                    pending_count,
-                    (!config.stop_on_exit_only).then_some(checks.passed),
+            // A DEX address counts as unpacked only when its validated file is
+            // on disk. Plain file counts are not the finish line, but a file
+            // landing after the last round still restarts the streak.
+            let saved = state.dex_cache.read().unwrap().len() as u64;
+            let grew = saved != last_saved;
+            last_saved = saved;
+            changed |= grew;
+            let discovered = round_dexes.len();
+            let unfinished = if scanning {
+                0
+            } else {
+                let cache = state.dex_cache.read().unwrap();
+                round_dexes
+                    .iter()
+                    .filter(|(pid, begin, _)| !cache.contains_key(&(*pid, *begin)))
+                    .count() as u64
+            };
+            let snapshot = DexCaptureSnapshot {
+                saved,
+                registered: state.registered_dex_count(),
+                pending: pending_count as u64,
+            };
+            let settled = !scanning
+                && settle.observe(
+                    &round_dexes,
+                    unfinished,
+                    snapshot,
+                    finished,
+                    interrupted || grew,
                 );
-                if last_status != Some(status) {
-                    last_status = Some(status);
-                    super::emit_jsonl_event(
-                        "progress",
-                        serde_json::json!({
-                            "stage":"stability", "checks_passed":status.3,
-                            "checks_required":(!config.stop_on_exit_only).then_some(REQUIRED_CHECKS), "reason":reason,
-                            "rounds":last_round, "pending":pending_count, "files":count
-                        }),
-                    );
-                }
+            let reason = if settled {
+                "dex_settled"
+            } else if absent_now {
+                "absent"
+            } else if interrupted {
+                "incomplete"
+            } else if pending_count != 0 {
+                "pending"
+            } else if scanning {
+                "checking"
+            } else if unfinished != 0 {
+                "unfinished"
+            } else if saved == 0 {
+                "no_output"
+            } else if grew || changed {
+                "changed"
+            } else {
+                "waiting"
+            };
+            let status = (reason, last_round, pending_count, discovered);
+            if last_status != Some(status) {
+                last_status = Some(status);
+                super::emit_jsonl_event(
+                    "progress",
+                    serde_json::json!({
+                        "stage":"unpack", "reason":reason,
+                        "discovered":discovered, "saved":saved,
+                        "pending":pending_count, "registered":snapshot.registered,
+                        "settled_rounds":settle.settled_rounds,
+                        "settled_required":REQUIRED_SETTLED_ROUNDS,
+                        "rounds":last_round, "files":count
+                    }),
+                );
             }
-            if !config.stop_on_exit_only && config.auto_stop && ready {
-                stop_reason = "observation_quiet";
+            if settled && config.auto_stop {
+                stop_reason = "dex_settled";
                 break;
             }
             thread::sleep(Duration::from_millis(50));
@@ -4731,53 +4727,71 @@ mod imp {
         use super::*;
 
         #[test]
-        fn only_a_real_exit_ends_a_quiet_session() {
-            let target = |pid: u32, start_time: u64| ProcessIdentity {
-                pid,
-                uid: 10_210,
-                start_time,
-                parent: 1,
-                name: "com.example.app".into(),
+        fn unpacking_is_finished_only_when_the_dex_set_goes_still() {
+            let snapshot = |saved: u64, pending: u64| DexCaptureSnapshot {
+                saved,
+                registered: saved,
+                pending,
             };
-            let mut observed = ObservedProcesses::default();
-            // Nothing observed yet: a discovery miss is never an exit.
-            assert!(!observed.all_exited(|_| ProcessIdentityState::Gone));
-            observed.observe([target(12, 900)]);
-            // The process still runs, so hundreds of quiet polls change nothing.
-            for _ in 0..600 {
-                assert!(!observed.all_exited(|_| ProcessIdentityState::Present(900)));
+            let round = |end: u64| vec![(12, 0x1000, 100), (12, end, 200)];
+            let mut settle = DexSettle::default();
+            // One round alone is never enough.
+            assert!(!settle.observe(&round(0x2000), 0, snapshot(2, 0), 1, false));
+            // Neither are polls between rounds.
+            for _ in 0..50 {
+                assert!(!settle.observe(&round(0x2000), 0, snapshot(2, 0), 0, false));
             }
-            // Unreadable /proc entries are unknown, not evidence of exit.
-            assert!(!observed.all_exited(|_| ProcessIdentityState::Unknown));
-            // A reused PID belongs to a different process.
-            assert!(!observed.all_exited(|_| ProcessIdentityState::Present(1_500)));
-            // Only the reported disappearance of that very process ends the run,
-            // and a confirmed exit stays confirmed.
-            assert!(observed.all_exited(|_| ProcessIdentityState::Gone));
-            assert!(observed.all_exited(|_| ProcessIdentityState::Gone));
+            // Two further complete rounds on the same saved set finish it.
+            assert!(!settle.observe(&round(0x2000), 0, snapshot(2, 0), 1, false));
+            assert!(settle.observe(&round(0x2000), 0, snapshot(2, 0), 1, false));
         }
 
         #[test]
-        fn observed_processes_stack_up_and_drop_independently() {
-            let target = |pid: u32, start_time: u64| ProcessIdentity {
-                pid,
-                uid: 10_210,
-                start_time,
-                parent: 1,
-                name: "com.example.app:worker".into(),
+        fn a_copy_that_is_still_growing_never_looks_finished() {
+            let snapshot = |saved: u64| DexCaptureSnapshot {
+                saved,
+                registered: saved,
+                pending: 0,
             };
-            let mut observed = ObservedProcesses::default();
-            observed.observe([target(12, 900)]);
-            // A second, later child joins while the first is still alive.
-            observed.observe([target(12, 900), target(34, 1_200)]);
-            assert!(!observed.all_exited(|pid| {
-                if pid == 34 {
-                    ProcessIdentityState::Present(1_200)
-                } else {
-                    ProcessIdentityState::Gone
-                }
-            }));
-            assert!(observed.all_exited(|_| ProcessIdentityState::Gone));
+            let mut settle = DexSettle::default();
+            // Each round discovers one more DEX, so nothing settles however
+            // many rounds pass and however quiet the output looks.
+            for extra in 0..50u64 {
+                let dexes = vec![(12, 0x1000, 100), (12, 0x2000 + extra, 200)];
+                assert!(!settle.observe(&dexes, 0, snapshot(2 + extra), 1, false));
+            }
+            // A file landing between rounds restarts the streak too.
+            let stable = vec![(12, 0x1000, 100)];
+            assert!(!settle.observe(&stable, 0, snapshot(3), 1, false));
+            assert!(!settle.observe(&stable, 0, snapshot(3), 1, true));
+            assert!(!settle.observe(&stable, 0, snapshot(3), 1, false));
+            assert!(settle.observe(&stable, 0, snapshot(3), 1, false));
+        }
+
+        #[test]
+        fn an_unsaved_or_pending_dex_keeps_the_run_open() {
+            let dexes = vec![(12, 0x1000, 100)];
+            let snapshot = |pending: u64| DexCaptureSnapshot {
+                saved: 1,
+                registered: 1,
+                pending,
+            };
+            // A DEX the round saw but never saved is still unpacking.
+            let mut settle = DexSettle::default();
+            for _ in 0..10 {
+                assert!(!settle.observe(&dexes, 1, snapshot(0), 1, false));
+            }
+            // Chunks still being reassembled block it the same way.
+            assert!(!settle.observe(&dexes, 0, snapshot(1), 1, false));
+            // Nothing saved at all is not completion either.
+            let mut empty = DexSettle::default();
+            let none = DexCaptureSnapshot {
+                saved: 0,
+                registered: 0,
+                pending: 0,
+            };
+            assert!(!empty.observe(&[], 0, none, 1, false));
+            assert!(!empty.observe(&[], 0, none, 1, false));
         }
 
         #[test]
@@ -4790,47 +4804,46 @@ mod imp {
 
         #[test]
         fn archived_events_keep_numbers_reasons_and_outcomes_on_one_line() {
-            let fields = serde_json::json!({"stage":"stability", "reason":"pending",
-                "pending":3, "rounds":20, "files":95, "message":"one\ntwo", "private":true});
+            let fields = serde_json::json!({"stage":"unpack", "reason":"pending",
+                "pending":3, "rounds":20, "discovered":9, "saved":7, "files":95,
+                "message":"one\ntwo", "private":true});
             let text = super::super::log_summary(&fields);
             assert_eq!(text.lines().count(), 1);
             let summary: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(summary["reason"], "pending");
             assert_eq!(summary["rounds"], 20);
+            assert_eq!(summary["discovered"], 9);
+            assert_eq!(summary["saved"], 7);
             assert!(summary.get("private").is_none());
             let terminal = serde_json::json!({"status":"partial", "success":false});
             assert_eq!(super::super::log_summary(&terminal), terminal.to_string());
         }
 
         #[test]
-        fn stability_never_counts_a_poll_or_a_round_crossing_a_change() {
-            let mut checks = StabilityChecks::default();
-            checks.observe(1, false, false);
+        fn settled_progress_never_counts_a_partial_round() {
+            let mut settle = DexSettle::default();
+            let dexes = vec![(12, 0x1000, 100)];
+            let ok = DexCaptureSnapshot {
+                saved: 1,
+                registered: 1,
+                pending: 0,
+            };
+            // Countless polls without a finished scan round change nothing.
             for _ in 0..200 {
-                checks.observe(0, false, false);
+                assert!(!settle.observe(&dexes, 0, ok, 0, false));
             }
-            assert_eq!(checks.passed, 1);
-            checks.observe(1, false, true);
-            assert_eq!(checks.passed, 0);
-            checks.observe(0, true, true);
-            checks.observe(1, false, false);
-            assert_eq!(checks.passed, 0);
-            checks.observe(1, false, false);
-            assert!(!checks.ready());
-            checks.observe(1, false, false);
-            assert!(checks.ready());
-            checks.observe(1, false, false);
-            assert_eq!(checks.passed, REQUIRED_CHECKS);
-        }
-
-        #[test]
-        fn incomplete_check_breaks_the_streak_even_without_new_output() {
-            let mut checks = StabilityChecks::default();
-            checks.observe(1, false, false);
-            checks.observe(0, false, true);
-            checks.observe(1, false, false);
-            assert_eq!(checks.passed, 1);
-            assert!(!checks.ready());
+            assert_eq!(settle.settled_rounds, 0);
+            // One interrupted round wipes the streak even if output was calm.
+            assert!(!settle.observe(&dexes, 0, ok, 1, false));
+            assert!(!settle.observe(&dexes, 0, ok, 1, true));
+            assert_eq!(settle.settled_rounds, 0);
+            // Two clean rounds on the same set finish it.
+            assert!(!settle.observe(&dexes, 0, ok, 1, false));
+            assert!(settle.observe(&dexes, 0, ok, 1, false));
+            assert_eq!(settle.settled_rounds, REQUIRED_SETTLED_ROUNDS);
+            // Further rounds cannot inflate the count past the requirement.
+            assert!(settle.observe(&dexes, 0, ok, 1, false));
+            assert_eq!(settle.settled_rounds, REQUIRED_SETTLED_ROUNDS);
         }
 
         #[test]

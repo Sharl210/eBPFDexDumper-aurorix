@@ -131,15 +131,15 @@ class CaptureService : Service() {
         "repair" -> R.string.stage_repair
         "report" -> R.string.stage_report
         "done", "run_finished" -> R.string.wait_exit
-        "stability" -> when (progress.reason) {
+        "unpack" -> when (progress.reason) {
             "no_output" -> R.string.wait_output
             "absent" -> R.string.wait_exit_check
             "pending" -> R.string.wait_pending
             "changed" -> R.string.check_reset
             "checking" -> R.string.check_active
-            "ready" -> R.string.check_ready
+            "unfinished" -> R.string.check_unfinished
+            "dex_settled" -> R.string.check_dex_settled
             "incomplete" -> R.string.check_incomplete
-            "unavailable" -> R.string.check_unavailable
             else -> R.string.wait_check
         }
         else -> R.string.status_capturing
@@ -151,19 +151,26 @@ class CaptureService : Service() {
         val finished = event.event == "run_finished"
         val stage = if (finished) "run_finished" else event.stage.takeIf { event.event == "progress" }
         val now = SystemClock.elapsedRealtime()
-        tracker.event(stage, now, event.reason, event.rounds, event.pending, event.repair)
+        tracker.event(stage, now, event.reason, event.rounds, event.pending, event.repair,
+            event.discovered, event.saved)
         val progress = tracker.current
-        val next = old.copy(status = describe(progress), progress = progress, stopping = progress.stopping,
+        val reported = if (finished) old.withResultReport(event.status, event.success) else old
+        val next = reported.copy(status = describe(progress), progress = progress, stopping = progress.stopping,
             runId = event.runId ?: old.runId,
             runnerPid = if (event.event == "run_started") event.pid else old.runnerPid,
             files = event.files ?: old.files,
-            outputs = old.outputs.observe(event),
-            completion = if (finished) event.status ?: "failed" else old.completion,
-            completionSuccess = if (finished) event.success else old.completionSuccess)
+            outputs = old.outputs.observe(event))
         val eventText = when {
-            finished -> listOfNotNull(event.status, runFinishedSummary(event.probeMode, event.attachedArt),
+            finished -> listOfNotNull(event.status ?: "未报告状态", "success=${event.success}",
+                if (next.conflictingReports) getString(R.string.status_conflicting_reports) else null,
+                runFinishedSummary(event.probeMode, event.attachedArt),
                 stopLabel(progress.reason), event.message).joinToString(" · ")
-            stage == "stability" -> "${event.reason ?: "检查中"} · 完整检查 ${event.rounds ?: "—"} 轮 · 待处理 ${event.pending ?: "—"} 项"
+            stage == "unpack" -> listOfNotNull(
+                event.reason ?: "检查中",
+                event.discovered?.let { "已发现 $it 个 DEX" },
+                event.saved?.let { "已完整落盘 $it 个" },
+                event.pending?.takeIf { it > 0 }?.let { "待拼装 $it 项" },
+            ).joinToString(" · ")
             stage == "draining" -> "开始收尾 · ${stopLabel(event.reason) ?: event.reason ?: "未知原因"}"
             stage == "capturing" -> "原始累计写入 ${next.files} 个"
             stage == "repair_work" -> event.repair?.summary ?: "修复计数不可用"
@@ -259,13 +266,15 @@ class CaptureService : Service() {
             "completed" -> getString(R.string.status_done)
             "partial" -> getString(R.string.status_partial)
             "no_data" -> getString(R.string.status_no_data)
-            else -> launchError ?: getString(R.string.status_failed)
+            else -> launchError ?: getString(
+                if (state.conflictingReports) R.string.status_conflicting_reports else R.string.status_failed
+            )
         }
         val finalProgress = if (result == "completed") confirmed else tracker.current
         val terminal = state.copy(running = false, stopping = false, completion = result, status = status,
             completionSuccess = result == "completed", progress = finalProgress)
         val elapsed = SystemClock.elapsedRealtime() - tracker.startedAt
-        CaptureStateStore.appendLog("[+${elapsed}ms] 进程退出，代码 $code · ${terminal.details}", terminal)
+        CaptureStateStore.appendLog("[+${elapsed}ms] ${runnerExitLabel(code)} · ${terminal.details}", terminal)
         session = null
         main.removeCallbacks(refresh)
         refreshPending = false

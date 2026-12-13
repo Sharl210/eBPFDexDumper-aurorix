@@ -449,8 +449,8 @@ class MainActivity : AppCompatActivity() {
         statusBar.progress = progress?.percent ?: 0
         val timer = findViewById<android.widget.Chronometer>(R.id.elapsedTime)
         if (state.running && progress != null) {
-            if (timer.base != progress.startedAt || timer.visibility != View.VISIBLE) {
-                timer.base = progress.startedAt
+            if (timer.base != progress.sessionStartedAt || timer.visibility != View.VISIBLE) {
+                timer.base = progress.sessionStartedAt
                 timer.visibility = View.VISIBLE
                 timer.start()
             }

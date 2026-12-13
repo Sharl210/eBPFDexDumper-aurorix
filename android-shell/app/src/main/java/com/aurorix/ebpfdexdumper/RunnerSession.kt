@@ -31,6 +31,10 @@ data class RunnerEvent(
     val reason: String?,
     val rounds: Long?,
     val pending: Long?,
+    /** DEX addresses seen in the target during the last completed scan round. */
+    val discovered: Long?,
+    /** DEX files completely saved and validated so far. */
+    val saved: Long?,
     val repair: RepairWork?,
     val records: Long?,
     val count: Long?,
@@ -105,9 +109,10 @@ class RunnerSession(
             add("--events-file"); add(eventFile.absolutePath)
             add("--control-file"); add(controlFile.absolutePath)
             add("--exact-output")
-            // For the Android app, an observed exit can stop the run; quietness cannot.
+            // The app stops when the core confirms unpacking is complete: every
+            // DEX it saw is fully saved and the set stopped growing. Elapsed time,
+            // unchanged file counts and the target staying alive decide nothing.
             add("--auto-stop")
-            add("--stop-on-exit-only")
             // Wait for the target process to exist before attaching: probes are
             // pid-scoped now, so they cannot help a process that is not there yet.
             add("--wait-for-target")
@@ -320,6 +325,8 @@ object RunnerEventParser {
                 reason = json.optString("reason").takeIf { it.isNotBlank() && it != "null" },
                 rounds = number("rounds"),
                 pending = number("pending"),
+                discovered = number("discovered"),
+                saved = number("saved"),
                 records = number("records"),
                 count = number("count"),
                 repair = if (json.optString("stage") == "repair_work") RepairWork.checked(
@@ -348,7 +355,7 @@ fun runFinishedSummary(probeMode: String?, attachedArt: Long?): String? {
 /** User-facing label for a protocol event name. */
 fun eventLabel(event: String): String = when (event) {
     "run_started" -> "开始"
-    "run_finished" -> "结束"
+    "run_finished" -> "采集程序报告结果"
     "phase" -> "阶段"
     "progress" -> "进度"
     "artifact" -> "产物"
