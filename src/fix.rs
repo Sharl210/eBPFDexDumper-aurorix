@@ -527,6 +527,9 @@ const CODE_ITEM_HEADER_SIZE: usize = 0x10;
 /// `TYPE_MAP_LIST`. Map types above it are data-section items; those below are
 /// the header and the id tables.
 const MAP_TYPE_MAP_LIST: u16 = 0x1000;
+const MAP_TYPE_CLASS_DATA: u16 = 0x2000;
+const MAP_TYPE_CODE_ITEM: u16 = 0x2001;
+const MAP_TYPE_ANNOTATIONS_DIRECTORY: u16 = 0x2006;
 
 const HDR_FILE_SIZE: usize = 0x20;
 const HDR_MAP_OFF: usize = 0x34;
@@ -845,8 +848,163 @@ struct AppendOutcome {
     relocated: Option<Vec<MapEntry>>,
 }
 
-/// Give every method whose `code_item` the packer stripped a new one, built
-/// from its captured bytecode and appended at the end of the file.
+fn annotation_directory_run_end(bytes: &[u8], start: u32, count: u32) -> Result<usize> {
+    let mut pos = start as usize;
+    for _ in 0..count {
+        let end = pos
+            .checked_add(16)
+            .context("annotation directory overflow")?;
+        let header = bytes
+            .get(pos..end)
+            .context("annotation directory header out of bounds")?;
+        let entries = [le32(&header[4..]), le32(&header[8..]), le32(&header[12..])]
+            .into_iter()
+            .try_fold(0usize, |sum, n| sum.checked_add(n as usize))
+            .context("annotation directory entry count overflow")?;
+        pos = end
+            .checked_add(
+                entries
+                    .checked_mul(8)
+                    .context("annotation directory size overflow")?,
+            )
+            .context("annotation directory size overflow")?;
+        anyhow::ensure!(pos <= bytes.len(), "annotation directory out of bounds");
+    }
+    Ok(pos)
+}
+
+/// Returns a suffix range only when the header's data bound agrees exactly
+/// with the end of its last mapped annotations-directory section. Such a suffix
+/// is not part of any map-declared section; callers may zero it only after
+/// relocating referenced code items, and only in the repair output.
+fn unindexed_suffix_range(
+    bytes: &[u8],
+    entries: &[MapEntry],
+) -> Result<Option<std::ops::Range<usize>>> {
+    let header = crate::dex::DexHeader::parse(bytes)?;
+    let data_end = (header.data_off as usize)
+        .checked_add(header.data_size as usize)
+        .context("DEX data bounds overflow")?;
+    if data_end >= bytes.len() {
+        return Ok(None);
+    }
+    let Some(last_data) = entries
+        .iter()
+        .filter(|entry| entry.typ != MAP_TYPE_MAP_LIST)
+        .max_by_key(|entry| entry.off)
+    else {
+        return Ok(None);
+    };
+    if last_data.typ != MAP_TYPE_ANNOTATIONS_DIRECTORY {
+        return Ok(None);
+    }
+    let section_end = annotation_directory_run_end(bytes, last_data.off, last_data.size)?;
+    if section_end == data_end {
+        Ok(Some(data_end..bytes.len()))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Returns true when the live references do not point into the exact item
+/// stream described by the map. ART walks `size` items from `off`; checking
+/// only sorted method offsets misses references outside the mapped stream.
+/// A malformed map stream is repairable when all live items themselves remain
+/// parseable, so report it as needing relocation rather than trusting it.
+fn map_run_needs_relocation(
+    bytes: &[u8],
+    entries: &[MapEntry],
+    typ: u16,
+    live_offsets: &HashSet<u32>,
+) -> Result<bool> {
+    let Some(entry) = entries.iter().find(|entry| entry.typ == typ) else {
+        return Ok(!live_offsets.is_empty());
+    };
+    let next = entries
+        .iter()
+        .filter(|other| other.off > entry.off)
+        .map(|other| other.off as usize)
+        .min()
+        .unwrap_or(bytes.len());
+    let start = entry.off as usize;
+    let minimum_item_size = if typ == MAP_TYPE_CODE_ITEM {
+        CODE_ITEM_HEADER_SIZE
+    } else {
+        1
+    };
+    if start >= next
+        || next > bytes.len()
+        || entry.size as usize > (next - start) / minimum_item_size
+    {
+        return Ok(true);
+    }
+    let mut mapped_offsets = HashSet::new();
+    let mut pos = start;
+    for _ in 0..entry.size {
+        if typ == MAP_TYPE_CODE_ITEM {
+            let aligned = (pos + 3) & !3;
+            if aligned > next || bytes[pos..aligned].iter().any(|byte| *byte != 0) {
+                return Ok(true);
+            }
+            pos = aligned;
+        }
+        let Ok(off) = u32::try_from(pos) else {
+            return Ok(true);
+        };
+        if pos >= next {
+            return Ok(true);
+        }
+        let end = match typ {
+            MAP_TYPE_CODE_ITEM => code_item_end(bytes, off),
+            MAP_TYPE_CLASS_DATA => parse_class_data_end(bytes, off).map(|(_, end)| end),
+            _ => anyhow::bail!("unsupported map section type 0x{typ:x}"),
+        };
+        let Ok(end) = end else {
+            return Ok(true);
+        };
+        if end > next || end > bytes.len() {
+            return Ok(true);
+        }
+        mapped_offsets.insert(off);
+        pos = end;
+    }
+    if !live_offsets.is_subset(&mapped_offsets) {
+        return Ok(true);
+    }
+    Ok(bytes[pos..next].iter().any(|byte| *byte != 0))
+}
+
+/// Relocate all live code/class-data items when their current map entries do
+/// not describe the referenced items or have malformed section contents.
+fn live_map_needs_relocation(
+    dex_bytes: &[u8],
+    entries: &[MapEntry],
+    planned: &[(usize, ClassData)],
+) -> Result<bool> {
+    let class_offsets: HashSet<u32> = planned
+        .iter()
+        .map(|(class_def_off, _)| le32(&dex_bytes[*class_def_off + 24..]))
+        .filter(|offset| *offset != 0)
+        .collect();
+    let code_offsets: HashSet<u32> = planned
+        .iter()
+        .flat_map(|(_, class_data)| {
+            class_data
+                .direct_methods
+                .iter()
+                .chain(class_data.virtual_methods.iter())
+                .filter_map(|method| {
+                    (method.pending_code.is_none() && method.code_off != 0)
+                        .then_some(method.code_off)
+                })
+        })
+        .collect();
+    Ok(
+        map_run_needs_relocation(dex_bytes, entries, MAP_TYPE_CLASS_DATA, &class_offsets)?
+            || map_run_needs_relocation(dex_bytes, entries, MAP_TYPE_CODE_ITEM, &code_offsets)?,
+    )
+}
+
 ///
 /// `code_off` lives in `class_data_item` as a ULEB128 and a new offset rarely
 /// encodes to the same width, so the whole `class_data_item` is re-encoded and
@@ -861,6 +1019,8 @@ fn append_missing_code_items(
     records: &[MethodCodeRecord],
     options: FixOptions,
 ) -> Result<AppendOutcome> {
+    let original_map = read_map_entries(dex_bytes)?;
+    let unindexed_suffix = unindexed_suffix_range(dex_bytes, &original_map)?;
     let mut outcome = AppendOutcome::default();
     let by_method: HashMap<u32, &MethodCodeRecord> = records
         .iter()
@@ -992,10 +1152,18 @@ fn append_missing_code_items(
     }
 
     if !needs_relocation {
+        needs_relocation = live_map_needs_relocation(dex_bytes, &original_map, &planned)?;
+    }
+    if !needs_relocation && unindexed_suffix.is_some() {
+        // Bytes beyond a data section that ends exactly at its final mapped
+        // annotation-directory item are not part of any declared DEX section.
+        // Force normalization so the suffix is cleared after live code copies.
+        needs_relocation = true;
+    }
+    if !needs_relocation {
         return Ok(outcome);
     }
     let original_len = dex_bytes.len();
-    let original_map = read_map_entries(dex_bytes)?;
     let mut retired = Vec::new();
     for entry in original_map
         .iter()
@@ -1013,6 +1181,9 @@ fn append_missing_code_items(
             "invalid retired section bounds"
         );
         retired.push(start..end);
+    }
+    if let Some(suffix) = unindexed_suffix {
+        retired.push(suffix);
     }
     let mut code_map = MapEntry {
         typ: 0x2001,
@@ -1555,17 +1726,19 @@ fn validate_repaired_dex(bytes: &[u8]) -> Result<()> {
     for (typ, offsets) in [(0x2000, classes), (0x2001, codes)] {
         if let Some(entry) = entries.iter().find(|entry| entry.typ == typ) {
             anyhow::ensure!(
-                entry.size as usize == offsets.len() && offsets.iter().min() == Some(&entry.off),
-                "live item/map mismatch for 0x{typ:x}"
+                entry.size as usize == offsets.len(),
+                "live item/map count mismatch for 0x{typ:x}"
             );
-            // Some ART-accepted DEXes place other mapped data between items
-            // of the same map type. The type's item count and first offset are
-            // dependable, but requiring a gapless run falsely rejects valid
-            // files. Validate each item and ensure all live class/code items
-            // are in bounds and do not overlap; gaps remain permitted.
+            anyhow::ensure!(
+                offsets.is_empty() || offsets.iter().min() == Some(&entry.off),
+                "live item/map first offset mismatch for 0x{typ:x}"
+            );
+            anyhow::ensure!(
+                !map_run_needs_relocation(bytes, &entries, typ, &offsets)?,
+                "noncontiguous or misplaced map run for 0x{typ:x}"
+            );
             for off in offsets {
                 let end = if typ == 0x2001 {
-                    anyhow::ensure!(off.is_multiple_of(4), "unaligned code_item");
                     code_item_end(bytes, off)?
                 } else {
                     parse_class_data_end(bytes, off)?.1
@@ -2241,6 +2414,42 @@ mod tests {
     }
 
     #[test]
+    fn malformed_code_map_run_is_relocated_and_restored_strictly() {
+        let (mut dex, original_code_off) = dex_with_intact_code_item(2);
+        let original_code_end = code_item_end(&dex, original_code_off).unwrap();
+        let original_code = dex[original_code_off as usize..original_code_end].to_vec();
+        let map_off = le32(&dex[HDR_MAP_OFF..]) as usize;
+        let entries = read_map_entries(&dex).unwrap();
+        let code_index = entries
+            .iter()
+            .position(|entry| entry.typ == MAP_TYPE_CODE_ITEM)
+            .unwrap();
+        // Claim an extra code item in the mapped run. The live class_data still
+        // references just one; the repairer must not accept a bad map count.
+        put_u32(&mut dex, map_off + 4 + code_index * 12 + 4, 2);
+        recalc_dex_header(&mut dex);
+
+        let stats = repair_one_dex(&mut dex, None, FixOptions::default()).unwrap();
+
+        assert!(stats.map_rebuilt);
+        let repaired_code_off = method_code_off(&dex);
+        assert_ne!(repaired_code_off, original_code_off);
+        assert_eq!(
+            &dex[repaired_code_off as usize..code_item_end(&dex, repaired_code_off).unwrap()],
+            original_code.as_slice()
+        );
+        let repaired_entries = read_map_entries(&dex).unwrap();
+        assert_eq!(
+            repaired_entries
+                .iter()
+                .find(|entry| entry.typ == MAP_TYPE_CODE_ITEM)
+                .unwrap()
+                .size,
+            1
+        );
+        validate_repaired_dex(&dex).unwrap();
+    }
+    #[test]
     fn repair_rebuilds_when_the_on_disk_insns_size_is_stale() {
         // The code_item claims two code units; the capture carries four. The
         // capture is ground truth — the eBPF side reads insns_size off the
@@ -2475,7 +2684,7 @@ mod tests {
         assert!(validate_repaired_dex(&dex)
             .unwrap_err()
             .to_string()
-            .contains("map mismatch"));
+            .contains("map"));
     }
 
     #[test]
