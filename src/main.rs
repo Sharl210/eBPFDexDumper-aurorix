@@ -85,6 +85,10 @@ struct DumpArgs {
     #[arg(long, value_name = "PATH")]
     control_file: Option<PathBuf>,
 
+    /// Absolute Android elapsedRealtime deadline for the host, including startup.
+    #[arg(long, hide = true)]
+    deadline_elapsed_ms: Option<u64>,
+
     /// Finish after an adaptive quiet/stable scan decision. Zero uses the
     /// adaptive two-round stability rule; `--no-auto-stop` disables it.
     #[arg(long, default_value_t = 0)]
@@ -426,6 +430,7 @@ fn main() -> Result<()> {
             "run_finished",
             serde_json::json!({
                 "status": status, "success": success,
+                "reason": result.as_ref().ok().and_then(Option::as_ref).map(|o| o.stop_reason),
                 "files": files, "incomplete": incomplete,
                 "probe_mode": probe_mode,
                 "attached_art": attached_art
@@ -641,6 +646,7 @@ fn dispatch(cli: Cli) -> Result<Option<dump::RunOutcome>> {
                 auto_stop: args.auto_stop && !args.no_auto_stop,
                 wait_for_target: args.wait_for_target,
                 control_file: args.control_file,
+                deadline_elapsed_ms: args.deadline_elapsed_ms,
                 idle_seconds: args.idle_seconds,
                 probe_mode: args.probe_mode.into(),
                 libc: args.libc,

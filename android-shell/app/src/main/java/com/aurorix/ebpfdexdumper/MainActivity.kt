@@ -218,7 +218,7 @@ class MainActivity : AppCompatActivity() {
             "maps-only" -> getString(R.string.mode_maps)
             else -> getString(R.string.mode_full)
         }
-        modeSummary.text = getString(R.string.mode_summary_value, label)
+        modeSummary.text = getString(R.string.mode_summary_value, label, SESSION_LIMIT_SECONDS)
     }
 
     private fun showTab(tab: Int) {
@@ -430,7 +430,8 @@ class MainActivity : AppCompatActivity() {
         }
         val old = displayed
         if (old != null && old.request === state.request && old.progress == state.progress &&
-            old.status == state.status && old.files == state.files && old.running == state.running &&
+            old.status == state.status && old.files == state.files && old.outputs == state.outputs &&
+            old.running == state.running &&
             old.stopping == state.stopping) return@render
         displayed = state
         running = state.running
@@ -442,10 +443,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val progress = state.progress
-        statusText.text = if (state.request == null) state.status else
-            "${state.description}\n${getString(R.string.overlay_files, state.files)}"
+        statusText.text = state.details
         statusBar.visibility = if (state.running) View.VISIBLE else View.GONE
-        statusBar.isIndeterminate = progress == null
+        statusBar.isIndeterminate = progress?.percent == null
         statusBar.progress = progress?.percent ?: 0
         val timer = findViewById<android.widget.Chronometer>(R.id.elapsedTime)
         if (state.running && progress != null) {

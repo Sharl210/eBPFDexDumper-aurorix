@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="comparison_hint">点文件可打开。可多选本地参照，按整份文件的长度和 SHA-256 核对。修改过的副本可能不匹配，不能据此判断来源。</string>
+    <string name="comparison_choose">选择参照</string>
+    <string name="comparison_cancel">取消核对</string>
+    <string name="comparison_only_same">仅看一致</string>
+    <string name="comparison_running">正在只读核对…</string>
+    <string name="comparison_summary">已核对参照 %1$d/%2$d · 一致 %3$d · 未匹配 %4$d · 未核对 %5$d</string>
+    <string name="comparison_limit_hint">不可读、文件有变动或超限的项目未核对（单个 256 MiB，合计 2 GiB）。</string>
+    <string name="comparison_limit_references">一次最多选择 %1$d 个参照文件</string>
+    <string name="comparison_limit_results">当前列表超过 %1$d 项，无法核对</string>
+    <string name="comparison_failed">未能核对，请重新选择可读取的本地普通文件</string>
+    <string name="comparison_picker_unavailable">无法打开系统文件选择器</string>
+    <string name="comparison_cancelled">已取消核对</string>
+    <string name="comparison_same">内容一致</string>
+    <string name="comparison_no_match">未匹配</string>
+    <string name="comparison_unchecked">未核对</string>
+    <string name="comparison_size_unknown">大小未知</string>
+    <string name="comparison_empty">没有确认一致的文件。取消勾选“仅看一致”可查看全部。</string>
+</resources>

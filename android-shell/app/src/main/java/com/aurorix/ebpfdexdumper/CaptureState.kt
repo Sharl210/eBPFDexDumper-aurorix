@@ -1,5 +1,7 @@
 package com.aurorix.ebpfdexdumper
 
+import java.util.Locale
+
 /** Process-local UI projection; the foreground service owns the actual session. */
 data class CaptureRequest(
     val packageName: String, val label: String, val uid: Int, val userId: Int,
@@ -8,12 +10,42 @@ data class CaptureRequest(
     val versionName: String? = null, val isClone: Boolean = false,
 )
 
+/** Count only confirmed write events. Diagnostics describe losses, not more usable files. */
+data class OutputStats(
+    val bytes: Long = 0,
+    val partialNotices: Long = 0,
+    val missingRecords: Long = 0,
+    val lostEvents: Long = 0,
+) {
+    fun observe(event: RunnerEvent): OutputStats = when {
+        event.event != "warning" && event.event != "artifact" -> this
+        event.kind == "dex-partial" -> copy(partialNotices = partialNotices + 1)
+        event.kind == "method_records_without_dex_body" -> copy(missingRecords = missingRecords + (event.records ?: 0))
+        event.kind == "producer_loss" -> copy(lostEvents = lostEvents + (event.count ?: 0))
+        event.event == "artifact" && event.success == true && event.bytes != null && event.bytes > 0 ->
+            copy(bytes = bytes + event.bytes)
+        else -> this
+    }
+
+    val size: String get() = when {
+        bytes < 1024 -> "$bytes B"
+        bytes < 1048576 -> String.format(Locale.ROOT, "%.1f KiB", bytes / 1024.0)
+        else -> String.format(Locale.ROOT, "%.2f MiB", bytes / 1048576.0)
+    }
+    val issues: String get() = listOfNotNull(
+        "不完整提示 $partialNotices 次".takeIf { partialNotices > 0 },
+        "缺少主体的记录 $missingRecords 条".takeIf { missingRecords > 0 },
+        "丢失事件 $lostEvents 条".takeIf { lostEvents > 0 },
+    ).joinToString(" · ")
+}
+
 data class CaptureState(
     val running: Boolean = false,
     val stopping: Boolean = false,
     val request: CaptureRequest? = null,
     val status: String = "就绪",
     val files: Long = 0,
+    val outputs: OutputStats = OutputStats(),
     val runId: String? = null,
     val runnerPid: Long? = null,
     val completion: String? = null,
@@ -22,7 +54,35 @@ data class CaptureState(
     val logRevision: Long = 0,
     val capturePageVisible: Boolean = false,
 ) {
-    val description: String get() = progress?.let { "$status · ${it.label}" } ?: status
+    val stopReason: String? get() = progress?.takeIf { it.stopping }?.reason
+    val description: String get() = listOfNotNull(
+        status, stopLabel(stopReason),
+        progress?.takeIf { running || it.stage == "exit" }?.label?.takeIf { it.isNotEmpty() },
+    ).joinToString(" · ")
+    val details: String get() = buildList {
+        add(description)
+        if (request == null) return@buildList
+        add("原始累计写入 $files 个 · ${outputs.size}")
+        val current = progress
+        if (current != null && current.repair != null) {
+            val work = current.repair
+            if (!running || current.activeWork == null) add(work.summary)
+            else add("写入 ${work.written} · 失败 ${work.failed} · 跳过重复 ${work.skipped}")
+        }
+        outputs.issues.takeIf { it.isNotEmpty() }?.let { add(it) }
+    }.joinToString("\n")
+
+    /** A clean process exit cannot override missing checkpoints, failures or a time limit. */
+    fun resultAtExit(code: Int, launchFailed: Boolean, confirmed: CaptureProgress?): String = when {
+        launchFailed || code != 0 || runnerPid == null || runnerPid <= 0 -> "failed"
+        completion == "partial" -> "partial"
+        completion == "no_data" -> "no_data"
+        completion == "time_limit" -> "time_limit"
+        completion != "completed" || completionSuccess != true -> "failed"
+        stopReason == "time_limit" -> "time_limit"
+        confirmed?.stage != "exit" -> "failed"
+        else -> "completed"
+    }
 }
 
 object CaptureStateStore {

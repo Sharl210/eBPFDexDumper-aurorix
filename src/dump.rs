@@ -190,25 +190,54 @@ fn append_run_log(line: &str) {
     };
     if let Ok(mut guard) = slot.lock() {
         if let Some(file) = guard.as_mut() {
-            let _ = writeln!(file, "{line}");
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let _ = writeln!(file, "{stamp}\t{line}");
             let _ = file.flush();
         }
     }
+}
+
+// Keep stage-only frames meaningful without archiving the entire event payload.
+fn log_summary(fields: &serde_json::Value) -> String {
+    let mut summary = serde_json::Map::new();
+    for key in [
+        "stage",
+        "name",
+        "kind",
+        "reason",
+        "status",
+        "success",
+        "files",
+        "rounds",
+        "pending",
+        "checks_passed",
+        "checks_required",
+        "total",
+        "written",
+        "failed",
+        "skipped",
+        "records",
+        "count",
+        "message",
+        "path",
+    ] {
+        if let Some(value) = fields.get(key).filter(|v| !v.is_null()) {
+            summary.insert(key.to_owned(), value.clone());
+        }
+    }
+    serde_json::Value::Object(summary).to_string()
 }
 
 pub fn emit_jsonl_event(event: &str, mut fields: serde_json::Value) {
     if !fields.is_object() {
         fields = serde_json::json!({"data": fields});
     }
-    // Read the summary before mutating the object: an immutable borrow cannot
-    // coexist with the mutable one taken below.
-    let summary = fields
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| fields.get("path").and_then(serde_json::Value::as_str))
-        .map(str::to_owned)
-        .unwrap_or_default();
-    append_run_log(&format!("{event}\t{summary}"));
+    if RUN_LOG.get().is_some() {
+        append_run_log(&format!("{event}\t{}", log_summary(&fields)));
+    }
 
     let Some(object) = fields.as_object_mut() else {
         return;
@@ -638,6 +667,8 @@ pub struct DumpConfig {
     pub probe_mode: ProbeMode,
     pub libc: Option<PathBuf>,
     pub control_file: Option<PathBuf>,
+    /// Host's absolute CLOCK_BOOTTIME deadline, not a quietness threshold.
+    pub deadline_elapsed_ms: Option<u64>,
     /// Quiet observation window; zero uses consecutive stable complete scan rounds.
     pub idle_seconds: u64,
 }
@@ -651,6 +682,7 @@ pub const ABI_SCOPE: &str = "arm64-userspace-only;32-bit-target-unsupported";
 #[derive(Clone, Debug)]
 pub struct RunOutcome {
     pub status: &'static str,
+    pub stop_reason: &'static str,
     pub files: u64,
     pub incomplete: bool,
     pub probe_mode: &'static str,
@@ -3076,6 +3108,48 @@ mod imp {
             .is_some_and(|text| matches!(text.trim(), "stop" | "request_stop"))
     }
 
+    // Android elapsedRealtime includes deep sleep. Never compare this deadline
+    // with device wall time or with Instant (which can exclude suspend).
+    fn elapsed_ms() -> Result<u64> {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: now is writable and remains alive throughout the call.
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("read elapsed clock");
+        }
+        Ok(now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000)
+    }
+
+    fn stop_request(
+        requested: bool,
+        deadline: Option<u64>,
+        now: impl FnOnce() -> Result<u64>,
+    ) -> Result<Option<&'static str>> {
+        if requested {
+            return Ok(Some("requested"));
+        }
+        if let Some(limit) = deadline {
+            if now()? >= limit {
+                return Ok(Some("time_limit"));
+            }
+        }
+        Ok(None)
+    }
+
+    fn result_status(files: u64, incomplete: bool, reason: &str) -> &'static str {
+        if incomplete {
+            "partial"
+        } else if files == 0 {
+            "no_data"
+        } else if reason == "time_limit" {
+            "time_limit"
+        } else {
+            "completed"
+        }
+    }
+
     const REQUIRED_CHECKS: u64 = 2;
 
     /// Only completed rounds wholly after the last reset can count. A poll that
@@ -3241,8 +3315,17 @@ mod imp {
                 "message":"ready for normal target launch; no probes attached yet"
             }),
         );
+        let cancellation = || {
+            stop_request(
+                !keep_running() || control_requested(&config),
+                config.deadline_elapsed_ms,
+                elapsed_ms,
+            )
+        };
+        let mut stop_reason = "requested";
         let initial = loop {
-            if control_requested(&config) || !keep_running() {
+            if let Some(reason) = cancellation()? {
+                stop_reason = reason;
                 break Vec::new();
             }
             let targets = target_processes(&config)?;
@@ -3267,8 +3350,18 @@ mod imp {
         let mut checks = StabilityChecks::default();
         let mut last_status = None;
         let mut capture_error: Option<anyhow::Error> = None;
-        let mut stop_reason = "requested";
-        while !initial.is_empty() && keep_running() && !control_requested(&config) {
+        while !initial.is_empty() && keep_running() {
+            match cancellation() {
+                Ok(Some(reason)) => {
+                    stop_reason = reason;
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    capture_error = Some(error);
+                    break;
+                }
+            }
             let current = match target_processes(&config) {
                 Ok(current) => current,
                 Err(error) => {
@@ -3415,7 +3508,8 @@ mod imp {
                     .as_ref()
                     .and_then(|worker| worker.handle.as_ref())
                     .is_none_or(thread::JoinHandle::is_finished);
-            let pending = count > 0 && !state.pending_dex.read().unwrap().is_empty();
+            let pending_count = state.pending_dex.read().unwrap().len();
+            let pending = pending_count != 0;
             checks.observe(
                 finished,
                 scanning,
@@ -3445,14 +3539,15 @@ mod imp {
                 } else {
                     "waiting"
                 };
-                let status = (checks.passed, reason);
+                let status = (checks.passed, reason, last_round, pending_count);
                 if last_status != Some(status) {
                     last_status = Some(status);
                     super::emit_jsonl_event(
                         "progress",
                         serde_json::json!({
                             "stage":"stability", "checks_passed":checks.passed,
-                            "checks_required":REQUIRED_CHECKS, "reason":reason
+                            "checks_required":REQUIRED_CHECKS, "reason":reason,
+                            "rounds":last_round, "pending":pending_count, "files":count
                         }),
                     );
                 }
@@ -3492,26 +3587,49 @@ mod imp {
         }
         state.preserve_pending();
         *state.captures_sealed.lock().unwrap() = true;
-        super::emit_jsonl_event("progress", serde_json::json!({"stage":"flush"}));
+        super::emit_jsonl_event(
+            "progress",
+            serde_json::json!({"stage":"flush", "files":state.produced_count()}),
+        );
         state.write_jni_symbols();
         state.flush_json()?;
         if config.auto_fix {
-            super::emit_jsonl_event("progress", serde_json::json!({"stage":"repair"}));
-            if let Err(error) = fix::repair_directory(
-                &config.out,
-                None,
-                fix::FixOptions {
-                    force_mismatch: false,
-                    dedup: true,
-                },
-            ) {
-                state
-                    .incomplete
-                    .store(true, std::sync::atomic::Ordering::Release);
-                super::emit_jsonl_event(
-                    "warning",
-                    serde_json::json!({"kind":"repair-incomplete","message":format!("{error:#}")}),
-                );
+            let has_output = state.produced_count() > 0;
+            let message = if has_output {
+                "正在核对修复清单"
+            } else {
+                "没有原始写入，跳过修复"
+            };
+            super::emit_jsonl_event(
+                "progress",
+                serde_json::json!({"stage":"repair", "message":message}),
+            );
+            if has_output {
+                if let Err(error) = fix::repair_directory_with_progress(
+                    &config.out,
+                    None,
+                    fix::FixOptions {
+                        force_mismatch: false,
+                        dedup: true,
+                    },
+                    |total, written, failed, skipped| {
+                        super::emit_jsonl_event(
+                            "progress",
+                            serde_json::json!({
+                                "stage":"repair_work", "total":total,
+                                "written":written,"failed":failed,"skipped":skipped
+                            }),
+                        );
+                    },
+                ) {
+                    state
+                        .incomplete
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    super::emit_jsonl_event(
+                        "warning",
+                        serde_json::json!({"kind":"repair-incomplete","message":format!("{error:#}")}),
+                    );
+                }
             }
         }
         super::emit_jsonl_event("progress", serde_json::json!({"stage":"report"}));
@@ -3535,15 +3653,10 @@ mod imp {
         }
         let files = state.produced_count();
         let incomplete = state.incomplete.load(std::sync::atomic::Ordering::Acquire);
-        let status = if incomplete {
-            "partial"
-        } else if files == 0 {
-            "no_data"
-        } else {
-            "completed"
-        };
+        let status = result_status(files, incomplete, stop_reason);
         let outcome = RunOutcome {
             status,
+            stop_reason,
             files,
             incomplete,
             probe_mode: config.probe_mode.label(),
@@ -4587,6 +4700,38 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn deadline_is_absolute_independent_of_activity_and_not_a_success() {
+            let stop_at = |now| stop_request(false, Some(120_500), || Ok(now)).unwrap();
+            assert_eq!(stop_at(120_499), None);
+            assert_eq!(stop_at(120_500), Some("time_limit"));
+            assert_eq!(stop_at(600_000), Some("time_limit"));
+            assert_eq!(stop_request(false, None, || unreachable!()).unwrap(), None);
+            assert_eq!(
+                stop_request(true, Some(1), || unreachable!()).unwrap(),
+                Some("requested")
+            );
+            assert_eq!(result_status(3, false, "time_limit"), "time_limit");
+            assert_eq!(result_status(0, false, "time_limit"), "no_data");
+            assert_eq!(result_status(3, true, "time_limit"), "partial");
+            assert_eq!(result_status(3, true, "requested"), "partial");
+            assert_eq!(result_status(3, false, "requested"), "completed");
+        }
+
+        #[test]
+        fn archived_events_keep_numbers_reasons_and_outcomes_on_one_line() {
+            let fields = serde_json::json!({"stage":"stability", "reason":"pending",
+                "pending":3, "rounds":20, "files":95, "message":"one\ntwo", "private":true});
+            let text = super::super::log_summary(&fields);
+            assert_eq!(text.lines().count(), 1);
+            let summary: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(summary["reason"], "pending");
+            assert_eq!(summary["rounds"], 20);
+            assert!(summary.get("private").is_none());
+            let terminal = serde_json::json!({"status":"partial", "success":false});
+            assert_eq!(super::super::log_summary(&terminal), terminal.to_string());
+        }
 
         #[test]
         fn stability_never_counts_a_poll_or_a_round_crossing_a_change() {

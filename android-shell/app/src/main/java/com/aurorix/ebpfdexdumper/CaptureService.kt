@@ -84,12 +84,15 @@ class CaptureService : Service() {
         launchError = null
         launchPending = true
         returnRequested = false
-        tracker = CaptureProgressTracker(SystemClock.elapsedRealtime(), config.autoFix)
+        val now = SystemClock.elapsedRealtime()
+        val startedAt = intent.getLongExtra(EXTRA_STARTED_AT, now).takeIf { it in 0L..now } ?: now
+        tracker = CaptureProgressTracker(startedAt, config.autoFix)
+        val deadline = tracker.deadlineElapsedMs
         createChannel()
         val initial = CaptureState(running = true, request = config, status = getString(R.string.status_starting),
             capturePageVisible = CaptureStateStore.state.capturePageVisible, progress = tracker.current)
         startForeground(NOTIFICATION_ID, buildNotification(initial.description))
-        CaptureStateStore.begin(initial, "开始 ${config.packageName} · ${config.probeMode} · 自动修复=${config.autoFix}")
+        CaptureStateStore.begin(initial, "开始 ${config.packageName} · ${config.probeMode} · 自动修复=${config.autoFix} · 等待和采集上限 ${SESSION_LIMIT_SECONDS} 秒")
         startSilentAudio()
         OverlayBallService.start(this)
         thread(name = "runner-start") {
@@ -100,7 +103,7 @@ class CaptureService : Service() {
                 val runner = RunnerSession(applicationContext, binary, events)
                 // Publish the handle only after start has cleared the control file.
                 runner.start(config.packageName, config.uid, config.outputDir, config.probeMode,
-                    config.trace, config.autoFix, config.nativeElf, listener = object : RunnerListener {
+                    config.trace, config.autoFix, config.nativeElf, deadline, listener = object : RunnerListener {
                         override fun onEvent(event: RunnerEvent) { main.post { if (generation == token) applyEvent(event) } }
                         override fun onDiagnostic(line: String) { main.post { if (generation == token) addLog(line) } }
                         override fun onExit(code: Int) { main.post { if (generation == token) finish(code) } }
@@ -150,29 +153,35 @@ class CaptureService : Service() {
         if (!old.running || (old.runId != null && event.runId != null && old.runId != event.runId)) return
         val finished = event.event == "run_finished"
         val stage = if (finished) "run_finished" else event.stage.takeIf { event.event == "progress" }
-        tracker.event(stage, SystemClock.elapsedRealtime(), event.checksPassed, event.checksRequired, event.reason)
+        val now = SystemClock.elapsedRealtime()
+        tracker.event(stage, now, event.reason, event.rounds, event.pending, event.repair)
         val progress = tracker.current
         val next = old.copy(status = describe(progress), progress = progress, stopping = progress.stopping,
             runId = event.runId ?: old.runId,
             runnerPid = if (event.event == "run_started") event.pid else old.runnerPid,
             files = event.files ?: old.files,
+            outputs = old.outputs.observe(event),
             completion = if (finished) event.status ?: "failed" else old.completion,
             completionSuccess = if (finished) event.success else old.completionSuccess)
         val eventText = when {
             finished -> listOfNotNull(event.status, runFinishedSummary(event.probeMode, event.attachedArt),
-                event.message).joinToString(" · ")
-            stage == "stability" -> "稳定检查 ${event.checksPassed}/${event.checksRequired} · ${event.reason}"
-            stage == "draining" -> "开始收尾 · ${event.reason ?: "未知原因"}"
-            stage == "capturing" -> "已产出 ${next.files} 个文件"
-            else -> event.message ?: event.stage ?: event.path ?: ""
+                stopLabel(progress.reason), event.message).joinToString(" · ")
+            stage == "stability" -> "${event.reason ?: "检查中"} · 完整检查 ${event.rounds ?: "—"} 轮 · 待处理 ${event.pending ?: "—"} 项"
+            stage == "draining" -> "开始收尾 · ${stopLabel(event.reason) ?: event.reason ?: "未知原因"}"
+            stage == "capturing" -> "原始累计写入 ${next.files} 个"
+            stage == "repair_work" -> event.repair?.summary ?: "修复计数不可用"
+            event.event == "warning" -> event.warningText()
+            else -> event.message ?: event.stage ?: event.path ?: event.kind ?: event.status ?: event.event
         }
-        CaptureStateStore.appendLog("${eventLabel(event.event)}  $eventText".trim(), next)
+        val elapsed = now - tracker.startedAt
+        CaptureStateStore.appendLog("[+${elapsed}ms] ${eventLabel(event.event)}  $eventText".trim(), next)
         if (old.description != next.description && !refreshPending) {
             refreshPending = true
             main.postDelayed(refresh, 200)
         }
         // armed is launch readiness, NOT proof that pid-scoped probes are attached.
-        if (launchPending && !stopRequested && event.stage == "armed" && event.launchReady == true) {
+        if (launchPending && !stopRequested && now < tracker.deadlineElapsedMs &&
+            stage == "armed" && event.launchReady == true) {
             launchPending = false
             launchTarget()
         }
@@ -215,7 +224,9 @@ class CaptureService : Service() {
         launchPending = false
         tracker.requestStop(SystemClock.elapsedRealtime())
         val pending = state.copy(stopping = true, status = getString(R.string.wait_stop), progress = tracker.current)
-        CaptureStateStore.appendLog(if (fromPanel) "悬浮面板请求停止，返回采集页" else "请求停止", pending)
+        val elapsed = SystemClock.elapsedRealtime() - tracker.startedAt
+        val message = if (fromPanel) "悬浮面板请求停止，返回采集页" else "请求停止"
+        CaptureStateStore.appendLog("[+${elapsed}ms] $message", pending)
         // Keep the overlay visible through the launch request. Only a resumed
         // capture page can hide it; startActivity may be silently declined.
         if (fromPanel) {
@@ -246,23 +257,20 @@ class CaptureService : Service() {
     private fun finish(code: Int) {
         if (!CaptureStateStore.state.running) return
         val state = CaptureStateStore.state
-        val statusFromRunner = state.completion
-        val result = when {
-            launchError != null -> "failed"
-            statusFromRunner == "partial" || statusFromRunner == "no_data" -> statusFromRunner
-            statusFromRunner == "completed" && state.completionSuccess == true && code == 0 && state.runnerPid != null -> "completed"
-            else -> "failed"
-        }
+        val confirmed = tracker.confirmedExit()
+        val result = state.resultAtExit(code, launchError != null, confirmed)
         val status = when (result) {
             "completed" -> getString(R.string.status_done)
             "partial" -> getString(R.string.status_partial)
             "no_data" -> getString(R.string.status_no_data)
+            "time_limit" -> getString(R.string.status_limited)
             else -> launchError ?: getString(R.string.status_failed)
         }
-        val finalProgress = if (result == "completed") tracker.confirmedExit() else null
+        val finalProgress = if (result == "completed") confirmed else tracker.current
         val terminal = state.copy(running = false, stopping = false, completion = result, status = status,
             completionSuccess = result == "completed", progress = finalProgress)
-        CaptureStateStore.appendLog("进程退出，代码 $code · $status · ${state.files} 个文件", terminal)
+        val elapsed = SystemClock.elapsedRealtime() - tracker.startedAt
+        CaptureStateStore.appendLog("[+${elapsed}ms] 进程退出，代码 $code · ${terminal.details}", terminal)
         session = null
         main.removeCallbacks(refresh)
         refreshPending = false
@@ -275,7 +283,8 @@ class CaptureService : Service() {
         getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID,
             NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle(getString(R.string.notification_title)).setContentText(status)
+                .setContentTitle(status).setContentText(terminal.details.substringAfter('\n'))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(terminal.details))
                 .setContentIntent(pending).setAutoCancel(true).setSilent(true).build())
         if (!returnRequested && !state.capturePageVisible) {
             runCatching { startActivity(open) }.onFailure { addLog("自动返回受系统限制，请点击结果通知") }
@@ -408,9 +417,11 @@ class CaptureService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val ACTION_STOP = "com.aurorix.ebpfdexdumper.STOP"
         private const val ACTION_START = "com.aurorix.ebpfdexdumper.START"
+        private const val EXTRA_STARTED_AT = "startedElapsedMs"
 
         fun start(context: Context, request: CaptureRequest) {
             val intent = Intent(context, CaptureService::class.java).setAction(ACTION_START)
+                .putExtra(EXTRA_STARTED_AT, SystemClock.elapsedRealtime())
                 .putExtra("package", request.packageName).putExtra("label", request.label)
                 .putExtra("uid", request.uid).putExtra("user", request.userId)
                 .putExtra("output", request.outputDir).putExtra("mode", request.probeMode)

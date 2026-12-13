@@ -61,7 +61,7 @@ class OverlayBallService : Service() {
     private val observer: (CaptureState) -> Unit = { state ->
         val old = rendered
         if (old == null || old.progress != state.progress || old.status != state.status ||
-            old.files != state.files || old.capturePageVisible != state.capturePageVisible ||
+            old.files != state.files || old.outputs != state.outputs || old.capturePageVisible != state.capturePageVisible ||
             old.running != state.running || old.stopping != state.stopping) {
             applyState()
         }
@@ -179,6 +179,8 @@ class OverlayBallService : Service() {
                 gravity = Gravity.CENTER
                 isSingleLine = true
                 includeFontPadding = false
+                setAutoSizeTextTypeUniformWithConfiguration((ballSize / 6).coerceAtLeast(1),
+                    (ballSize / 3).coerceAtLeast(2), 1, android.util.TypedValue.COMPLEX_UNIT_PX)
             }
         addView(ballText, FrameLayout.LayoutParams(-1, -1))
         isClickable = true
@@ -223,7 +225,7 @@ class OverlayBallService : Service() {
             }
             addView(track, LinearLayout.LayoutParams(-1, px(0.042f).coerceAtLeast(3)).apply { topMargin = px(0.04f) })
             detailText = Ui.text(context, "—", sp(0.085f), Ui.MUTED, false).apply {
-                isSingleLine = true
+                maxLines = 3
                 ellipsize = TextUtils.TruncateAt.END
             }
             addView(detailText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(0.035f) })
@@ -450,10 +452,26 @@ class OverlayBallService : Service() {
         rendered = state
         frame.visibility = if (state.running && !(state.stopping && state.capturePageVisible)) View.VISIBLE else View.GONE
         val run = state.progress ?: return
+        val work = run.activeWork
+        val percent = run.percent
         titleText?.text = state.status
-        countText?.text = "${run.phase} ${run.percent}%"
-        detailText?.text = "${run.completed}/${run.total} · ${getString(R.string.overlay_files, state.files)}"
-        ballText?.text = "${run.percent}%"
+        countText?.text = when {
+            work != null -> "处理 ${work.processed}/${work.total}"
+            run.stopping -> run.label.ifBlank { "已请求停止" }
+            else -> "写入 ${state.files} 个"
+        }
+        detailText?.text = when {
+            work != null -> "写入 ${work.written} · 失败 ${work.failed}\n跳过重复 ${work.skipped}"
+            run.stopping -> listOfNotNull(stopLabel(run.reason), "原始写入 ${state.files} 个").joinToString("\n")
+            else -> listOfNotNull(state.outputs.size, run.rounds?.let { "已检查 $it 轮" },
+                run.pending?.let { "待处理 $it 项" }).joinToString("\n")
+        }
+        ballText?.text = when {
+            percent != null -> "$percent%"
+            run.stopping -> "收尾"
+            state.files > 0 -> "${state.files}个"
+            else -> "等待"
+        }
         ballLayer?.contentDescription = "${state.description}，点按展开"
         stopText?.apply {
             setText(if (state.stopping) R.string.status_stopping else R.string.overlay_stop)
@@ -461,11 +479,13 @@ class OverlayBallService : Service() {
             alpha = if (state.stopping) 0.7f else 1f
         }
         elapsed?.apply {
+            format = if (run.stopping) getString(R.string.elapsed_format) else "%s / ${SESSION_LIMIT_SECONDS}s"
             if (base != run.startedAt) base = run.startedAt
             if (state.running) start() else stop()
         }
         val trackWidth = (panelW - (panelW * 0.055f).roundToInt() * 2).coerceAtLeast(0)
-        fill?.layoutParams = FrameLayout.LayoutParams(trackWidth * run.percent / 100, -1)
+        track?.visibility = if (percent != null) View.VISIBLE else View.GONE
+        if (percent != null) fill?.layoutParams = FrameLayout.LayoutParams(trackWidth * percent / 100, -1)
         val previousHeight = panelH
         measurePanel()
         if (panelH != previousHeight && !dragging) applyProgress(progress)

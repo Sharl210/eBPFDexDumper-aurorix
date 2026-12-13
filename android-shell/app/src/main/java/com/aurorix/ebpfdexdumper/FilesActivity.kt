@@ -1,20 +1,36 @@
 package com.aurorix.ebpfdexdumper
 
 import android.content.ClipData
+import android.content.ContentResolver
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructStat
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -37,6 +53,32 @@ class FilesActivity : AppCompatActivity() {
     private var scanError: String? = null
     private var generation = 0
 
+    private lateinit var compareButton: Button
+    private lateinit var comparisonRow: View
+    private lateinit var comparisonStatus: TextView
+    private lateinit var onlySame: CheckBox
+    private var comparison: FileComparison.Report? = null
+    private var comparisonSignal: CancellationSignal? = null
+    private var pendingPicker: Int? = null
+    private val picker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val ticket = pendingPicker ?: return@registerForActivityResult
+        pendingPicker = null
+        compareButton.isEnabled = true
+        if (ticket != generation || level != Level.FILES || isFinishing || isDestroyed) return@registerForActivityResult
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val data = result.data
+        val clip = data?.clipData
+        if ((clip?.itemCount ?: 0) > FileComparison.MAX_REFERENCES) {
+            message(getString(R.string.comparison_limit_references, FileComparison.MAX_REFERENCES))
+            return@registerForActivityResult
+        }
+        val uris = if (clip == null) listOfNotNull(data?.data) else List(clip.itemCount) { clip.getItemAt(it).uri }
+        if (uris.isEmpty() || uris.any { it?.scheme != ContentResolver.SCHEME_CONTENT }) {
+            message(getString(R.string.comparison_failed))
+        } else {
+            startComparison(uris.filterNotNull().distinct(), ticket)
+        }
+    }
     private enum class Level { APPS, RUNS, FILES }
     private data class AppFolder(
         val root: File,
@@ -52,7 +94,12 @@ class FilesActivity : AppCompatActivity() {
         val fileCount: Int? = null,
         val scanError: String? = null,
     )
-    private data class FileFolder(val run: RunFolder, val entry: ResultTree.Entry)
+    private data class FileFolder(
+        val run: RunFolder,
+        val entry: ResultTree.Entry,
+        val directory: ComparisonDirectory?,
+        val index: Int,
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -67,9 +114,17 @@ class FilesActivity : AppCompatActivity() {
         empty = findViewById(R.id.filesEmpty)
         summary = findViewById(R.id.filesSummary)
         rescan = findViewById(R.id.rescanButton)
+        compareButton = findViewById(R.id.compareFilesButton)
+        comparisonRow = findViewById(R.id.comparisonRow)
+        comparisonStatus = findViewById(R.id.comparisonStatus)
+        onlySame = findViewById(R.id.comparisonOnlySame)
         root = File(intent.getStringExtra(EXTRA_ROOT) ?: OutputLayout.defaultRoot(this).absolutePath)
 
         rescan.setOnClickListener { refresh() }
+        compareButton.setOnClickListener {
+            if (comparisonSignal == null) chooseReferences() else cancelComparison()
+        }
+        onlySame.setOnCheckedChangeListener { _, _ -> if (comparison != null) render() }
         list.setOnItemClickListener { _, _, position, _ ->
             when (level) {
                 Level.APPS -> (visible.getOrNull(position) as? AppFolder)?.let { openApp(it) }
@@ -115,6 +170,8 @@ class FilesActivity : AppCompatActivity() {
     }
 
     private fun refresh() {
+        clearComparison()
+        if (level == Level.FILES) files = emptyList()
         val ticket = ++generation
         scanError = null
         rescan.isEnabled = false
@@ -243,8 +300,133 @@ class FilesActivity : AppCompatActivity() {
         return emptyList()
     }
 
-    private fun discoverFiles(run: RunFolder): List<FileFolder> = ResultTree(run.app.root)
-        .files(run.directory).map { FileFolder(run, it) }
+    private fun discoverFiles(run: RunFolder): List<FileFolder> {
+        val directory = runCatching { ComparisonDirectory(run.app.root, run.directory) }.getOrNull()
+        return ResultTree(run.app.root).files(run.directory).mapIndexed { index, entry ->
+            FileFolder(run, entry, directory, index)
+        }
+    }
+
+    private fun message(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+
+    private fun chooseReferences() {
+        if (level != Level.FILES || files.isEmpty() || pendingPicker != null) return
+        if (files.size > FileComparison.MAX_FILES) {
+            message(getString(R.string.comparison_limit_results, FileComparison.MAX_FILES))
+            return
+        }
+        pendingPicker = generation
+        compareButton.isEnabled = false
+        try {
+            picker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            })
+        } catch (_: Exception) {
+            pendingPicker = null
+            compareButton.isEnabled = true
+            message(getString(R.string.comparison_picker_unavailable))
+        }
+    }
+
+    private fun startComparison(uris: List<Uri>, ticket: Int) {
+        clearComparison()
+        val signal = CancellationSignal()
+        comparisonSignal = signal
+        val snapshot = files
+        render()
+        lifecycleScope.launch {
+            val report = try {
+                withContext(Dispatchers.IO) {
+                    val references = uris.map { uri -> { openReference(uri, signal) } }
+                    val listed = snapshot.map { item -> { openListed(item) } }
+                    FileComparison.compare(references, listed) {
+                        ensureActive()
+                        if (signal.isCanceled) throw CancellationException("Cancelled")
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (signal !== comparisonSignal || ticket != generation || files !== snapshot ||
+                level != Level.FILES || isFinishing || isDestroyed) return@launch
+            comparisonSignal = null
+            comparison = report
+            render()
+            if (report == null || report.referencesRead == 0) message(getString(R.string.comparison_failed))
+        }
+    }
+
+    private fun clearComparison() {
+        comparisonSignal?.cancel()
+        comparisonSignal = null
+        comparison = null
+        onlySame.isChecked = false
+    }
+
+    private fun cancelComparison() {
+        clearComparison()
+        render()
+        message(getString(R.string.comparison_cancelled))
+    }
+
+    override fun onStop() {
+        // Do not cancel a pending picker: the system picker itself stops this activity.
+        if (comparisonSignal != null) {
+            clearComparison()
+            if (!isFinishing) render()
+        }
+        super.onStop()
+    }
+
+    private fun openReference(uri: Uri, signal: CancellationSignal): FileComparison.Source {
+        require(DocumentsContract.isDocumentUri(this, uri))
+        val authority = uri.authority?.substringAfterLast('@')
+        require(authority != "$packageName.results" && authority != "$packageName.files")
+        val descriptor = requireNotNull(contentResolver.openFileDescriptor(uri, "r", signal))
+        return regularSource(descriptor)
+    }
+
+    // Only open the exact listed local file, without ResultTree.authorize or provider root fallback.
+    private fun openListed(item: FileFolder): FileComparison.Source {
+        val directory = requireNotNull(item.directory)
+        val entry = item.entry
+        val path = directory.checkedPath(entry.file)
+        val listed = Os.lstat(path)
+        require(OsConstants.S_ISREG(listed.st_mode) && listed.st_size == entry.size &&
+            entry.file.lastModified() == entry.modified)
+        val fd = Os.open(path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK, 0)
+        val descriptor = try { ParcelFileDescriptor.dup(fd) } finally { Os.close(fd) }
+        return regularSource(descriptor) { opened ->
+            sameFile(listed, opened) && directory.checkedPath(entry.file) == path &&
+                sameFile(opened, Os.lstat(path)) && entry.file.lastModified() == entry.modified
+        }
+    }
+
+    private fun regularSource(
+        descriptor: ParcelFileDescriptor,
+        valid: (StructStat) -> Boolean = { true },
+    ): FileComparison.Source {
+        try {
+            val before = Os.fstat(descriptor.fileDescriptor)
+            require(OsConstants.S_ISREG(before.st_mode) && valid(before))
+            val stream = ParcelFileDescriptor.AutoCloseInputStream(descriptor)
+            return FileComparison.Source(before.st_size, stream) {
+                sameFile(before, Os.fstat(descriptor.fileDescriptor)) && valid(before)
+            }
+        } catch (error: Throwable) {
+            descriptor.close()
+            throw error
+        }
+    }
+
+    private fun sameFile(a: StructStat, b: StructStat): Boolean =
+        a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+            a.st_mtime == b.st_mtime && a.st_ctime == b.st_ctime && OsConstants.S_ISREG(b.st_mode)
 
     private fun openApp(app: AppFolder) {
         level = Level.RUNS
@@ -265,6 +447,7 @@ class FilesActivity : AppCompatActivity() {
     }
 
     private fun openRun(run: RunFolder) {
+        scanError = null
         level = Level.FILES
         selectedRun = run
         files = emptyList()
@@ -315,6 +498,8 @@ class FilesActivity : AppCompatActivity() {
     }
 
     private fun renderLoading() {
+        compareButton.visibility = View.GONE
+        comparisonRow.visibility = View.GONE
         empty.visibility = View.VISIBLE
         empty.text = getString(R.string.files_loading)
         visible = emptyList()
@@ -322,34 +507,50 @@ class FilesActivity : AppCompatActivity() {
     }
 
     private fun render() {
+        val report = comparison
+        val filter = report?.takeIf { onlySame.isChecked }
         val entries: List<Any> = when (level) {
             Level.APPS -> apps
             Level.RUNS -> runs
-            Level.FILES -> files
+            Level.FILES -> if (filter == null) files else files.filter {
+                filter.verdicts[it.index] == FileComparison.Verdict.SAME
+            }
         }
         visible = entries
         supportActionBar?.title = when (level) {
             Level.APPS -> getString(R.string.files_by_app)
             Level.RUNS -> (runs.firstOrNull()?.app?.directory?.name ?: "按时间查看")
-            Level.FILES -> runs.firstOrNull()?.label ?: getString(R.string.files_title)
+            Level.FILES -> selectedRun?.label?.takeIf { it.isNotBlank() } ?: getString(R.string.files_title)
         }
         supportActionBar?.setDisplayHomeAsUpEnabled(true)
         summary.text = when (level) {
             Level.APPS -> "应用 → 采集时间 → 本次采集的全部文件"
             Level.RUNS -> "选择一次采集，查看其中所有文件"
-            Level.FILES -> "文件路径相对本次采集目录显示；点选后使用系统应用打开"
+            Level.FILES -> getString(R.string.comparison_hint)
         }
         if (entries.isEmpty()) {
             empty.visibility = View.VISIBLE
             empty.text = scanError?.let { getString(R.string.files_scan_error, it) } ?: when (level) {
                 Level.APPS -> getString(R.string.files_empty)
                 Level.RUNS -> getString(R.string.files_runs_empty)
-                Level.FILES -> getString(R.string.files_files_empty)
+                Level.FILES -> getString(if (filter != null) R.string.comparison_empty else R.string.files_files_empty)
             }
         } else empty.visibility = View.GONE
         list.adapter = ItemAdapter(entries)
         rescan.visibility = View.VISIBLE
         rescan.isEnabled = true
+        compareButton.visibility = if (level == Level.FILES && files.isNotEmpty()) View.VISIBLE else View.GONE
+        compareButton.isEnabled = pendingPicker == null
+        compareButton.setText(if (comparisonSignal != null) R.string.comparison_cancel else R.string.comparison_choose)
+        comparisonRow.visibility = if (report != null || comparisonSignal != null) View.VISIBLE else View.GONE
+        onlySame.visibility = if (report != null) View.VISIBLE else View.GONE
+        comparisonStatus.text = if (report == null) getString(R.string.comparison_running) else {
+            val counts = getString(R.string.comparison_summary, report.referencesRead, report.referencesTotal,
+                report.same, report.different, report.unchecked)
+            if (report.unchecked > 0 || report.referencesRead < report.referencesTotal) {
+                counts + "\n" + getString(R.string.comparison_limit_hint)
+            } else counts
+        }
     }
 
     private inner class ItemAdapter(private val items: List<Any>) : BaseAdapter() {
@@ -387,7 +588,14 @@ class FilesActivity : AppCompatActivity() {
                     val relative = runCatching { item.entry.file.relativeTo(item.run.directory).path }
                         .getOrDefault(item.entry.file.name)
                     title.text = relative
-                    detail.text = formatSize(item.entry.size.takeIf { it >= 0 } ?: item.entry.file.length()) +
+                    val size = item.entry.size.takeIf { it >= 0 }?.let(::formatSize) ?: getString(R.string.comparison_size_unknown)
+                    val mark = when (comparison?.verdicts?.get(item.index)) {
+                        FileComparison.Verdict.SAME -> R.string.comparison_same
+                        FileComparison.Verdict.NO_MATCH -> R.string.comparison_no_match
+                        FileComparison.Verdict.UNCHECKED -> R.string.comparison_unchecked
+                        null -> null
+                    }
+                    detail.text = (mark?.let { getString(it) + " · " } ?: "") + size +
                         " · " + item.entry.file.extension.ifBlank { "file" }
                     path.text = relative
                     path.visibility = View.VISIBLE

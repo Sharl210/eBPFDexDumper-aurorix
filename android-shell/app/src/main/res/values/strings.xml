@@ -92,7 +92,6 @@
     <string name="battery_desc">采集可能要跑几分钟，屏幕一关系统就可能把它冻结。点下面的按钮，在系统弹窗里选「允许」，本应用就不会被当作耗电大户限制。之后还可以在「设置 → 电池 → 应用耗电管理」里把它设为「不限制」。</string>
     <string name="battery_action">去设置后台运行</string>
     <string name="battery_already_ok">系统已经允许本应用在后台继续运行。</string>
-    <string name="overlay_files">%1$d 个文件</string>
     <string name="overlay_stop">停止采集</string>
     <string name="battery_settings_missing">没有找到电池设置页面，请手动到系统设置里允许本应用后台运行。</string>
 
@@ -119,7 +118,7 @@
     <string name="check_active">检查稳定性</string>
     <string name="check_ready">本轮已稳定</string>
     <string name="check_incomplete">本轮检查未完成</string>
-    <string name="check_unavailable">检查不可用，可手动停止</string>
+    <string name="check_unavailable">检查不可用，到时自动停止</string>
     <string name="wait_check">等待下一轮检查</string>
     <string name="session_log">本次运行日志</string>
     <string name="copy_log">复制日志</string>
@@ -134,6 +133,7 @@
     <string name="status_stopping">正在停止</string>
     <string name="status_done">采集完成</string>
     <string name="status_partial">采集部分完成</string>
+    <string name="status_limited">已限时停止</string>
     <string name="status_no_data">未采集到数据</string>
     <string name="status_interrupted">服务已中断，未确认收尾结果</string>
     <string name="wait_output">等待首个产出</string>
@@ -141,7 +141,7 @@
     <string name="need_app">先选一个应用</string>
     <string name="need_root">先取得 root 权限</string>
     <string name="mode_summary_title">本次采集</string>
-    <string name="mode_summary_value">模式：%1$s；详细选项在设置中调整</string>
+    <string name="mode_summary_value">模式：%1$s\n等待和采集共限 %2$d 秒，收尾另计。写入量不代表完整覆盖。</string>
     <string name="settings_title">设置</string>
     <string name="settings_hint">采集模式、结果路径、后台运行和兼容性说明。</string>
     <string name="compatibility_title">兼容性说明</string>

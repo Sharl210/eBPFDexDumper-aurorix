@@ -658,6 +658,16 @@ pub fn repair_directory(
     code_records_dir: Option<&Path>,
     options: FixOptions,
 ) -> Result<()> {
+    repair_directory_with_progress(dex_dir, code_records_dir, options, |_, _, _, _| {})
+}
+
+/// Report the fixed work list and cumulative outcomes, not a coverage estimate.
+pub(crate) fn repair_directory_with_progress(
+    dex_dir: &Path,
+    code_records_dir: Option<&Path>,
+    options: FixOptions,
+    mut progress: impl FnMut(usize, usize, usize, usize),
+) -> Result<()> {
     let records_dir = code_records_dir.unwrap_or(dex_dir);
     let dex_files = find_root_dex_files(dex_dir)?;
     anyhow::ensure!(
@@ -667,9 +677,12 @@ pub fn repair_directory(
     );
     let mut dex_files: Vec<_> = dex_files.into_iter().collect();
     dex_files.sort();
+    let inputs = dex_files.len();
     if options.dedup {
         dex_files = dedup_dex_files(&dex_files, records_dir);
     }
+    let skipped = inputs - dex_files.len();
+    progress(dex_files.len(), 0, 0, skipped);
     let repair_dir = dex_dir.join("repair");
     fs::create_dir_all(&repair_dir)?;
     let mut written = 0;
@@ -712,6 +725,7 @@ pub fn repair_directory(
                 failures.push(format!("{base}: {err:#}"));
             }
         }
+        progress(dex_files.len(), written, failures.len(), skipped);
     }
     println!(
         "[+] Repair complete: {written}/{} files written -> {}; {} failed",
@@ -2631,7 +2645,18 @@ mod tests {
         let good = dex_with_method(0);
         fs::write(dir.path().join("dex_1_70.dex"), &good).unwrap();
         fs::write(dir.path().join("dex_2_70.dex"), b"invalid").unwrap();
-        let result = repair_directory(dir.path(), None, FixOptions::default());
+        fs::write(dir.path().join("dex_3_70.dex"), &good).unwrap();
+        let mut updates = Vec::new();
+        let result = repair_directory_with_progress(
+            dir.path(),
+            None,
+            FixOptions {
+                dedup: true,
+                ..FixOptions::default()
+            },
+            |total, written, failed, skipped| updates.push((total, written, failed, skipped)),
+        );
+        assert_eq!(updates, [(2, 0, 0, 1), (2, 1, 0, 1), (2, 1, 1, 1)]);
         assert!(result.is_err());
         assert!(dir.path().join("repair/dex_1_70.dex").is_file());
         assert!(!dir.path().join("repair/dex_2_70.dex").exists());

@@ -28,10 +28,21 @@ data class RunnerEvent(
     val launchReady: Boolean?,
     val probeMode: String?,
     val attachedArt: Long?,
-    val checksPassed: Int?,
-    val checksRequired: Int?,
     val reason: String?,
+    val rounds: Long?,
+    val pending: Long?,
+    val repair: RepairWork?,
+    val records: Long?,
+    val count: Long?,
 )
+
+fun RunnerEvent.warningText(): String = when (kind) {
+    "method_records_without_dex_body" -> "缺少文件主体，未写入 ${records ?: "未知数量的"} 条记录"
+    "producer_loss" -> "丢失 ${count ?: "未知数量的"} 条事件"
+    "dex-partial" -> "已保留不完整数据：${path ?: message ?: kind}"
+    else -> listOfNotNull(kind, message, reason, path).filter { it.isNotBlank() }
+        .distinct().joinToString(" · ").ifBlank { "未提供详细原因" }
+}
 
 /** Events and exit are ordered on one reader; diagnostic pumps may call concurrently. */
 interface RunnerListener {
@@ -73,6 +84,7 @@ class RunnerSession(
         trace: Boolean,
         autoFix: Boolean,
         nativeElf: Boolean,
+        deadlineElapsedMs: Long,
         listener: RunnerListener,
     ) {
         val command = buildList {
@@ -93,6 +105,7 @@ class RunnerSession(
             // output corrupt the frame stream.
             add("--events-file"); add(eventFile.absolutePath)
             add("--control-file"); add(controlFile.absolutePath)
+            add("--deadline-elapsed-ms"); add(deadlineElapsedMs.toString())
             add("--exact-output")
             // End by itself once the target exits; the UI mirrors that reason.
             add("--auto-stop")
@@ -286,6 +299,7 @@ object RunnerEventParser {
         return runCatching {
             val json = org.json.JSONObject(text)
             if (json.optInt("schema_version", 0) != 1) return null
+            fun number(key: String) = json.optLong(key, -1L).takeIf { it >= 0 }
             RunnerEvent(
                 runId = json.optString("run_id").takeIf { it.isNotEmpty() },
                 event = json.optString("event").ifEmpty { return null },
@@ -304,9 +318,14 @@ object RunnerEventParser {
                 status = json.optString("status").takeIf { it.isNotEmpty() },
                 launchReady = if (json.has("launch_ready")) json.optBoolean("launch_ready") else null,
                 probeMode = json.optString("probe_mode").takeIf { it.isNotEmpty() && it != "null" },
-                checksPassed = json.optInt("checks_passed", -1).takeIf { it >= 0 },
-                checksRequired = json.optInt("checks_required", -1).takeIf { it > 0 },
                 reason = json.optString("reason").takeIf { it.isNotBlank() && it != "null" },
+                rounds = number("rounds"),
+                pending = number("pending"),
+                records = number("records"),
+                count = number("count"),
+                repair = if (json.optString("stage") == "repair_work") RepairWork.checked(
+                    number("total"), number("written"), number("failed"), number("skipped"),
+                ) else null,
                 attachedArt = if (json.has("attached_art") && !json.isNull("attached_art")) {
                     json.optLong("attached_art")
                 } else {
