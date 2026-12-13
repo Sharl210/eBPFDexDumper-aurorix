@@ -31,6 +31,15 @@ class RunnerFrameDecoderTest {
         assertEquals("run_finished", received.last().toString(Charsets.UTF_8))
     }
 
+    @Test fun parsesProbeModeAndAttachedArtFromRunFinished() {
+        val event = RunnerEventParser.parse(
+            """{"schema_version":1,"run_id":"run-1","event":"run_finished","probe_mode":"maps-only","attached_art":0}""",
+        )
+        assertNotNull(event)
+        assertEquals("maps-only", event?.probeMode)
+        assertEquals(0L, event?.attachedArt)
+    }
+
     @Test fun acceptsOneByteFragmentsAndAdjacentFrames() {
         val received = mutableListOf<String>()
         val decoder = RunnerFrameDecoder { received.add(it.toString(Charsets.UTF_8)) }

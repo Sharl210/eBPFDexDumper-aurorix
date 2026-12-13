@@ -171,6 +171,16 @@ enum ProbeModeArg {
     MapsOnly,
 }
 
+impl ProbeModeArg {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Lifecycle => "lifecycle",
+            Self::MapsOnly => "maps-only",
+        }
+    }
+}
+
 impl From<ProbeModeArg> for dump::ProbeMode {
     fn from(value: ProbeModeArg) -> Self {
         match value {
@@ -178,6 +188,26 @@ impl From<ProbeModeArg> for dump::ProbeMode {
             ProbeModeArg::Lifecycle => Self::Lifecycle,
             ProbeModeArg::MapsOnly => Self::MapsOnly,
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_mode_arg_tests {
+    use super::{dump, ProbeModeArg};
+    use clap::ValueEnum;
+
+    #[test]
+    fn clap_mode_names_match_the_android_runner_protocol() {
+        for (value, label, expected_mode) in [
+            ("full", "full", dump::ProbeMode::Full),
+            ("lifecycle", "lifecycle", dump::ProbeMode::Lifecycle),
+            ("maps-only", "maps-only", dump::ProbeMode::MapsOnly),
+        ] {
+            let parsed = ProbeModeArg::from_str(value, false).unwrap();
+            assert_eq!(parsed.label(), label);
+            assert_eq!(dump::ProbeMode::from(parsed), expected_mode);
+        }
+        assert!(ProbeModeArg::from_str("maps", false).is_err());
     }
 }
 
@@ -368,20 +398,25 @@ fn main() -> Result<()> {
             serde_json::json!({"level":"info","message":format!("Starting {command}")}),
         );
     }
+    let probe_mode = match cli.command.as_ref() {
+        Some(Command::Dump(args)) => Some(args.probe_mode.label()),
+        _ => None,
+    };
     let result = dispatch(cli);
     if emit_events {
         if let Err(err) = &result {
             dump::emit_jsonl_event("error", serde_json::json!({"message": format!("{err:#}")}));
         }
-        let (status, success, files, incomplete) = match &result {
+        let (status, success, files, incomplete, attached_art) = match &result {
             Ok(Some(outcome)) => (
                 outcome.status,
                 outcome.status == "completed" && !outcome.incomplete,
                 Some(outcome.files),
                 outcome.incomplete,
+                Some(outcome.attached_art),
             ),
-            Ok(None) => ("completed", true, None, false),
-            Err(_) => ("failed", false, None, true),
+            Ok(None) => ("completed", true, None, false, None),
+            Err(_) => ("failed", false, None, true, None),
         };
         dump::emit_jsonl_event(
             "phase",
@@ -391,7 +426,9 @@ fn main() -> Result<()> {
             "run_finished",
             serde_json::json!({
                 "status": status, "success": success,
-                "files": files, "incomplete": incomplete
+                "files": files, "incomplete": incomplete,
+                "probe_mode": probe_mode,
+                "attached_art": attached_art
             }),
         );
     }

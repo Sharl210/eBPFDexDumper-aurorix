@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -134,14 +135,28 @@ def count_remote_dex(adb: str, remote_dir: str) -> int:
         return 0
 
 
+def build_dump_command(package: str, remote: str, mode: str) -> str:
+    if mode not in {"full", "lifecycle", "maps-only"}:
+        raise ValueError(f"unsupported probe mode: {mode}")
+    return (
+        "/data/local/tmp/eBPFDexDumper dump "
+        f"-n {shlex.quote(package)} "
+        f"-o {shlex.quote(f'{remote}/{mode}')} "
+        f"--probe-mode {shlex.quote(mode)}"
+    )
+
+
 def run_mode(adb: str, package: str, activity: str, remote: str, mode: str) -> int:
     adb_command(adb, "shell", "am", "force-stop", package, quiet=True)
     adb_command(adb, "shell", "am", "start", "-n", activity, quiet=True)
-    command = (
-        f"/data/local/tmp/eBPFDexDumper dump -n '{package}' "
-        f"-o '{remote}/{mode}' --no-clean-oat --probe-mode '{mode}'"
+    result = adb_command(
+        adb,
+        "shell",
+        "su",
+        "-c",
+        build_dump_command(package, remote, mode),
+        check=False,
     )
-    result = adb_command(adb, "shell", "su", "-c", command, check=False)
     return result.returncode
 
 

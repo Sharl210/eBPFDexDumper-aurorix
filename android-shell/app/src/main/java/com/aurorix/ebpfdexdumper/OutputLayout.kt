@@ -44,7 +44,7 @@ object OutputLayout {
     }
 }
 
-/** Persists the user's choice of output root. */
+/** Persists user choices shared by the capture UI. */
 class OutputPreference(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("aurorix", Context.MODE_PRIVATE)
 
@@ -54,10 +54,17 @@ class OutputPreference(private val appContext: Context) {
             prefs.edit().putString(KEY_ROOT, value).apply()
         }
 
+    var mode: CaptureMode
+        get() = CaptureMode.fromValue(prefs.getString(KEY_MODE, null))
+        set(value) {
+            prefs.edit().putString(KEY_MODE, value.cliValue).apply()
+        }
+
     fun isDefault(): Boolean =
         File(root).absolutePath == OutputLayout.defaultRoot(appContext).absolutePath
 
     private companion object {
         const val KEY_ROOT = "output_root"
+        const val KEY_MODE = "capture_mode"
     }
 }

@@ -653,6 +653,8 @@ pub struct RunOutcome {
     pub status: &'static str,
     pub files: u64,
     pub incomplete: bool,
+    pub probe_mode: &'static str,
+    pub attached_art: u64,
     pub target_elf_class: &'static str,
     pub runner_abi: &'static str,
     pub abi_scope: &'static str,
@@ -688,6 +690,40 @@ impl ProbeMode {
 
     pub fn attaches_native_buffer(self) -> bool {
         matches!(self, Self::Full)
+    }
+
+    pub fn supports_maps_scan_setting(self, maps_scan_enabled: bool) -> bool {
+        self.uses_bpf() || maps_scan_enabled
+    }
+}
+
+#[cfg(test)]
+mod probe_mode_tests {
+    use super::ProbeMode;
+
+    #[test]
+    fn each_mode_has_the_expected_probe_and_scan_matrix() {
+        let cases = [
+            (ProbeMode::Full, "full", true, true, true, true),
+            (ProbeMode::Lifecycle, "lifecycle", true, false, true, false),
+            (ProbeMode::MapsOnly, "maps-only", false, false, false, false),
+        ];
+
+        for (mode, label, uses_bpf, interpreter, lifecycle, native_buffer) in cases {
+            assert_eq!(mode.label(), label);
+            assert_eq!(mode.uses_bpf(), uses_bpf, "{label}");
+            assert_eq!(mode.attaches_interpreter(), interpreter, "{label}");
+            assert_eq!(mode.attaches_lifecycle(), lifecycle, "{label}");
+            assert_eq!(mode.attaches_native_buffer(), native_buffer, "{label}");
+        }
+    }
+
+    #[test]
+    fn maps_only_requires_maps_scan_but_bpf_modes_do_not() {
+        assert!(!ProbeMode::MapsOnly.supports_maps_scan_setting(false));
+        assert!(ProbeMode::MapsOnly.supports_maps_scan_setting(true));
+        assert!(ProbeMode::Full.supports_maps_scan_setting(false));
+        assert!(ProbeMode::Lifecycle.supports_maps_scan_setting(false));
     }
 }
 
@@ -2538,6 +2574,17 @@ mod imp {
                         "[!] flush_json: skipping dex_{begin:x} ({} records) — no DEX body captured",
                         records.len()
                     );
+                    // Method events arrived but the DEX body was never
+                    // captured; reporting success here would hide the loss.
+                    self.incomplete
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    super::emit_jsonl_event(
+                        "warning",
+                        serde_json::json!({
+                            "kind":"method_records_without_dex_body",
+                            "pid":pid, "begin":begin, "records":records.len()
+                        }),
+                    );
                     continue;
                 };
                 let file_name = self
@@ -2593,6 +2640,7 @@ mod imp {
         ebpf: Option<aya::Ebpf>,
         links: Vec<UProbeLink>,
         incomplete: bool,
+        attached_art: usize,
         events: RingBuf<aya::maps::MapData>,
         method_events: RingBuf<aya::maps::MapData>,
         dex_chunks: RingBuf<aya::maps::MapData>,
@@ -2873,6 +2921,7 @@ mod imp {
                 ebpf: Some(ebpf),
                 links,
                 incomplete: capture_incomplete,
+                attached_art,
                 events,
                 method_events,
                 dex_chunks,
@@ -3140,6 +3189,7 @@ mod imp {
         fs::create_dir_all(&config.out)
             .with_context(|| format!("create {}", config.out.display()))?;
         super::open_run_log(&config.out).context("open run log")?;
+        super::append_run_log(&format!("probe_mode\t{}", config.probe_mode.label()));
         install_signal_handlers();
         let state = Arc::new(DumpState::new(
             config.out.clone(),
@@ -3149,7 +3199,9 @@ mod imp {
             config.native_elf_scan,
         ));
         anyhow::ensure!(
-            config.probe_mode.uses_bpf() || config.maps_scan,
+            config
+                .probe_mode
+                .supports_maps_scan_setting(config.maps_scan),
             "maps-only requires maps scanning"
         );
         super::emit_jsonl_event(
@@ -3173,6 +3225,7 @@ mod imp {
             thread::sleep(Duration::from_millis(100));
         };
         let mut captures: HashMap<ProcessIdentity, BpfCapture> = HashMap::new();
+        let mut attached_art_total = 0u64;
         let mut scanner: Option<MapsWorker> = None;
         let mut identities = Vec::new();
         let mut last_change = std::time::Instant::now();
@@ -3229,6 +3282,14 @@ mod imp {
                                         .incomplete
                                         .store(true, std::sync::atomic::Ordering::Release);
                                 }
+                                attached_art_total =
+                                    attached_art_total.saturating_add(capture.attached_art as u64);
+                                super::append_run_log(&format!(
+                                    "attached\tpid={}\tprobe_mode={}\tattached_art={}",
+                                    identity.pid,
+                                    config.probe_mode.label(),
+                                    capture.attached_art
+                                ));
                                 captures.insert(identity.clone(), capture);
                             }
                             Err(error) => {
@@ -3263,6 +3324,7 @@ mod imp {
                             "runner_abi": RUNNER_ABI,
                             "abi_scope": ABI_SCOPE,
                             "strategy":config.probe_mode.label(),
+                            "attached_art": captures.get(identity).map_or(0, |capture| capture.attached_art),
                             "message": if config.probe_mode.uses_bpf() { "verified target identity and attached explicit-PID probes" } else { "verified target identity for maps scanning; no probes attached" }
                         }),
                     );
@@ -3421,6 +3483,8 @@ mod imp {
             status,
             files,
             incomplete,
+            probe_mode: config.probe_mode.label(),
+            attached_art: attached_art_total,
             target_elf_class: TARGET_ELF_CLASS,
             runner_abi: RUNNER_ABI,
             abi_scope: ABI_SCOPE,
@@ -3429,6 +3493,8 @@ mod imp {
             "progress",
             serde_json::json!({
                 "stage":"done","status":status,"files":files,"incomplete":incomplete,
+                "probe_mode": outcome.probe_mode,
+                "attached_art": outcome.attached_art,
                 "target_elf_class": TARGET_ELF_CLASS, "runner_abi": RUNNER_ABI,
                 "abi_scope": ABI_SCOPE,
                 "success":status == "completed", "coverage":"本轮已稳定的可见数据；未执行的方法未被证明捕获"

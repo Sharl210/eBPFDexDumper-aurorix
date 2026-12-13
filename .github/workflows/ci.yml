@@ -39,6 +39,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Core unit tests
         run: cargo test -p ebpf-dex-dumper-aurorix --locked
+      - name: Host script tests
+        run: |
+          python3 -m unittest discover -s skills/android-dex-dump/scripts -p 'test_*.py'
+          python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Clippy
         run: cargo clippy -p ebpf-dex-dumper-aurorix --all-targets --locked -- -D warnings
       - name: Legacy identity scan

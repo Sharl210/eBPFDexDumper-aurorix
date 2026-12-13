@@ -37,9 +37,9 @@ Both wrappers call `run_dump.py`. It tries `full → lifecycle → maps-only` in
 
 | Mode | Probes | Auto-fix output | When to use |
 |------|--------|----------------|-------------|
-| `full` (default) | Interpreter + lifecycle + libc native | `repair/` with bytecode | Best coverage, may cause UI lag |
-| `lifecycle` | Lifecycle only | `repair/`, no bytecode | App crashes in full mode |
-| `maps-only` | None | `repair/`, no bytecode | App detects uprobes |
+| `full` (default) | Interpreter + lifecycle + libc native | `repair/` with captured bytecode | Use only when broader probe coverage is appropriate for the test |
+| `lifecycle` | DexFile lifecycle + RegisterNatives when resolvable | `repair/`, without interpreter bytecode | When lifecycle-only observations are sufficient |
+| `maps-only` | No uprobes; readable target mappings | `repair/`, no probe-derived method bytecode | When maps scanning is the selected strategy |
 
 ## Auto-repair features (v0.2.6+)
 
@@ -78,7 +78,7 @@ Both wrappers call `run_dump.py`. It tries `full → lifecycle → maps-only` in
 - If no DEX produced: check `pidof`, `logcat`, whether the launcher crashed.
 - For native `SIGSEGV`: record signal, fault address, API level.
 - For ART differences: retry another AVD, report API level and detected layout.
-- Never overwrite APK or original dump. Use `--no-clean-oat` unless user requests oat cleanup.
+- Never overwrite APK or original dump. Use a fresh output directory; the current CLI does not remove OAT files.
 
 ## Reporting
 

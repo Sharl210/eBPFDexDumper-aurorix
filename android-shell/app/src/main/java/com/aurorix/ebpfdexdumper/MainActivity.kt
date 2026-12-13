@@ -112,6 +112,11 @@ class MainActivity : AppCompatActivity() {
         logView = findViewById(R.id.logView)
         startButton = findViewById(R.id.startButton)
         modeGroup = findViewById(R.id.modeGroup)
+        modeGroup.check(prefs.mode.radioButtonId(
+            fullId = R.id.modeFull,
+            lifecycleId = R.id.modeLifecycle,
+            mapsOnlyId = R.id.modeMaps,
+        ))
         traceSwitch = findViewById(R.id.traceSwitch)
         fixSwitch = findViewById(R.id.fixSwitch)
         elfSwitch = findViewById(R.id.elfSwitch)
@@ -134,7 +139,15 @@ class MainActivity : AppCompatActivity() {
         }
         tabCapture.setOnClickListener { showTab(TAB_CAPTURE) }
         tabSettings.setOnClickListener { showTab(TAB_SETTINGS) }
-        modeGroup.setOnCheckedChangeListener { _, _ -> renderModeSummary() }
+        modeGroup.setOnCheckedChangeListener { _, checkedId ->
+            prefs.mode = CaptureMode.fromRadioButtonId(
+                checkedId = checkedId,
+                fullId = R.id.modeFull,
+                lifecycleId = R.id.modeLifecycle,
+                mapsOnlyId = R.id.modeMaps,
+            )
+            renderModeSummary()
+        }
 
         fixSwitch.isChecked = true
         // Native coverage is a read-only scan of memory the target already
@@ -249,11 +262,12 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun selectedMode(): String = when (modeGroup.checkedRadioButtonId) {
-        R.id.modeLifecycle -> "lifecycle"
-        R.id.modeMaps -> "maps-only"
-        else -> "full"
-    }
+    private fun selectedMode(): String = CaptureMode.fromRadioButtonId(
+        checkedId = modeGroup.checkedRadioButtonId,
+        fullId = R.id.modeFull,
+        lifecycleId = R.id.modeLifecycle,
+        mapsOnlyId = R.id.modeMaps,
+    ).cliValue
 
     private fun startRun() {
         val app = selected

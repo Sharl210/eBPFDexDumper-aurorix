@@ -139,7 +139,12 @@ class CaptureService : Service() {
             files = event.files ?: if (event.event == "artifact") old.files + 1 else old.files,
             completion = if (event.event == "run_finished") event.status ?: "failed" else old.completion,
             completionSuccess = if (event.event == "run_finished") event.success else old.completionSuccess))
-        addLog("${eventLabel(event.event)}  ${event.message ?: event.stage ?: event.path ?: ""}".trim())
+        val eventText = if (event.event == "run_finished" && event.probeMode != null) {
+            "模式 ${event.probeMode}" + (event.attachedArt?.let { " · ART 探针 $it" } ?: "")
+        } else {
+            event.message ?: event.stage ?: event.path ?: ""
+        }
+        addLog("${eventLabel(event.event)}  $eventText".trim())
         if (!refreshPending) {
             refreshPending = true
             main.postDelayed(refresh, 200)

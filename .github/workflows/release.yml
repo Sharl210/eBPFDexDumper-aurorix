@@ -22,57 +22,14 @@ jobs:
         with:
           fetch-depth: 1
 
-      - uses: dtolnay/rust-toolchain@1.88.0
-        with:
-          targets: aarch64-linux-android
-          components: rustfmt, clippy
-
-      - name: Install pinned Android SDK/NDK
-        run: |
-          set -euo pipefail
-          # The ubuntu runner image ships the SDK; setup-android@v3 fails on the
-          # retired `tools` package, so configure it directly.
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export ANDROID_SDK_ROOT="$ANDROID_HOME"
-          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
-          SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)"
-          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" --install "ndk;27.2.12479018" "build-tools;36.0.0" "platforms;android-35"
-
-      - name: Gate - formatting
-        run: cargo fmt -p ebpf-dex-dumper-aurorix -- --check
-
-      - name: Gate - core unit tests
-        run: cargo test -p ebpf-dex-dumper-aurorix --locked
-
-      - name: Gate - clippy
-        run: cargo clippy -p ebpf-dex-dumper-aurorix --all-targets --locked -- -D warnings
-
-      - name: Gate - legacy identity and environment safety
-        run: |
-          ./scripts/check-identifiers.sh
-          ./scripts/check-env-safety.sh
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Build and sign APK
-        env:
-          AURORIX_KEYSTORE_PASSWORD: aurorix-release-key-v1
-          EXPECTED_CERT_SHA256: f54b5680672c2c6df6725af8f22a5859d9d1872009edbefdd7939ec5286f4b77
-        run: ./scripts/build-shell-apk.sh
-
-      - name: Publish release assets
+      # No build here on purpose: the tagged commit was already compiled,
+      # tested and signed by the CI workflow on main. Publishing reuses that
+      # exact artifact so the release cannot drift from verified binaries.
+      - name: Publish the verified CI artifact
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          APK=$(ls dist/*.apk | head -1)
-          SHA="$APK.sha256"
-          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-              --verify-tag --title "eBPFDexDumper Aurorix $GITHUB_REF_NAME" --generate-notes
-          fi
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
-            "$APK" "$SHA" dist/apk-cert.txt
+          EXPECTED_CERT_SHA256: f54b5680672c2c6df6725af8f22a5859d9d1872009edbefdd7939ec5286f4b77
+          # CI on a fresh push usually finishes well within 30 minutes.
+          CI_WAIT_SECONDS: "1800"
+          CI_POLL_INTERVAL: "15"
+        run: python3 scripts/release_from_ci.py

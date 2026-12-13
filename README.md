@@ -6,8 +6,8 @@
 
 本地只运行源码检查、Rust 单测和格式检查。**APK 不在本地编译或签名**，唯一的 APK 构建、签名、验证和 Release 上传路径是 GitHub Actions：
 
-1. Pull request 与 `main` 提交：Actions 运行 `cargo fmt --check`、Rust 测试、旧标识扫描、ARM64 核心构建与 Android APK 构建/签名/验证，并上传 APK artifact。
-2. 推送 `v*` tag：同一 CI gate 全部通过后，Release workflow 上传 `eBPFDexDumper-aurorix-<version>-arm64.apk` 和 SHA-256。
+1. Pull request 与 `main` 提交：Actions 运行 `cargo fmt --check`、Rust 测试、宿主脚本测试、旧标识扫描、ARM64 核心构建与 Android APK 构建/签名/验证，并上传 APK artifact。
+2. 推送 `v*` tag：Release workflow **不再重新编译**，只下载该 tag 提交在 `main` 上已成功的 CI artifact，校验版本名、SHA-256 和签名指纹后上传到 Release。同提交没有成功 CI 或 CI 仍在跑时，它会等待并最终拒绝发布，而不是自己重建一个可能不同的包。
 3. GitHub Actions 的 signer 从仓库固定 keystore 读取签名身份；所有 release 的证书 SHA-256 必须相同。
 
 公开仓库为满足固定签名的要求，会包含 `signing/release.keystore` 和公开口令。任何人都可生成该证书签名的包，因此它用于稳定更新身份和可重复构建，**不证明 APK 来自可信发布者**。首次安装前仍应检查 Release 的 Actions 来源、证书指纹和 SHA-256。
@@ -15,6 +15,8 @@
 ## UI
 
 Android 外壳使用普通 Kotlin Activity，底部提供“采集 / 设置”两栏：采集栏显示目标、阶段、日志和明细入口；设置栏集中放采集模式、选项、输出路径、后台运行、电源限制、兼容性边界和帮助信息。应用包名为 `com.aurorix.ebpfdexdumper`。
+
+设置中的 `full`、`lifecycle`、`maps-only` 三种模式会保存选择，并原样传给 runner；每次运行的 `run_finished` 事件与 `run.log` 都会记下所用模式。返回采集结果时还会报告已附加的 ART 探针数量；maps-only 为 0。
 
 ## 当前兼容范围
 

@@ -20,13 +20,13 @@
     <string name="root_hint">脱壳需要读目标应用的内存，这一步必须由 root 完成。点检查授权会弹出系统的超级用户请求，选允许即可。拒绝的话，采集不会启动，也不会留下半成品。</string>
 
     <string name="mode_title">采集方式</string>
-    <string name="mode_hint">三种方式抓到的内容不一样，越往下越安静，也越容易漏。</string>
+    <string name="mode_hint">三种方式覆盖的路径不同；根据目标场景、设备兼容性和可用权限选择。</string>
     <string name="mode_full">完整采集</string>
-    <string name="mode_full_desc">对应 CLI 的 --probe-mode full。同时挂 ART 解释器 Execute／ExecuteNterpImpl、DexFile 构造与 RegisterDexFile、以及 libc 的 mmap／mprotect／memcpy 探针。抓到的代码最全，也最容易被检测到。</string>
+    <string name="mode_full_desc">对应 CLI 的 --probe-mode full。包含 ART 解释器、DexFile 生命周期、RegisterNatives（可定位时）以及 libc 的 mmap／mmap64／mprotect／memcpy／memmove 探针。覆盖路径较多，会增加目标进程和系统负载；实际结果受系统版本、内核和权限影响，不保证完整。</string>
     <string name="mode_lifecycle">只看类加载</string>
-    <string name="mode_lifecycle_desc">对应 CLI 的 --probe-mode lifecycle。只挂 DexFile 构造、RegisterDexFile 和 VerifyClass，不挂解释器与 libc。比完整模式安静一些，但漏掉的会多一些。</string>
+    <string name="mode_lifecycle_desc">对应 CLI 的 --probe-mode lifecycle。挂载 DexFile 构造、RegisterDexFile、VerifyClass，以及可定位时的 RegisterNatives；不挂解释器与 libc 探针。适合区分不同采集路径，但可能漏掉只在执行时出现的内容。</string>
     <string name="mode_maps">只翻内存，不挂钩子</string>
-    <string name="mode_maps_desc">对应 CLI 的 --probe-mode maps-only。不挂任何 uprobe，只按 /proc/&lt;pid&gt;/maps 扫描已解密的内存段。最不容易被发现，但拿到的通常是已经落到内存里的残片。</string>
+    <string name="mode_maps_desc">对应 CLI 的 --probe-mode maps-only。不挂 uprobe，按目标进程的可读内存映射查找候选 DEX；仍需要已有权限读取目标进程内存，结果受运行时映射和扫描时机限制，不代表完整采集。</string>
 
     <string name="options_title">记录与整理</string>
     <string name="opt_trace">记录执行过哪些方法</string>

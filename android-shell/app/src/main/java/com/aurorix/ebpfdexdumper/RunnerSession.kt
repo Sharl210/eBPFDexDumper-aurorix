@@ -26,6 +26,8 @@ data class RunnerEvent(
     val pid: Long?,
     val status: String?,
     val launchReady: Boolean?,
+    val probeMode: String?,
+    val attachedArt: Long?,
 )
 
 /** Events and exit are ordered on one reader; diagnostic pumps may call concurrently. */
@@ -298,6 +300,12 @@ object RunnerEventParser {
                 pid = if (json.has("runner_pid")) json.optLong("runner_pid") else if (json.has("pid")) json.optLong("pid") else null,
                 status = json.optString("status").takeIf { it.isNotEmpty() },
                 launchReady = if (json.has("launch_ready")) json.optBoolean("launch_ready") else null,
+                probeMode = json.optString("probe_mode").takeIf { it.isNotEmpty() && it != "null" },
+                attachedArt = if (json.has("attached_art") && !json.isNull("attached_art")) {
+                    json.optLong("attached_art")
+                } else {
+                    null
+                },
             )
         }.getOrNull()
     }
