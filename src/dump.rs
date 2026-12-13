@@ -667,8 +667,8 @@ pub struct DumpConfig {
     pub probe_mode: ProbeMode,
     pub libc: Option<PathBuf>,
     pub control_file: Option<PathBuf>,
-    /// Host's absolute CLOCK_BOOTTIME deadline, not a quietness threshold.
-    pub deadline_elapsed_ms: Option<u64>,
+    /// For the Android host, automatic normal stop requires observed process exit.
+    pub stop_on_exit_only: bool,
     /// Quiet observation window; zero uses consecutive stable complete scan rounds.
     pub idle_seconds: u64,
 }
@@ -3108,46 +3108,79 @@ mod imp {
             .is_some_and(|text| matches!(text.trim(), "stop" | "request_stop"))
     }
 
-    // Android elapsedRealtime includes deep sleep. Never compare this deadline
-    // with device wall time or with Instant (which can exclude suspend).
-    fn elapsed_ms() -> Result<u64> {
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: now is writable and remains alive throughout the call.
-        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("read elapsed clock");
-        }
-        Ok(now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000)
-    }
-
-    fn stop_request(
-        requested: bool,
-        deadline: Option<u64>,
-        now: impl FnOnce() -> Result<u64>,
-    ) -> Result<Option<&'static str>> {
-        if requested {
-            return Ok(Some("requested"));
-        }
-        if let Some(limit) = deadline {
-            if now()? >= limit {
-                return Ok(Some("time_limit"));
-            }
-        }
-        Ok(None)
-    }
-
-    fn result_status(files: u64, incomplete: bool, reason: &str) -> &'static str {
+    fn result_status(files: u64, incomplete: bool) -> &'static str {
         if incomplete {
             "partial"
         } else if files == 0 {
             "no_data"
-        } else if reason == "time_limit" {
-            "time_limit"
         } else {
             "completed"
         }
+    }
+
+    /// Remembers which concrete processes (PID *and* start time) were observed,
+    /// so the run can end on their real exit instead of on elapsed time or on a
+    /// quiet counter. A PID reused by a new process is not the old target.
+    #[derive(Default)]
+    struct ObservedProcesses {
+        identities: std::collections::HashSet<ProcessIdentity>,
+        seen: bool,
+    }
+
+    impl ObservedProcesses {
+        fn observe(&mut self, current: impl IntoIterator<Item = ProcessIdentity>) {
+            for identity in current {
+                self.seen = true;
+                self.identities.insert(identity);
+            }
+        }
+
+        /// A single discovery miss is not proof of exit: only a lookup that
+        /// reports "no such process" removes an observed identity. A still
+        /// present identity, or one that cannot be inspected, keeps it alive.
+        fn all_exited(&mut self, lookup: impl Fn(u32) -> ProcessIdentityState) -> bool {
+            self.identities
+                .retain(|identity| match lookup(identity.pid) {
+                    ProcessIdentityState::Present(start_time) => start_time == identity.start_time,
+                    ProcessIdentityState::Gone => false,
+                    ProcessIdentityState::Unknown => true,
+                });
+            self.seen && self.identities.is_empty()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum ProcessIdentityState {
+        Present(u64),
+        Gone,
+        Unknown,
+    }
+
+    /// Distinguishes "that exact process still runs" from "it is gone" and from
+    /// "cannot tell". A zombie has already finished its work, so it counts as
+    /// gone even while its /proc entry waits for the parent to reap it.
+    fn live_process_state(pid: u32) -> ProcessIdentityState {
+        let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return ProcessIdentityState::Gone
+            }
+            Err(_) => return ProcessIdentityState::Unknown,
+        };
+        let Some(rest) = stat.rsplit_once(") ").map(|(_, rest)| rest) else {
+            return ProcessIdentityState::Unknown;
+        };
+        let fields: Vec<_> = rest.split_whitespace().collect();
+        let Some(state) = fields.first() else {
+            return ProcessIdentityState::Unknown;
+        };
+        let Some(start_time) = fields.get(19).and_then(|field| field.parse().ok()) else {
+            return ProcessIdentityState::Unknown;
+        };
+        if matches!(*state, "Z" | "X" | "x") {
+            return ProcessIdentityState::Gone;
+        }
+        ProcessIdentityState::Present(start_time)
     }
 
     const REQUIRED_CHECKS: u64 = 2;
@@ -3315,17 +3348,9 @@ mod imp {
                 "message":"ready for normal target launch; no probes attached yet"
             }),
         );
-        let cancellation = || {
-            stop_request(
-                !keep_running() || control_requested(&config),
-                config.deadline_elapsed_ms,
-                elapsed_ms,
-            )
-        };
         let mut stop_reason = "requested";
         let initial = loop {
-            if let Some(reason) = cancellation()? {
-                stop_reason = reason;
+            if control_requested(&config) || !keep_running() {
                 break Vec::new();
             }
             let targets = target_processes(&config)?;
@@ -3343,6 +3368,10 @@ mod imp {
         let mut identities = Vec::new();
         let mut last_change = std::time::Instant::now();
         let mut absent_since = None;
+        let mut observed = ObservedProcesses::default();
+        if config.stop_on_exit_only {
+            observed.observe(initial.iter().cloned());
+        }
         let mut last_count = 0;
         let mut last_activity = 0;
         let mut last_round = 0;
@@ -3350,18 +3379,7 @@ mod imp {
         let mut checks = StabilityChecks::default();
         let mut last_status = None;
         let mut capture_error: Option<anyhow::Error> = None;
-        while !initial.is_empty() && keep_running() {
-            match cancellation() {
-                Ok(Some(reason)) => {
-                    stop_reason = reason;
-                    break;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    capture_error = Some(error);
-                    break;
-                }
-            }
+        while !initial.is_empty() && keep_running() && !control_requested(&config) {
             let current = match target_processes(&config) {
                 Ok(current) => current,
                 Err(error) => {
@@ -3493,7 +3511,13 @@ mod imp {
                 last_change = std::time::Instant::now();
             }
             let absent_now = identities.is_empty();
-            if absent_now {
+            if config.stop_on_exit_only {
+                observed.observe(identities.iter().cloned());
+                if observed.all_exited(live_process_state) && config.auto_stop {
+                    stop_reason = "target_exited";
+                    break;
+                }
+            } else if absent_now {
                 let absent = absent_since.get_or_insert_with(std::time::Instant::now);
                 if config.auto_stop && absent.elapsed() >= Duration::from_secs(2) {
                     stop_reason = "target_exited";
@@ -3519,7 +3543,7 @@ mod imp {
                 || (last_change.elapsed() >= Duration::from_secs(config.idle_seconds)
                     && state.seconds_since_output() >= config.idle_seconds);
             let ready = checks.ready() && !scanning && idle;
-            if config.auto_stop && adaptive {
+            if config.stop_on_exit_only || (config.auto_stop && adaptive) {
                 let reason = if absent_now {
                     "absent"
                 } else if unavailable {
@@ -3534,25 +3558,30 @@ mod imp {
                     "changed"
                 } else if scanning {
                     "checking"
-                } else if ready {
+                } else if ready && !config.stop_on_exit_only {
                     "ready"
                 } else {
                     "waiting"
                 };
-                let status = (checks.passed, reason, last_round, pending_count);
+                let status = (
+                    reason,
+                    last_round,
+                    pending_count,
+                    (!config.stop_on_exit_only).then_some(checks.passed),
+                );
                 if last_status != Some(status) {
                     last_status = Some(status);
                     super::emit_jsonl_event(
                         "progress",
                         serde_json::json!({
-                            "stage":"stability", "checks_passed":checks.passed,
-                            "checks_required":REQUIRED_CHECKS, "reason":reason,
+                            "stage":"stability", "checks_passed":status.3,
+                            "checks_required":(!config.stop_on_exit_only).then_some(REQUIRED_CHECKS), "reason":reason,
                             "rounds":last_round, "pending":pending_count, "files":count
                         }),
                     );
                 }
             }
-            if config.auto_stop && ready {
+            if !config.stop_on_exit_only && config.auto_stop && ready {
                 stop_reason = "observation_quiet";
                 break;
             }
@@ -3653,7 +3682,7 @@ mod imp {
         }
         let files = state.produced_count();
         let incomplete = state.incomplete.load(std::sync::atomic::Ordering::Acquire);
-        let status = result_status(files, incomplete, stop_reason);
+        let status = result_status(files, incomplete);
         let outcome = RunOutcome {
             status,
             stop_reason,
@@ -4702,21 +4731,61 @@ mod imp {
         use super::*;
 
         #[test]
-        fn deadline_is_absolute_independent_of_activity_and_not_a_success() {
-            let stop_at = |now| stop_request(false, Some(120_500), || Ok(now)).unwrap();
-            assert_eq!(stop_at(120_499), None);
-            assert_eq!(stop_at(120_500), Some("time_limit"));
-            assert_eq!(stop_at(600_000), Some("time_limit"));
-            assert_eq!(stop_request(false, None, || unreachable!()).unwrap(), None);
-            assert_eq!(
-                stop_request(true, Some(1), || unreachable!()).unwrap(),
-                Some("requested")
-            );
-            assert_eq!(result_status(3, false, "time_limit"), "time_limit");
-            assert_eq!(result_status(0, false, "time_limit"), "no_data");
-            assert_eq!(result_status(3, true, "time_limit"), "partial");
-            assert_eq!(result_status(3, true, "requested"), "partial");
-            assert_eq!(result_status(3, false, "requested"), "completed");
+        fn only_a_real_exit_ends_a_quiet_session() {
+            let target = |pid: u32, start_time: u64| ProcessIdentity {
+                pid,
+                uid: 10_210,
+                start_time,
+                parent: 1,
+                name: "com.example.app".into(),
+            };
+            let mut observed = ObservedProcesses::default();
+            // Nothing observed yet: a discovery miss is never an exit.
+            assert!(!observed.all_exited(|_| ProcessIdentityState::Gone));
+            observed.observe([target(12, 900)]);
+            // The process still runs, so hundreds of quiet polls change nothing.
+            for _ in 0..600 {
+                assert!(!observed.all_exited(|_| ProcessIdentityState::Present(900)));
+            }
+            // Unreadable /proc entries are unknown, not evidence of exit.
+            assert!(!observed.all_exited(|_| ProcessIdentityState::Unknown));
+            // A reused PID belongs to a different process.
+            assert!(!observed.all_exited(|_| ProcessIdentityState::Present(1_500)));
+            // Only the reported disappearance of that very process ends the run,
+            // and a confirmed exit stays confirmed.
+            assert!(observed.all_exited(|_| ProcessIdentityState::Gone));
+            assert!(observed.all_exited(|_| ProcessIdentityState::Gone));
+        }
+
+        #[test]
+        fn observed_processes_stack_up_and_drop_independently() {
+            let target = |pid: u32, start_time: u64| ProcessIdentity {
+                pid,
+                uid: 10_210,
+                start_time,
+                parent: 1,
+                name: "com.example.app:worker".into(),
+            };
+            let mut observed = ObservedProcesses::default();
+            observed.observe([target(12, 900)]);
+            // A second, later child joins while the first is still alive.
+            observed.observe([target(12, 900), target(34, 1_200)]);
+            assert!(!observed.all_exited(|pid| {
+                if pid == 34 {
+                    ProcessIdentityState::Present(1_200)
+                } else {
+                    ProcessIdentityState::Gone
+                }
+            }));
+            assert!(observed.all_exited(|_| ProcessIdentityState::Gone));
+        }
+
+        #[test]
+        fn output_result_does_not_depend_on_how_the_session_stopped() {
+            assert_eq!(result_status(0, false), "no_data");
+            assert_eq!(result_status(0, true), "partial");
+            assert_eq!(result_status(3, true), "partial");
+            assert_eq!(result_status(3, false), "completed");
         }
 
         #[test]

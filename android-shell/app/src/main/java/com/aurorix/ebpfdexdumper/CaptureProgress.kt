@@ -1,7 +1,5 @@
 package com.aurorix.ebpfdexdumper
 
-const val SESSION_LIMIT_SECONDS = 120L
-
 /** Only the post-deduplication work list has a known file denominator. */
 data class RepairWork private constructor(
     val total: Long, val written: Long, val failed: Long, val skipped: Long,
@@ -25,9 +23,8 @@ data class RepairWork private constructor(
 
 fun stopLabel(reason: String?): String? = when (reason) {
     "requested" -> "收到停止请求"
-    "target_exited" -> "目标已退出"
-    "observation_quiet" -> "稳定检查通过"
-    "time_limit" -> "已到 ${SESSION_LIMIT_SECONDS} 秒上限，未确认稳定"
+    "target_exited" -> "已确认观察到的目标进程退出"
+    "observation_quiet" -> "后台按旧版观察条件停止，未确认采集覆盖"
     "error" -> "运行出错"
     else -> null
 }
@@ -74,7 +71,6 @@ class CaptureProgressTracker(val startedAt: Long, autoFix: Boolean) {
         add("done")     // Report attempted; result still provisional.
         add("exit")     // Confirmed only by the process supervisor.
     }
-    val deadlineElapsedMs = startedAt + SESSION_LIMIT_SECONDS * 1_000L
     private var collecting = CaptureProgress(false, 0, 0, "starting", startedAt)
     private var finalizing: CaptureProgress? = null
     val current: CaptureProgress get() = finalizing ?: collecting
@@ -124,7 +120,7 @@ class CaptureProgressTracker(val startedAt: Long, autoFix: Boolean) {
     }
 
     fun confirmedExit(): CaptureProgress? = finalizing?.takeIf {
-        it.stage == "run_finished" && it.completed == it.total - 1 && it.reason != "time_limit" &&
+        it.stage == "run_finished" && it.completed == it.total - 1 &&
             it.reason != "error" && it.repair?.let { work -> work.failed == 0L && work.processed == work.total } != false
     }?.copy(completed = checkpoints.size, stage = "exit")
 }

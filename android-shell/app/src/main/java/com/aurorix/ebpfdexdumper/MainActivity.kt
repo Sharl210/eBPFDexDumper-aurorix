@@ -218,7 +218,7 @@ class MainActivity : AppCompatActivity() {
             "maps-only" -> getString(R.string.mode_maps)
             else -> getString(R.string.mode_full)
         }
-        modeSummary.text = getString(R.string.mode_summary_value, label, SESSION_LIMIT_SECONDS)
+        modeSummary.text = getString(R.string.mode_summary_value, label)
     }
 
     private fun showTab(tab: Int) {

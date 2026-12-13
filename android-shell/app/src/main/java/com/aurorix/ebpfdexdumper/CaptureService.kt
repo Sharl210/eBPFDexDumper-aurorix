@@ -84,15 +84,12 @@ class CaptureService : Service() {
         launchError = null
         launchPending = true
         returnRequested = false
-        val now = SystemClock.elapsedRealtime()
-        val startedAt = intent.getLongExtra(EXTRA_STARTED_AT, now).takeIf { it in 0L..now } ?: now
-        tracker = CaptureProgressTracker(startedAt, config.autoFix)
-        val deadline = tracker.deadlineElapsedMs
+        tracker = CaptureProgressTracker(SystemClock.elapsedRealtime(), config.autoFix)
         createChannel()
         val initial = CaptureState(running = true, request = config, status = getString(R.string.status_starting),
             capturePageVisible = CaptureStateStore.state.capturePageVisible, progress = tracker.current)
         startForeground(NOTIFICATION_ID, buildNotification(initial.description))
-        CaptureStateStore.begin(initial, "开始 ${config.packageName} · ${config.probeMode} · 自动修复=${config.autoFix} · 等待和采集上限 ${SESSION_LIMIT_SECONDS} 秒")
+        CaptureStateStore.begin(initial, "开始 ${config.packageName} · ${config.probeMode} · 自动修复=${config.autoFix}")
         startSilentAudio()
         OverlayBallService.start(this)
         thread(name = "runner-start") {
@@ -103,7 +100,7 @@ class CaptureService : Service() {
                 val runner = RunnerSession(applicationContext, binary, events)
                 // Publish the handle only after start has cleared the control file.
                 runner.start(config.packageName, config.uid, config.outputDir, config.probeMode,
-                    config.trace, config.autoFix, config.nativeElf, deadline, listener = object : RunnerListener {
+                    config.trace, config.autoFix, config.nativeElf, listener = object : RunnerListener {
                         override fun onEvent(event: RunnerEvent) { main.post { if (generation == token) applyEvent(event) } }
                         override fun onDiagnostic(line: String) { main.post { if (generation == token) addLog(line) } }
                         override fun onExit(code: Int) { main.post { if (generation == token) finish(code) } }
@@ -180,8 +177,7 @@ class CaptureService : Service() {
             main.postDelayed(refresh, 200)
         }
         // armed is launch readiness, NOT proof that pid-scoped probes are attached.
-        if (launchPending && !stopRequested && now < tracker.deadlineElapsedMs &&
-            stage == "armed" && event.launchReady == true) {
+        if (launchPending && !stopRequested && stage == "armed" && event.launchReady == true) {
             launchPending = false
             launchTarget()
         }
@@ -263,7 +259,6 @@ class CaptureService : Service() {
             "completed" -> getString(R.string.status_done)
             "partial" -> getString(R.string.status_partial)
             "no_data" -> getString(R.string.status_no_data)
-            "time_limit" -> getString(R.string.status_limited)
             else -> launchError ?: getString(R.string.status_failed)
         }
         val finalProgress = if (result == "completed") confirmed else tracker.current
@@ -417,11 +412,9 @@ class CaptureService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val ACTION_STOP = "com.aurorix.ebpfdexdumper.STOP"
         private const val ACTION_START = "com.aurorix.ebpfdexdumper.START"
-        private const val EXTRA_STARTED_AT = "startedElapsedMs"
 
         fun start(context: Context, request: CaptureRequest) {
             val intent = Intent(context, CaptureService::class.java).setAction(ACTION_START)
-                .putExtra(EXTRA_STARTED_AT, SystemClock.elapsedRealtime())
                 .putExtra("package", request.packageName).putExtra("label", request.label)
                 .putExtra("uid", request.uid).putExtra("user", request.userId)
                 .putExtra("output", request.outputDir).putExtra("mode", request.probeMode)

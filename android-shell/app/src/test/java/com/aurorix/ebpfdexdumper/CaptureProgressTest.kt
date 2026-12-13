@@ -22,7 +22,6 @@ class CaptureProgressTest {
         assertEquals("完整检查 13 轮 · 待处理 0 项", tracker.current.label)
         tracker.event("stability", 119_000, "ready", rounds = 29, pending = 0)
         assertNull(tracker.current.percent)
-        assertEquals(120_100L, tracker.deadlineElapsedMs)
         assertFalse(tracker.current.stopping)
         assertNull(tracker.confirmedExit())
     }
@@ -39,7 +38,6 @@ class CaptureProgressTest {
         assertFalse(tracker.current.stopping)
         assertEquals(1L, tracker.current.startedAt)
         assertEquals("checking", tracker.current.reason)
-        assertEquals(120_001L, tracker.deadlineElapsedMs)
         tracker.requestStop(40)
         tracker.event("draining", 50, reason = "requested")
         tracker.stopFailed()
@@ -116,21 +114,40 @@ class CaptureProgressTest {
         assertFalse(state.description.contains("5/6"))
     }
 
-    @Test fun deadlineDoesNotReplaceRealFailuresOrConfirmAnExit() {
+    @Test fun longQuietObservationKeepsRunningUntilARealStopEvent() {
         val tracker = CaptureProgressTracker(0, false)
         tracker.event("armed", 50)
-        tracker.event("draining", 120_001, "time_limit")
-        listOf("flush", "report", "done", "run_finished").forEach { tracker.event(it, 130_000) }
+        tracker.event("attached", 200)
+        // Ten minutes of polls with a passed stability check: neither the elapsed
+        // time nor the quiet rounds are a stop event, so collection stays open.
+        (0 until 600).forEach { second ->
+            val now = 1_000L + second * 1_000L
+            tracker.event("capturing", now)
+            tracker.event("stability", now, "ready", rounds = second.toLong(), pending = 0)
+        }
+        assertFalse(tracker.current.stopping)
+        assertEquals(0, tracker.current.completed)
+        assertNull(tracker.current.percent)
         assertNull(tracker.confirmedExit())
-        val state = CaptureState(progress = tracker.current, runnerPid = 42, completion = "time_limit")
-        assertTrue(state.description.contains("未确认稳定"))
-        assertEquals("time_limit", state.resultAtExit(0, false, null))
+        assertEquals("完整检查 599 轮 · 待处理 0 项", tracker.current.label)
+        val state = CaptureState(progress = tracker.current, runnerPid = 42)
+        assertEquals("failed", state.resultAtExit(0, false, tracker.confirmedExit()))
         assertEquals("failed", state.resultAtExit(1, false, null))
         assertEquals("failed", state.resultAtExit(0, true, null))
-        assertEquals("no_data", state.copy(completion = "no_data").resultAtExit(0, false, null))
         assertEquals("partial", state.copy(completion = "partial").resultAtExit(0, false, null))
-        assertEquals("time_limit", state.copy(completion = "completed", completionSuccess = true)
+        assertEquals("no_data", state.copy(completion = "no_data").resultAtExit(0, false, null))
+        assertEquals("failed", state.copy(completion = "completed", completionSuccess = true)
             .resultAtExit(0, false, null))
+    }
+
+    @Test fun onlyObservedStopReasonsAreNamed() {
+        assertNull(stopLabel(null))
+        assertNull(stopLabel("time_limit"))
+        assertNull(stopLabel("ready"))
+        assertEquals("收到停止请求", stopLabel("requested"))
+        assertEquals("运行出错", stopLabel("error"))
+        assertTrue(stopLabel("target_exited")!!.contains("退出"))
+        assertTrue(stopLabel("observation_quiet")!!.contains("未确认"))
     }
 
     @Test fun normalExitRequiresBothOrderedWorkAndExplicitSuccess() {

@@ -84,7 +84,6 @@ class RunnerSession(
         trace: Boolean,
         autoFix: Boolean,
         nativeElf: Boolean,
-        deadlineElapsedMs: Long,
         listener: RunnerListener,
     ) {
         val command = buildList {
@@ -105,10 +104,10 @@ class RunnerSession(
             // output corrupt the frame stream.
             add("--events-file"); add(eventFile.absolutePath)
             add("--control-file"); add(controlFile.absolutePath)
-            add("--deadline-elapsed-ms"); add(deadlineElapsedMs.toString())
             add("--exact-output")
-            // End by itself once the target exits; the UI mirrors that reason.
+            // For the Android app, an observed exit can stop the run; quietness cannot.
             add("--auto-stop")
+            add("--stop-on-exit-only")
             // Wait for the target process to exist before attaching: probes are
             // pid-scoped now, so they cannot help a process that is not there yet.
             add("--wait-for-target")

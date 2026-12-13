@@ -479,7 +479,6 @@ class OverlayBallService : Service() {
             alpha = if (state.stopping) 0.7f else 1f
         }
         elapsed?.apply {
-            format = if (run.stopping) getString(R.string.elapsed_format) else "%s / ${SESSION_LIMIT_SECONDS}s"
             if (base != run.startedAt) base = run.startedAt
             if (state.running) start() else stop()
         }

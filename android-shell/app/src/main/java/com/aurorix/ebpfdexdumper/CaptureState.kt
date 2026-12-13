@@ -63,6 +63,7 @@ data class CaptureState(
         add(description)
         if (request == null) return@buildList
         add("原始累计写入 $files 个 · ${outputs.size}")
+        if (!running && stopReason != null) add("本次采集的覆盖范围未知")
         val current = progress
         if (current != null && current.repair != null) {
             val work = current.repair
@@ -72,14 +73,12 @@ data class CaptureState(
         outputs.issues.takeIf { it.isNotEmpty() }?.let { add(it) }
     }.joinToString("\n")
 
-    /** A clean process exit cannot override missing checkpoints, failures or a time limit. */
+    /** A clean process exit cannot override missing checkpoints or reported failures. */
     fun resultAtExit(code: Int, launchFailed: Boolean, confirmed: CaptureProgress?): String = when {
         launchFailed || code != 0 || runnerPid == null || runnerPid <= 0 -> "failed"
         completion == "partial" -> "partial"
         completion == "no_data" -> "no_data"
-        completion == "time_limit" -> "time_limit"
         completion != "completed" || completionSuccess != true -> "failed"
-        stopReason == "time_limit" -> "time_limit"
         confirmed?.stage != "exit" -> "failed"
         else -> "completed"
     }

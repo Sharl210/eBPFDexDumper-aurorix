@@ -85,9 +85,9 @@ struct DumpArgs {
     #[arg(long, value_name = "PATH")]
     control_file: Option<PathBuf>,
 
-    /// Absolute Android elapsedRealtime deadline for the host, including startup.
+    /// The Android host stops on an explicit request, target exit, or error, never quietness.
     #[arg(long, hide = true)]
-    deadline_elapsed_ms: Option<u64>,
+    stop_on_exit_only: bool,
 
     /// Finish after an adaptive quiet/stable scan decision. Zero uses the
     /// adaptive two-round stability rule; `--no-auto-stop` disables it.
@@ -646,7 +646,7 @@ fn dispatch(cli: Cli) -> Result<Option<dump::RunOutcome>> {
                 auto_stop: args.auto_stop && !args.no_auto_stop,
                 wait_for_target: args.wait_for_target,
                 control_file: args.control_file,
-                deadline_elapsed_ms: args.deadline_elapsed_ms,
+                stop_on_exit_only: args.stop_on_exit_only,
                 idle_seconds: args.idle_seconds,
                 probe_mode: args.probe_mode.into(),
                 libc: args.libc,
