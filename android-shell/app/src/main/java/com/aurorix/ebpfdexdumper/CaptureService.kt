@@ -139,8 +139,9 @@ class CaptureService : Service() {
             files = event.files ?: if (event.event == "artifact") old.files + 1 else old.files,
             completion = if (event.event == "run_finished") event.status ?: "failed" else old.completion,
             completionSuccess = if (event.event == "run_finished") event.success else old.completionSuccess))
-        val eventText = if (event.event == "run_finished" && event.probeMode != null) {
-            "模式 ${event.probeMode}" + (event.attachedArt?.let { " · ART 探针 $it" } ?: "")
+        val eventText = if (event.event == "run_finished") {
+            runFinishedSummary(event.probeMode, event.attachedArt)
+                ?: event.message ?: event.stage ?: event.path ?: ""
         } else {
             event.message ?: event.stage ?: event.path ?: ""
         }

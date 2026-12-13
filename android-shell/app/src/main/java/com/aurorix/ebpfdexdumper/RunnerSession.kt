@@ -311,6 +311,16 @@ object RunnerEventParser {
     }
 }
 
+/**
+ * Terminal summary shown for a run. Kept free of Android and org.json types so
+ * it can be unit tested on the JVM without extra dependencies.
+ */
+fun runFinishedSummary(probeMode: String?, attachedArt: Long?): String? {
+    if (probeMode == null) return null
+    val probes = attachedArt?.let { " · ART 探针 $it" } ?: ""
+    return "模式 $probeMode$probes"
+}
+
 /** User-facing label for a protocol event name. */
 fun eventLabel(event: String): String = when (event) {
     "run_started" -> "开始"
