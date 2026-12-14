@@ -429,7 +429,14 @@ mod tests {
         // The distinguishing case: class tables show a custom Application
         // exists, no unpacked-lifecycle execution was seen. Claiming the
         // default here would be wrong; the honest verdict is insufficient.
-        let report = render_report(&[clue(1, "com.example.SomeApp")], &[], "com.example", 4, None, false);
+        let report = render_report(
+            &[clue(1, "com.example.SomeApp")],
+            &[],
+            "com.example",
+            4,
+            None,
+            false,
+        );
         assert!(report.contains("运行数据不足以唯一确定"));
         assert!(!report.contains("android.app.Application**"));
     }
