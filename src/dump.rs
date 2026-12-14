@@ -3106,8 +3106,12 @@ mod imp {
             let Ok(hierarchy) = self.hierarchy.lock() else {
                 return;
             };
-            let is_factory =
-                hierarchy.inherits(&descriptor, "Landroid/app/AppComponentFactory;") == Some(true);
+            let is_factory = hierarchy.inherits_with_closure(
+                &descriptor,
+                "Landroid/app/AppComponentFactory;",
+                &source,
+                Some(&index),
+            ) == Some(true);
             if is_factory {
                 let name = crate::application::descriptor_to_class(&descriptor);
                 let mut list = self.factories.write().unwrap();

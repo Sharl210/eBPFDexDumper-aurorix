@@ -156,7 +156,47 @@ impl Hierarchy {
     /// verdict is reachable. A node without that shape keeps the honest
     /// "unknown": guessing there would invent a verdict.
     pub fn inherits(&self, descriptor: &str, target: &str) -> Option<bool> {
-        let target_leaf = target.rsplit('/').next().unwrap_or(target);
+        self.inherits_with_closure(descriptor, target, &NullSource, None)
+    }
+
+    /// Whether `descriptor` reaches `target` through the merged chain, closing
+    /// the chain at the framework edge with two independent signals.
+    ///
+    /// Framework classes never appear in an app DEX — they are precompiled into
+    /// the boot image — so a chain that ends on a missing parent is the normal
+    /// case. The missing parent is treated as the framework root when either:
+    /// the last resolved node ends with the target's leaf name
+    /// (`AGApplication` → `Application`), which works when the packer kept the
+    /// conventional name; or the node declares the method set only the target
+    /// hierarchy carries (`instantiateApplication` and friends for
+    /// AppComponentFactory). Method names survive obfuscation because the
+    /// framework looks them up by name, so the structural signal holds even for
+    /// fully renamed classes — which is what the name-shape signal alone gets
+    /// wrong: `AGComponentFactory` does not end with `AppComponentFactory`, and
+    /// the factory went unreported in a real run for exactly that reason.
+    pub fn inherits_with_closure(
+        &self,
+        descriptor: &str,
+        target: &str,
+        source: &dyn ByteSource,
+        index: Option<&DexIndex>,
+    ) -> Option<bool> {
+        let target_leaf = target
+            .rsplit('/')
+            .next()
+            .unwrap_or(target)
+            .trim_end_matches(';');
+        let characteristic: &[&str] = if target.contains("AppComponentFactory") {
+            &[
+                "instantiateApplication",
+                "instantiateActivity",
+                "instantiateService",
+                "instantiateReceiver",
+                "instantiateProvider",
+            ]
+        } else {
+            &[]
+        };
         let mut current = descriptor.to_owned();
         let mut seen = std::collections::BTreeSet::new();
         while seen.insert(current.clone()) {
@@ -170,18 +210,26 @@ impl Hierarchy {
                 if current == "Ljava/lang/Object;" {
                     return Some(false);
                 }
-                // The missing parent is a framework class if this node carries
-                // the target's name shape; anything else stays unknown.
                 let leaf = current
                     .trim_end_matches(';')
                     .rsplit('/')
                     .next()
                     .unwrap_or("");
-                return if leaf.ends_with(target_leaf.trim_end_matches(';')) {
-                    Some(true)
-                } else {
-                    None
-                };
+                if leaf.ends_with(target_leaf) {
+                    return Some(true);
+                }
+                if let Some(idx) = index {
+                    if !characteristic.is_empty() {
+                        let declared = idx.declared_method_names(source, &current);
+                        if characteristic
+                            .iter()
+                            .all(|m| declared.iter().any(|d| d == m))
+                        {
+                            return Some(true);
+                        }
+                    }
+                }
+                return None;
             };
             current = parent.clone();
         }
@@ -224,6 +272,17 @@ fn read_descriptor(source: &dyn ByteSource, tables: &Tables, type_idx: u32) -> O
     let data_off = le32(&id, 0)?;
     let bytes = source.read(u64::from(data_off), STRING_WINDOW)?;
     decode_mutf8(&bytes)
+}
+
+/// A byte source with no bytes: every read fails.
+///
+/// Lets the plain `inherits` share the closure logic without carrying a DEX.
+struct NullSource;
+
+impl ByteSource for NullSource {
+    fn read(&self, _offset: u64, _len: u32) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// A DEX with its tables located, able to answer class-name questions with a few
@@ -473,6 +532,31 @@ impl DexIndex {
         } else {
             None
         }
+    }
+
+    /// The names of the methods a class declares in its method table.
+    ///
+    /// Used by the structural chain-closure check: a framework-called entry
+    /// point keeps its name under obfuscation, so the presence of the whole
+    /// characteristic set identifies the framework hierarchy without any class
+    /// name. One pass over the method table per call; callers do this once per
+    /// unresolved chain end, not per event.
+    pub fn declared_method_names(&self, source: &dyn ByteSource, descriptor: &str) -> Vec<String> {
+        let Some(row) = self.class_rows.get(descriptor).copied() else {
+            return Vec::new();
+        };
+        let Some(type_idx) = self.class_index_of_row_public(source, row) else {
+            return Vec::new();
+        };
+        self.method_indexes_of_class(source, type_idx)
+            .into_iter()
+            .filter_map(|mi| self.method_name(source, mi))
+            .collect()
+    }
+
+    /// Public wrapper over the row-to-type-index read.
+    fn class_index_of_row_public(&self, source: &dyn ByteSource, row: u32) -> Option<u32> {
+        self.class_index_of_row(source, row)
     }
 
     /// Every method index whose declaring class is the given one.
