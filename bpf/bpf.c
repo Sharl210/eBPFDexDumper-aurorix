@@ -968,6 +968,42 @@ int uprobe_libart_nterpOpInvoke(struct pt_regs *ctx)
     return handle_art_method(conf, pid, art_method_ptr);
 }
 
+// JIT compile entry. x0 is the ArtMethod being compiled.
+//
+// Methods the runtime compiles are invisible to the interpreter probes; this is
+// the same identification through the other execution path. The UID filter
+// applies as everywhere; one event per ArtMethod.
+SEC("uprobe/libart_jitCompile")
+int uprobe_libart_jitCompile(struct pt_regs *ctx)
+{
+    u32 pid = current_tgid();
+    struct config_t *conf = get_config();
+    if (!trace_allowed(conf, pid, bpf_get_current_uid_gid())) {
+        return 0;
+    }
+    u64 art_method_ptr = (u64)PT_REGS_PARM1(ctx);
+    if (art_method_ptr == 0 || is_compressed_ref(art_method_ptr)) {
+        return 0;
+    }
+    if (bpf_map_lookup_elem(&jit_seen_map, &art_method_ptr) != NULL) {
+        return 0;
+    }
+    u32 one = 1;
+    if (bpf_map_update_elem(&jit_seen_map, &art_method_ptr, &one, BPF_ANY) != 0) {
+        return 0;
+    }
+    struct jit_method_event_data_t *event =
+        bpf_ringbuf_reserve(&jit_events, sizeof(*event), 0);
+    if (!event) {
+        return 0;
+    }
+    event->art_method_ptr = art_method_ptr;
+    event->pid = pid;
+    event->reserved = 0;
+    bpf_ringbuf_submit(event, 0);
+    return 0;
+}
+
 // DexFile::DexFile constructor. On AArch64 C++ ABI, x1 is base.
 SEC("uprobe/libart_dexFileCtor")
 int uprobe_libart_dexFileCtor(struct pt_regs *ctx)

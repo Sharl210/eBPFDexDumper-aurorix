@@ -122,6 +122,18 @@ struct receiver_event_data_t {
     u32 pid;
 };
 
+// One event per method entering the JIT compiler.
+//
+// Methods that run hot are compiled before execution; the interpreter probes
+// never see them. The JIT entry point carries the ArtMethod, which is all the
+// identification needs: the same DEX-index walk applies, so a JIT-only caller
+// reports exactly like an interpreted one.
+struct jit_method_event_data_t {
+    u64 art_method_ptr;
+    u32 pid;
+    u32 reserved;
+};
+
 // Event for notifying read failures - go should use readRemoteMem
 struct dex_read_failure_t {
     u64 begin;       // failed dex begin address
@@ -262,6 +274,21 @@ struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 1 << 16);
 } framework_holder_events SEC(".maps");
+
+// Ring for JIT entry events.
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 1 << 18);
+} jit_events SEC(".maps");
+
+// One-shot suppression per ArtMethod: a method is compiled once, and the
+// identity answer does not change between compilations.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, u64);
+    __type(value, u32);
+} jit_seen_map SEC(".maps");
 
 // (dex_begin, method_index) pairs user space wants live receivers for.
 //

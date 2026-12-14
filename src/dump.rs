@@ -3226,6 +3226,17 @@ mod imp {
         /// at the end of the run for every class that inherits Application or
         /// AppComponentFactory. This cannot say which instance the framework
         /// kept; it says which candidates the running process carried.
+        /// Whether the captured DEXes define no Application subclass.
+        ///
+        /// A package without a custom Application has no such class anywhere in
+        /// its own tables; the framework then uses the default
+        /// `android.app.Application`, and the report must say that instead of
+        /// claiming insufficient data.
+        fn no_custom_application(&self) -> bool {
+            let hierarchy = self.hierarchy.lock().unwrap();
+            !hierarchy.defines_target("Landroid/app/Application;")
+        }
+
         fn scan_captured_dexes_for_application(&self, package: Option<&str>) {
             let paths: Vec<std::path::PathBuf> =
                 self.dex_cache.read().unwrap().values().cloned().collect();
@@ -4709,6 +4720,7 @@ mod imp {
             state.factories_snapshot(),
             state.registered_dex_count(),
             declared,
+            state.no_custom_application(),
         ) {
             state
                 .incomplete
@@ -5935,6 +5947,7 @@ mod imp {
         factories: Vec<crate::application::LiveComponentFactory>,
         dexes_seen: u64,
         declared: Option<crate::application::Declared>,
+        no_custom_application: bool,
     ) -> Result<()> {
         let report = crate::application::render_report(
             &live,
@@ -5942,6 +5955,7 @@ mod imp {
             package.unwrap_or("(unknown)"),
             dexes_seen,
             declared.as_ref(),
+            no_custom_application,
         );
         let path = dir.join("real_application.txt");
         std::fs::write(&path, report).with_context(|| format!("write {}", path.display()))?;

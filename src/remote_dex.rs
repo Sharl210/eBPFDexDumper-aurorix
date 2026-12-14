@@ -236,6 +236,17 @@ impl Hierarchy {
         None
     }
 
+    /// Whether any captured class reaches the target hierarchy.
+    ///
+    /// Used to tell "no custom Application exists" (the framework default is in
+    /// force) from "one exists but was not observed": the two look identical in
+    /// the execution record and must not share a verdict.
+    pub fn defines_target(&self, target: &str) -> bool {
+        self.parents
+            .keys()
+            .any(|d| self.inherits(d, target) == Some(true))
+    }
+
     /// The merged chain from `descriptor` upward, nearest first.
     pub fn chain(&self, descriptor: &str) -> Vec<String> {
         let mut chain = Vec::new();

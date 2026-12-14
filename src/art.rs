@@ -433,6 +433,10 @@ fn is_target_art_symbol(name: &str) -> bool {
             && name.contains("11VerifyClass"))
         || is_art_dex_file_constructor_symbol(name)
         || is_art_register_dex_file_symbol(name)
+        // JIT compile entry: methods the runtime compiles never pass through
+        // the interpreter probes, so this is the identification path for hot
+        // code. Both the mangled form and the short form match across versions.
+        || (name.contains("3art") && name.contains("3jit") && name.contains("14CompileMethod"))
 }
 
 fn is_art_register_dex_file_symbol(name: &str) -> bool {

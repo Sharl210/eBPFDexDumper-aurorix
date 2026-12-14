@@ -93,6 +93,7 @@ pub fn render_report(
     package: &str,
     dexes_seen: u64,
     declared: Option<&Declared>,
+    no_custom_application: bool,
 ) -> String {
     let mut out = String::new();
     out.push_str("# Application 观测\n");
@@ -138,9 +139,22 @@ pub fn render_report(
             ));
         }
         None => {
-            out.push_str(
-                "\n应用的 Application：运行数据不足以唯一确定。\n                 观测到的执行里没有「来自解密映射且执行过生命周期方法」的类。\n                 可能是解密 DEX 未被本次采集捕获，或其生命周期方法执行早于探针挂载。\n",
-            );
+            // Two very different reasons share this branch; the captured class
+            // tables separate them. A package that defines no Application
+            // subclass anywhere has no custom entry by construction — the
+            // framework's default android.app.Application is the answer, and
+            // "insufficient data" would be wrong. A package that does define
+            // one but showed no unpacked-lifecycle execution gets the honest
+            // insufficient-data verdict.
+            if no_custom_application {
+                out.push_str(
+                    "\n应用的 Application：**android.app.Application**（系统默认）\n                     目标自带 DEX 的类表中没有任何继承 Application 的类——\n                     这个包本身没有自定义 Application，框架使用系统默认实现。\n",
+                );
+            } else {
+                out.push_str(
+                    "\n应用的 Application：运行数据不足以唯一确定。\n                     观测到的执行里没有「来自解密映射且执行过生命周期方法」的类。\n                     可能是解密 DEX 未被本次采集捕获，或其生命周期方法执行早于探针挂载。\n",
+                );
+            }
         }
     }
     // The factory verdict needs provenance per factory, which the capture does
@@ -322,6 +336,7 @@ mod tests {
             "com.example",
             1,
             None,
+            false,
         );
         assert!(report.contains("运行数据不足以唯一确定"));
         assert!(!report.contains("**com.example.RanOnly**"));
@@ -335,6 +350,7 @@ mod tests {
             "com.example",
             1,
             None,
+            false,
         );
         // The section that used to read "未确认" now states what the evidence is:
         // a class that ran, not the framework-held object.
@@ -351,6 +367,7 @@ mod tests {
             "com.example",
             2,
             None,
+            false,
         );
         let first_pos = report.find("com.example.First").unwrap();
         let second_pos = report.find("com.example.Second").unwrap();
@@ -371,6 +388,7 @@ mod tests {
             "com.example",
             1,
             None,
+            false,
         );
         assert!(report.contains("工厂 com.example.UnusedFactory"));
         assert!(!report.contains("这个类接管了组件的创建过程"));
@@ -384,13 +402,36 @@ mod tests {
         let mut real = clue(1, "com.also.obfuscated.RealApp");
         real.provenance = Provenance::Unpacked;
         let ran = clue(2, "com.obfuscated.ShellApp");
-        let report = render_report(&[ran, real], &[], "com.example", 2, None);
+        let report = render_report(&[ran, real], &[], "com.example", 2, None, false);
         assert!(report.contains("**com.also.obfuscated.RealApp**"));
         assert!(report.contains("（解密证据）"));
         assert!(!report.contains("（执行证据）"));
         // The shell's class appears only as execution evidence, never claimed.
         let verdict_pos = report.find("应用的 Application").unwrap();
         assert!(verdict_pos < report.find("## 运行期证据").unwrap());
+    }
+
+    #[test]
+    fn a_package_without_any_application_subclass_gets_the_default() {
+        // yiyuan.boost-style packages define no Application subclass anywhere.
+        // The captured class tables prove the absence by construction; the
+        // verdict must be the framework default, not "insufficient data" —
+        // that verdict is for packages that DO define an entry but whose
+        // execution escaped observation, and the two must not be confused.
+        let report = render_report(&[], &[], "com.example.boost", 4, None, true);
+        assert!(report.contains("**android.app.Application**（系统默认）"));
+        assert!(report.contains("没有自定义 Application"));
+        assert!(!report.contains("运行数据不足以唯一确定"));
+    }
+
+    #[test]
+    fn a_package_that_defines_one_but_was_not_observed_stays_insufficient() {
+        // The distinguishing case: class tables show a custom Application
+        // exists, no unpacked-lifecycle execution was seen. Claiming the
+        // default here would be wrong; the honest verdict is insufficient.
+        let report = render_report(&[clue(1, "com.example.SomeApp")], &[], "com.example", 4, None, false);
+        assert!(report.contains("运行数据不足以唯一确定"));
+        assert!(!report.contains("android.app.Application**"));
     }
 
     #[test]
@@ -404,7 +445,7 @@ mod tests {
         };
         let mut ran = clue(1, "com.obfuscated.ShellApp");
         ran.belongs_to_shell = false;
-        let report = render_report(&[ran], &[], "com.example", 1, Some(&declared));
+        let report = render_report(&[ran], &[], "com.example", 1, Some(&declared), false);
         assert!(
             !report.contains("壳的替身"),
             "no evidence, no label\n{report}"
