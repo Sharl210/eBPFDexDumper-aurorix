@@ -728,6 +728,12 @@ static __always_inline void maybe_submit_receiver_event(
     if (bpf_map_lookup_elem(&receiver_watch_map, &key) == NULL) {
         return;
     }
+    // Already reported once for this (dex, method): the receiver's runtime
+    // class does not change between executions of the same method.
+    u32 one = 1;
+    if (bpf_map_update_elem(&receiver_seen_map, &key, &one, BPF_ANY) != 0) {
+        return;
+    }
 
     u64 receiver = 0;
     if (bpf_probe_read_user(

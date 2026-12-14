@@ -205,6 +205,21 @@ struct {
     __uint(max_entries, 1 << 18);
 } receiver_events SEC(".maps");
 
+// One-shot suppression for receiver events, keyed like the watch list.
+//
+// A watched method executes many times — `getApplicationContext` is called
+// constantly — and the runtime class of its receiver does not change between
+// calls. Reporting every execution would flood the ring and evict the event
+// that matters (the application's own class executing after the unpack
+// finishes) with copies of the shell's. One event per (dex, method) pair is one
+// bit of evidence per method, which is all the report can use.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 8192);
+    __type(key, u64);
+    __type(value, u32);
+} receiver_seen_map SEC(".maps");
+
 // (dex_begin, method_index) pairs user space wants live receivers for.
 //
 // User space fills this from the captured class tables and from the manifest:
