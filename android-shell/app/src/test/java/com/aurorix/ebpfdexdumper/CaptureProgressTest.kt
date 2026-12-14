@@ -343,6 +343,30 @@ class CaptureProgressTest {
         assertEquals("写入代码记录 · 已完成 120 个", tracker.current.label)
     }
 
+    // "just make the buffer bigger" is the wrong answer when the ring that filled
+    // is a diagnostic one. The warning has to say which source ran out.
+    @Test fun aFullRingSaysWhichSourceRanOut() {
+        val event = RunnerEvent(runId = null, event = "warning", message = null, stage = null,
+            path = null, kind = "producer_loss", bytes = null, sha256 = null, validation = null,
+            success = null, files = null, pid = null, status = null, launchReady = null,
+            probeMode = null, attachedArt = null, reason = null, rounds = null, pending = null,
+            discovered = null, saved = null, rejected = null, repair = null,
+            records = null, count = 5_009_011,
+            lossBySource = mapOf("total" to 5_009_011L, "method_ring" to 5_000_000L,
+                "layout_debug_ring" to 9_011L))
+        val text = event.warningText()
+        assertTrue(text.contains("5009011"))
+        assertTrue(text.contains("方法事件"))
+        assertTrue(text.contains("布局诊断"))
+    }
+
+    @Test fun everyLossSlotHasAReadableName() {
+        for (slot in listOf("dex_header_ring", "method_ring", "dex_chunk_ring",
+            "read_failure_ring", "layout_debug_ring", "native_buffer_ring", "map_update")) {
+            assertFalse("unmapped slot: $slot", lossSlotLabel(slot) == slot)
+        }
+    }
+
     @Test fun impossiblePerFileCountsAreRejected() {
         assertNull(FileWork.checked("flush_work", 10, 11, 0))
         assertNull(FileWork.checked("flush_work", -1, 0, 0))

@@ -42,16 +42,39 @@ data class RunnerEvent(
     val count: Long?,
     /** Per-file work after the scan stopped: code records, partial files. */
     val fileWork: FileWork? = null,
+    /** Which ring or map the delivery failures came from, when reported. */
+    val lossBySource: Map<String, Long> = emptyMap(),
 )
 
 fun RunnerEvent.warningText(): String = when (kind) {
     "method_records_without_dex_body" ->
         "${records ?: "未知数量的"} 条方法记录对应的 DEX 没读到，未写入代码文件"
-    "producer_loss" ->
-        "缓冲已满，${count ?: "未知数量的"} 条运行时事件没能记下来（不影响已保存的文件）"
+    "producer_loss" -> {
+        // Name the ring that ran out. "just increase the buffer" is wrong when a
+        // diagnostic ring is the one that filled; the fix depends on which one.
+        val where = lossBySource.entries
+            .filter { it.key != "total" }
+            .sortedByDescending { it.value }
+            .take(2)
+            .joinToString("、") { lossSlotLabel(it.key) }
+        val detail = if (where.isEmpty()) "" else "（主要是 $where）"
+        "缓冲已满，${count ?: "未知数量的"} 条运行时事件没能记下来$detail（不影响已保存的文件）"
+    }
     "dex-partial" -> "只读到一部分，已保留：${path ?: message ?: kind}"
     else -> listOfNotNull(kind, message, reason, path).filter { it.isNotBlank() }
         .distinct().joinToString(" · ").ifBlank { "未提供详细原因" }
+}
+
+/** Names of the producer loss slots, matching `enum loss_slot` in bpf.c. */
+fun lossSlotLabel(slot: String): String = when (slot) {
+    "dex_header_ring" -> "DEX 头事件"
+    "method_ring" -> "方法事件"
+    "dex_chunk_ring" -> "DEX 分块"
+    "read_failure_ring" -> "读取失败通知"
+    "layout_debug_ring" -> "布局诊断（仅调试）"
+    "native_buffer_ring" -> "native 缓冲候选"
+    "map_update" -> "内核跟踪表写入"
+    else -> slot
 }
 
 /** Events and exit are ordered on one reader; diagnostic pumps may call concurrently. */
@@ -339,6 +362,10 @@ object RunnerEventParser {
                 repair = if (json.optString("stage") == "repair_work") RepairWork.checked(
                     number("total"), number("written"), number("failed"), number("skipped"),
                 ) else null,
+                lossBySource = json.optJSONObject("by_source")?.let { src ->
+                    src.keys().asSequence().associateWith { key -> src.optLong(key, 0L) }
+                        .filterValues { it > 0 }
+                } ?: emptyMap(),
                 fileWork = FileWork.checked(
                     json.optString("stage").takeIf { it == "flush_work" || it == "partial_work" },
                     number("total"), number("done"), number("missing"),

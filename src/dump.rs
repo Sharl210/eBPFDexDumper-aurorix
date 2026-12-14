@@ -7,6 +7,19 @@ static JSONL_RUN_ID: OnceLock<String> = OnceLock::new();
 static EVENT_SINK: OnceLock<Mutex<Option<Box<dyn EventSink>>>> = OnceLock::new();
 static RUN_LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
 static ATOMIC_WRITE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Names of the `capture_losses` slots, index for index with `enum loss_slot`
+/// in `bpf.c`. Slot 0 is the total and is reported separately.
+const LOSS_SLOT_NAMES: [&str; 8] = [
+    "total",
+    "dex_header_ring",
+    "method_ring",
+    "dex_chunk_ring",
+    "read_failure_ring",
+    "layout_debug_ring",
+    "native_buffer_ring",
+    "map_update",
+];
 #[cfg(any(target_os = "android", target_os = "linux"))]
 static REMOTE_PAGE_SIZE: OnceLock<usize> = OnceLock::new();
 
@@ -1472,6 +1485,20 @@ mod imp {
             let Some(hdr) = MethodEvent::parse(data) else {
                 return;
             };
+            // A DEX already proven not to be the target's code will never produce
+            // a code file, so its method events are pure overhead: they occupy the
+            // method ring, force a /proc read to resolve the identity, and then
+            // surface at flush time as "records whose DEX never arrived". A real
+            // run reported 13950 such records. Dropping them here is the earliest
+            // point the answer is already known.
+            if self
+                .rejected_dex
+                .read()
+                .unwrap()
+                .contains_key(&(hdr.pid, hdr.begin))
+            {
+                return;
+            }
             let inline = data
                 .get(
                     METHOD_EVENT_HEADER_SIZE..METHOD_EVENT_HEADER_SIZE + hdr.codeitem_size as usize,
@@ -3331,18 +3358,33 @@ mod imp {
         fn detach(&mut self, state: &DumpState) {
             if let Some(ebpf) = self.ebpf.take() {
                 self.links.clear();
-                let loss = ebpf
+                // Slot 0 is the total; each further slot names its own ring or
+                // map. A single total could not say whether the diagnostics or
+                // the method stream was short, and those need opposite fixes.
+                let counts: Vec<u64> = ebpf
                     .map("capture_losses")
                     .and_then(|map| aya::maps::Array::<_, u64>::try_from(map).ok())
-                    .and_then(|map| map.get(&0, 0).ok())
-                    .unwrap_or(0);
+                    .map(|map| {
+                        (0..super::LOSS_SLOT_NAMES.len())
+                            .map(|index| map.get(&(index as u32), 0).unwrap_or(0))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let loss = counts.first().copied().unwrap_or(0);
                 if loss > 0 {
                     state
                         .incomplete
                         .store(true, std::sync::atomic::Ordering::Release);
+                    let mut detail = serde_json::Map::new();
+                    for (index, name) in super::LOSS_SLOT_NAMES.iter().enumerate() {
+                        let count = counts.get(index).copied().unwrap_or(0);
+                        if index > 0 && count > 0 {
+                            detail.insert((*name).into(), serde_json::json!(count));
+                        }
+                    }
                     super::emit_jsonl_event(
                         "warning",
-                        serde_json::json!({"kind":"producer_loss","count":loss}),
+                        serde_json::json!({"kind":"producer_loss","count":loss,"by_source":detail}),
                     );
                 }
                 drop(ebpf);
@@ -6008,6 +6050,36 @@ mod imp {
             bytes[24..32].copy_from_slice(&identity.to_le_bytes());
             bytes.extend_from_slice(payload);
             bytes
+        }
+
+        #[test]
+        fn methods_of_a_rejected_dex_are_dropped_on_arrival() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
+            state.save_dex(
+                Some(101),
+                0x1000,
+                DEX_HEADER_SIZE,
+                MemoryRead::complete(test_dex(1)),
+            );
+            state.handle_method_event(&method_event(101, 1));
+            assert_eq!(state.method_records.read().unwrap().len(), 1);
+
+            // This address is another app's code: it can never produce a code
+            // file. Its methods used to be collected anyway, then reported at
+            // flush time as records whose DEX never arrived.
+            state.reject_dex(
+                101,
+                0x1000,
+                DEX_HEADER_SIZE,
+                "declares no class of the target",
+            );
+            state.method_records.write().unwrap().clear();
+            state.handle_method_event(&method_event(101, 1));
+            assert!(
+                state.method_records.read().unwrap().is_empty(),
+                "a rejected DEX must not accumulate method records"
+            );
         }
 
         #[test]

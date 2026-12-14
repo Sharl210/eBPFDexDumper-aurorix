@@ -53,9 +53,27 @@ static const struct art_layout_t default_art_layout = {
     .code_item_insns_offset = DEFAULT_CODE_ITEM_INSNS_OFFSET,
 };
 
-static __always_inline void note_capture_loss(void) {
+// One slot per source, so a five-million count can be attributed instead of
+// guessed at. A single total could not tell a full diagnostic ring from a full
+// method ring, and those two need opposite fixes.
+enum loss_slot {
+    LOSS_TOTAL = 0,
+    LOSS_EVENTS,        // dex-header ring
+    LOSS_METHOD,        // method-execution ring
+    LOSS_DEX_CHUNK,     // chunk ring; a full one also triggers the fallback reader
+    LOSS_READ_FAILURE,  // read_failure ring
+    LOSS_LAYOUT_DEBUG,  // adaption diagnostics ring
+    LOSS_NATIVE_BUFFER, // native candidate buffer ring
+    LOSS_MAP_UPDATE,    // a hash map update failed
+    LOSS_SLOTS_COUNT,
+};
+
+static __always_inline void note_capture_loss(enum loss_slot slot) {
     u32 zero = 0;
-    u64 *count = bpf_map_lookup_elem(&capture_losses, &zero);
+    u64 *total = bpf_map_lookup_elem(&capture_losses, &zero);
+    if (total) __sync_fetch_and_add(total, 1);
+    u32 index = (u32)slot;
+    u64 *count = bpf_map_lookup_elem(&capture_losses, &index);
     if (count) __sync_fetch_and_add(count, 1);
 }
 
@@ -121,7 +139,7 @@ static __always_inline void submit_layout_debug_event(
     struct layout_debug_event_t *evt = (struct layout_debug_event_t *)bpf_ringbuf_reserve(
         &layout_debug_events, sizeof(struct layout_debug_event_t), 0);
     if (!evt) {
-        note_capture_loss();
+        note_capture_loss(LOSS_LAYOUT_DEBUG);
         return;
     }
     evt->art_method_ptr = art_method_ptr;
@@ -215,7 +233,7 @@ static __always_inline void submit_native_buffer_event(
     struct native_buffer_event_t *evt = (struct native_buffer_event_t *)bpf_ringbuf_reserve(
         &native_buffer_events, sizeof(struct native_buffer_event_t), 0);
     if (!evt) {
-        note_capture_loss();
+        note_capture_loss(LOSS_NATIVE_BUFFER);
         return;
     }
     evt->addr = addr;
@@ -275,9 +293,9 @@ static __always_inline void submit_dex_from_begin(u32 pid, u64 begin, u32 size)
         dex_evt->size = size;
         dex_evt->identity = key.identity;
         bpf_ringbuf_submit(dex_evt, BPF_RB_FORCE_WAKEUP);
-    } else { note_capture_loss(); }
+    } else { note_capture_loss(LOSS_EVENTS); }
     submit_dex_chunks_partial(begin, pid, size);
-    if (bpf_map_update_elem(&dexFileCache_map, &key, &exist, BPF_ANY) != 0) note_capture_loss();
+    if (bpf_map_update_elem(&dexFileCache_map, &key, &exist, BPF_ANY) != 0) note_capture_loss(LOSS_MAP_UPDATE);
 }
 
 static __always_inline int read_dex_from_art_method(
@@ -529,7 +547,7 @@ void submit_method_event_with_bytecode(u64 begin, u32 pid, u32 size, u64 art_met
         if (bpf_ringbuf_output(&method_events, buf->buf, total_size, BPF_RB_FORCE_WAKEUP) == 0) {
             if (!method_evt->capture_flags)
                 bpf_map_update_elem(&methodCodeCache_map, &cache_key, &fingerprint, BPF_ANY);
-        } else { note_capture_loss(); }
+        } else { note_capture_loss(LOSS_METHOD); }
     } else {
         // Submit without bytecode using fixed-size structure
         struct method_event_data_t *method_evt = (struct method_event_data_t *)bpf_ringbuf_reserve(&method_events, sizeof(struct method_event_data_t), 0);
@@ -560,7 +578,7 @@ void submit_method_event_with_bytecode(u64 begin, u32 pid, u32 size, u64 art_met
                 method_evt->capture_flags = insns ? 1 : 0;
             }
             bpf_ringbuf_submit(method_evt, BPF_RB_FORCE_WAKEUP);
-        } else { note_capture_loss(); }
+        } else { note_capture_loss(LOSS_METHOD); }
     }
 }
 
@@ -603,7 +621,7 @@ static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 si
         // Reserve fixed-size space in ringbuf (use constant size for verifier)
         struct dex_chunk_event_t *evt = (struct dex_chunk_event_t *)bpf_ringbuf_reserve(&dex_chunks, RINGBUF_SIZE, 0);
         if (!evt) {
-            note_capture_loss();
+            note_capture_loss(LOSS_DEX_CHUNK);
             // Failed to reserve, stop processing
             // Notify user space about read failure so it can use a fallback reader.
             struct dex_read_failure_t *failure_evt = (struct dex_read_failure_t *)bpf_ringbuf_reserve(&read_failures, sizeof(struct dex_read_failure_t), 0);
@@ -614,7 +632,7 @@ static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 si
                 failure_evt->failed_offset = next_off;
                 failure_evt->identity = key.identity;
                 bpf_ringbuf_submit(failure_evt, BPF_RB_FORCE_WAKEUP);
-            } else { note_capture_loss(); }
+            } else { note_capture_loss(LOSS_READ_FAILURE); }
             break;
         }
 
@@ -644,7 +662,7 @@ static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 si
                 failure_evt->failed_offset = next_off;
                 failure_evt->identity = key.identity;
                 bpf_ringbuf_submit(failure_evt, BPF_RB_FORCE_WAKEUP);
-            } else { note_capture_loss(); }
+            } else { note_capture_loss(LOSS_READ_FAILURE); }
             break;
         }
 
@@ -655,7 +673,7 @@ static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 si
     }
 
     // store progress
-    if (bpf_map_update_elem(&dexProgress_map, &key, &next_off, BPF_ANY) != 0) note_capture_loss();
+    if (bpf_map_update_elem(&dexProgress_map, &key, &next_off, BPF_ANY) != 0) note_capture_loss(LOSS_MAP_UPDATE);
 }
 
 static __always_inline int handle_art_method(struct config_t *conf, u32 pid, u64 art_method_ptr)
@@ -825,7 +843,7 @@ int uprobe_libc_memcpy(struct pt_regs *ctx)
     u32 depth = old_depth ? *old_depth + 1 : 1;
     struct native_call_key_t key = { .thread = pid_tgid, .depth = depth, .source = NATIVE_SOURCE_MEMCPY };
     if (bpf_map_update_elem(&native_copy_depth, &depth_key, &depth, BPF_ANY)
-        || bpf_map_update_elem(&native_copy_args_map, &key, &args, BPF_ANY)) note_capture_loss();
+        || bpf_map_update_elem(&native_copy_args_map, &key, &args, BPF_ANY)) note_capture_loss(LOSS_MAP_UPDATE);
     return 0;
 }
 
@@ -844,7 +862,7 @@ int uretprobe_libc_memcpy(struct pt_regs *ctx)
     if (!depth_ptr || !*depth_ptr) return 0;
     u32 depth = *depth_ptr;
     struct native_call_key_t key = { .thread = pid_tgid, .depth = depth, .source = NATIVE_SOURCE_MEMCPY };
-    if (depth > 1) { depth--; if (bpf_map_update_elem(&native_copy_depth, &depth_key, &depth, BPF_ANY) != 0) note_capture_loss(); }
+    if (depth > 1) { depth--; if (bpf_map_update_elem(&native_copy_depth, &depth_key, &depth, BPF_ANY) != 0) note_capture_loss(LOSS_MAP_UPDATE); }
     else bpf_map_delete_elem(&native_copy_depth, &depth_key);
     struct native_copy_args_t *args = bpf_map_lookup_elem(&native_copy_args_map, &key);
     if (!args) {
@@ -879,7 +897,7 @@ int uprobe_libc_memmove(struct pt_regs *ctx)
     u32 depth = old_depth ? *old_depth + 1 : 1;
     struct native_call_key_t key = { .thread = pid_tgid, .depth = depth, .source = NATIVE_SOURCE_MEMMOVE };
     if (bpf_map_update_elem(&native_copy_depth, &depth_key, &depth, BPF_ANY)
-        || bpf_map_update_elem(&native_copy_args_map, &key, &args, BPF_ANY)) note_capture_loss();
+        || bpf_map_update_elem(&native_copy_args_map, &key, &args, BPF_ANY)) note_capture_loss(LOSS_MAP_UPDATE);
     return 0;
 }
 
@@ -898,7 +916,7 @@ int uretprobe_libc_memmove(struct pt_regs *ctx)
     if (!depth_ptr || !*depth_ptr) return 0;
     u32 depth = *depth_ptr;
     struct native_call_key_t key = { .thread = pid_tgid, .depth = depth, .source = NATIVE_SOURCE_MEMMOVE };
-    if (depth > 1) { depth--; if (bpf_map_update_elem(&native_copy_depth, &depth_key, &depth, BPF_ANY) != 0) note_capture_loss(); }
+    if (depth > 1) { depth--; if (bpf_map_update_elem(&native_copy_depth, &depth_key, &depth, BPF_ANY) != 0) note_capture_loss(LOSS_MAP_UPDATE); }
     else bpf_map_delete_elem(&native_copy_depth, &depth_key);
     struct native_copy_args_t *args = bpf_map_lookup_elem(&native_copy_args_map, &key);
     if (!args) {
@@ -930,7 +948,7 @@ int uprobe_libc_mmap(struct pt_regs *ctx)
     if (args.size == 0 || args.size > NATIVE_MAX_COPY_SIZE) {
         return 0;
     }
-    if (bpf_map_update_elem(&native_alloc_args_map, &pid_tgid, &args, BPF_ANY) != 0) note_capture_loss();
+    if (bpf_map_update_elem(&native_alloc_args_map, &pid_tgid, &args, BPF_ANY) != 0) note_capture_loss(LOSS_MAP_UPDATE);
     return 0;
 }
 

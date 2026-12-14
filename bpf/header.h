@@ -182,9 +182,12 @@ struct {
 } jni_events SEC(".maps");
 
 // Producer delivery failures remain observable even when the rings are full.
+// Slot 0 is the running total; slots 1.. are one per loss source, so a large
+// number can be attributed instead of guessed at. Keep the order in step with
+// `enum loss_slot` in bpf.c.
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 1);
+    __uint(max_entries, 8);
     __type(key, u32);
     __type(value, u64);
 } capture_losses SEC(".maps");
