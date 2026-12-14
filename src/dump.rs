@@ -3037,6 +3037,23 @@ mod imp {
             let Some(index) = crate::remote_dex::DexIndex::load(&source) else {
                 return;
             };
+            // Where this DEX came from decides what its classes can prove. A
+            // DEX backed by the installed APK ships with the package: its
+            // Application is whatever the manifest declared, shell included. A
+            // DEX with no file path — an anonymous mapping — exists only if
+            // running code built it in memory, which for a packed app is the
+            // unpacked payload. Its Application subclass executing a lifecycle
+            // method is the application's real entry: unique (one process, one
+            // attached instance), name-independent, and observed at runtime.
+            let backing_path = self
+                .maps_cache
+                .read()
+                .unwrap()
+                .get(&pid)
+                .and_then(|maps| maps.lookup(begin))
+                .unwrap_or("")
+                .to_owned();
+            let from_memory = backing_path.is_empty() || backing_path.starts_with('[');
             let Some(descriptor) = index.method_declaring_class(&source, method_idx) else {
                 return;
             };
@@ -3094,6 +3111,12 @@ mod imp {
                 // rather than adding a duplicate row.
                 if is_lifecycle && !existing.lifecycle.iter().any(|m| m == &method_name) {
                     existing.lifecycle.push(method_name.clone());
+                }
+                // A lifecycle execution inside a memory DEX promotes the row:
+                // the class is the unpacked application's own entry, and that
+                // mapping exists only because running code built it.
+                if from_memory && is_lifecycle {
+                    existing.held_by_framework = true;
                 }
                 return;
             }
