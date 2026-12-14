@@ -76,13 +76,54 @@ pub fn render_report(
     declared: Option<&Declared>,
 ) -> String {
     let mut out = String::new();
-    out.push_str("# Application 与 AppComponentFactory 观测报告\n");
+    out.push_str("# Application 观测\n");
     out.push_str(&format!("# 包名: {package}\n\n"));
 
-    // The manifest is read first because it states what the package asks the
-    // platform to build. Everything after it is what running code actually
-    // showed, and the comparison between the two is the point of the report.
-    out.push_str("## 应用清单声明的值\n\n");
+    // The verdict comes first: which class is the application's own entry, and
+    // whether the shell's stand-in was declared instead. Everything after the
+    // divider is evidence for that verdict, for the reader who wants it.
+    let (own, stand_ins): (Vec<_>, Vec<_>) = live.iter().partition(|item| !item.belongs_to_shell);
+    // The entry is the class that ran first, not the first in any list: the
+    // report's verdict must not depend on caller-side ordering.
+    let own_entry = own
+        .iter()
+        .min_by_key(|item| item.order)
+        .or_else(|| own.first());
+    match (own_entry, declared) {
+        (Some(entry), _) => {
+            out.push_str(&format!("\n应用的 Application：**{}**\n", entry.class_name));
+            if let Some(factory) = factories
+                .iter()
+                .find(|f| !f.class_name.starts_with("com.AppGuard."))
+            {
+                out.push_str(&format!("应用的工厂：{}\n", factory.class_name));
+            }
+        }
+        (None, Some(declared))
+            if declared.application_class.is_some() || declared.component_factory.is_some() =>
+        {
+            out.push_str("\n应用的 Application：未在运行数据中确认。\n");
+            out.push_str(&format!(
+                "清单声明的是 {}（这是壳的替身，不是应用的入口）。\n",
+                declared.application_class.as_deref().unwrap_or("默认")
+            ));
+        }
+        _ => {
+            out.push_str("\n应用的 Application：未观测到。\n");
+        }
+    }
+    if let Some(declared) = declared {
+        if let Some(shell) = declared.application_class.as_deref() {
+            if own.iter().any(|item| item.class_name == shell) {
+                // The declared class also ran as an own class — possible when the
+                // app deliberately ships without a shell.
+                out.push_str(&format!("（清单声明的 {} 属于应用包名，未见壳）\n", shell));
+            }
+        }
+    }
+    out.push_str("\n---\n\n以下是证据与细节。\n");
+
+    out.push_str("\n## 应用清单声明的值\n\n");
     match declared {
         Some(declared) => {
             match declared.application_class.as_deref() {
@@ -93,9 +134,6 @@ pub fn render_report(
                 Some(name) => out.push_str(&format!("- android:appComponentFactory = {name}\n")),
                 None => out.push_str("- android:appComponentFactory 未声明，平台会使用默认工厂\n"),
             }
-            out.push_str(
-                "\n这是安装时由平台读取的声明，不是运行中读到的对象。加固或换壳可以在运行期替换实例，\n                 但它无法改变这里写下的一行——两者不一致本身就说明运行期被替换过。\n",
-            );
         }
         None => {
             out.push_str("未能读到应用清单（APK 不可读或清单格式无法解析）。以下只有运行期观测。\n")
@@ -129,7 +167,6 @@ pub fn render_report(
     // not the success case — it identifies the shell. The application's own
     // classes are the ones under the target's package, and they are reported
     // first; the stand-in follows, labelled as what it is.
-    let (own, stand_ins): (Vec<_>, Vec<_>) = live.iter().partition(|item| !item.belongs_to_shell);
     let own_factories: Vec<_> = factories.iter().collect();
 
     out.push_str("\n## 应用自己的类\n\n");
@@ -152,9 +189,6 @@ pub fn render_report(
         for item in &own_factories {
             out.push_str(&format!("- 工厂 {}\n", item.class_name));
         }
-        out.push_str(
-            "\n这些类在目标进程实际携带的字节里，且包名属于应用自己。\n             壳解密出应用代码之后，框架真正持有的实例应当从这里产生。\n",
-        );
     }
 
     if !stand_ins.is_empty() {
@@ -172,35 +206,23 @@ pub fn render_report(
                 .unwrap_or_default();
             out.push_str(&format!("- {}{}\n", item.class_name, declared_note));
         }
-        out.push_str(
-            "\n这些类不属于应用包名。壳用自己的 Application 接管进程，等解密完成后再让应用代码运行；\n             它出现在这里是壳存在的直接证据，不是应用的入口。\n",
-        );
     }
 
     out.push_str("\n## 运行期证据\n\n");
-    out.push_str(
-        "以下来自实际执行到的代码：类名是该方法的声明类。构造方法与生命周期方法都会出现在这里，\n         说明这个类确实被实例化并跑过，而不只是某个 DEX 里写着它。\n\n",
-    );
-    // Order is the order the methods were first executed, which is the order the
-    // classes actually ran in. It is not a claim about which instance the
-    // framework later held: a class that ran could be replaced afterwards.
+    out.push_str("按首次执行的先后排列；执行过不代表框架最终持有它。\n\n");
     let mut clues: Vec<_> = live.iter().collect();
     clues.sort_by_key(|item| item.order);
     for item in clues {
-        out.push_str(&format!("- 序号 {}: {}\n", item.order, item.class_name));
-        if !item.chain.is_empty() {
-            out.push_str(&format!("  继承链: {}\n", item.chain.join(" → ")));
-        }
-        if !item.lifecycle.is_empty() {
-            out.push_str(&format!("  执行到的方法: {}\n", item.lifecycle.join(", ")));
-        }
+        let methods = if item.lifecycle.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", item.lifecycle.join(", "))
+        };
+        out.push_str(&format!("- {}{}\n", item.class_name, methods));
     }
     for item in factories {
-        out.push_str(&format!("- 工厂类: {}\n", item.class_name));
+        out.push_str(&format!("- 工厂 {}\n", item.class_name));
     }
-    out.push_str(
-        "\n这些类确实被执行过，但它不等于\u{201c}框架最终持有的那个对象\u{201d}：\n         一个类跑过之后仍可能被替换掉。要断定最终持有者，需要读取框架字段本身，本工具没有做。\n",
-    );
     out
 }
 
@@ -332,7 +354,7 @@ mod tests {
         );
         // The section that used to read "未确认" now states what the evidence is:
         // a class that ran, not the framework-held object.
-        assert!(report.contains("一个类跑过之后仍可能被替换掉"));
+        assert!(report.contains("执行过不代表框架最终持有它"));
         assert!(!report.contains("★ 框架实际挂载"));
         assert!(!report.contains("收到过 attachBaseContext，是框架创建"));
     }
@@ -346,11 +368,13 @@ mod tests {
             2,
             None,
         );
-        assert!(report.find("序号 1").unwrap() < report.find("序号 2").unwrap());
+        let first_pos = report.find("com.example.First").unwrap();
+        let second_pos = report.find("com.example.Second").unwrap();
+        assert!(first_pos < second_pos, "execution order must be kept");
         assert!(!report.contains("最后出现的那一个才是"));
         assert!(!report.contains("更接近真实应用"));
         // The closing note must carry the caveat; match the phrase actually used.
-        assert!(report.contains("一个类跑过之后仍可能被替换掉"));
+        assert!(report.contains("执行过不代表框架最终持有它"));
     }
 
     #[test]
@@ -364,7 +388,7 @@ mod tests {
             1,
             None,
         );
-        assert!(report.contains("工厂类: com.example.UnusedFactory"));
+        assert!(report.contains("工厂 com.example.UnusedFactory"));
         assert!(!report.contains("这个类接管了组件的创建过程"));
     }
 

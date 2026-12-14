@@ -2952,10 +2952,22 @@ mod imp {
         /// application's main class as the shell's — the exact mistake this
         /// report must not make.
         fn owns_package(&self, class_name: &str, descriptor: &str, package: &str) -> bool {
+            // Application code does not always live under the manifest package.
+            // dji.mimo's own base classes live in `dji.libs.common` and
+            // `dji.publics` — the first segment of the manifest package, not the
+            // whole package. Matching only the full names classified the
+            // application's own base classes as the shell's, which is exactly
+            // the mistake this report must not make. The shell's stand-in
+            // (`com.AppGuard.AppGuard.*`) shares no segment and stays foreign.
+            let first_segment = package.split('.').next().unwrap_or(package);
             class_name.starts_with(package)
                 || class_name.starts_with(&format!("com.{package}"))
+                || class_name.starts_with(&format!("{first_segment}."))
+                || class_name.starts_with(&format!("com.{first_segment}."))
                 || descriptor.starts_with(&format!("L{package}/"))
                 || descriptor.starts_with(&format!("Lcom/{package}/"))
+                || descriptor.starts_with(&format!("L{first_segment}/"))
+                || descriptor.starts_with(&format!("Lcom/{first_segment}/"))
         }
 
         fn record_live_application(
