@@ -25,6 +25,8 @@
     <string name="mode_full_desc">对应 CLI 的 --probe-mode full。包含 ART 解释器、DexFile 生命周期、RegisterNatives（可定位时）以及 libc 的 mmap／mmap64／mprotect／memcpy／memmove 探针。覆盖路径较多，会增加目标进程和系统负载；实际结果受系统版本、内核和权限影响，不保证完整。</string>
     <string name="mode_lifecycle">只看类加载</string>
     <string name="mode_lifecycle_desc">对应 CLI 的 --probe-mode lifecycle。挂载 DexFile 构造、RegisterDexFile、VerifyClass，以及可定位时的 RegisterNatives；不挂解释器与 libc 探针。适合区分不同采集路径，但可能漏掉只在执行时出现的内容。</string>
+    <string name="mode_minimal">最小观测（排查用）</string>
+    <string name="mode_minimal_desc">对应 CLI 的 --probe-mode minimal。只挂解释器与 DexFile 生命周期，不挂 JIT 入口、RegisterNatives 与 libc 探针。用于排查加固目标对哪类挂钩敏感：此模式下应用仍闪退说明触发点在最小集合内。</string>
     <string name="mode_maps">只翻内存，不挂钩子</string>
     <string name="mode_maps_desc">对应 CLI 的 --probe-mode maps-only。不挂 uprobe，按目标进程的可读内存映射查找候选 DEX；仍需要已有权限读取目标进程内存，结果受运行时映射和扫描时机限制，不代表完整采集。</string>
 

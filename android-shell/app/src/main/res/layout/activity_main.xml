@@ -335,6 +335,22 @@
                             android:textColor="@color/muted"
                             android:textSize="12sp" />
                         <RadioButton
+                            android:id="@+id/modeMinimal"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:paddingVertical="8dp"
+                            android:text="@string/mode_minimal"
+                            android:textColor="@color/ink"
+                            android:textSize="14sp" />
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="34dp"
+                            android:layout_marginBottom="6dp"
+                            android:text="@string/mode_minimal_desc"
+                            android:textColor="@color/muted"
+                            android:textSize="12sp" />
+                        <RadioButton
                             android:id="@+id/modeMaps"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"

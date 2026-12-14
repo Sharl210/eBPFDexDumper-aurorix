@@ -712,6 +712,11 @@ pub struct RunOutcome {
 pub enum ProbeMode {
     Full,
     Lifecycle,
+    /// The smallest observable set: interpreter and DEX lifecycle only. No JIT
+    /// entry, no RegisterNatives, no native probes. For isolating which probe
+    /// set a hardened target senses — a run in this mode either survives or
+    /// narrows the cause.
+    Minimal,
     MapsOnly,
 }
 
@@ -720,6 +725,7 @@ impl ProbeMode {
         match self {
             Self::Full => "full",
             Self::Lifecycle => "lifecycle",
+            Self::Minimal => "minimal",
             Self::MapsOnly => "maps-only",
         }
     }
@@ -729,14 +735,20 @@ impl ProbeMode {
     }
 
     pub fn attaches_interpreter(self) -> bool {
-        matches!(self, Self::Full)
+        matches!(self, Self::Full | Self::Minimal)
     }
 
     pub fn attaches_lifecycle(self) -> bool {
-        matches!(self, Self::Full | Self::Lifecycle)
+        matches!(self, Self::Full | Self::Lifecycle | Self::Minimal)
     }
 
     pub fn attaches_native_buffer(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    /// Whether the JIT compile-entry probe attaches. Kept out of Minimal so a
+    /// hardened target can be tested without the highest-frequency hook.
+    pub fn attaches_jit(self) -> bool {
         matches!(self, Self::Full)
     }
 
@@ -3669,7 +3681,10 @@ mod imp {
                     attached_art += 1;
                 }
 
-                if let Some(target) = targets.jit_compile {
+                if let Some(target) = targets
+                    .jit_compile
+                    .filter(|_| config.probe_mode.attaches_jit())
+                {
                     match attach_probe(
                         &mut ebpf,
                         pid,
@@ -3758,10 +3773,18 @@ mod imp {
                 // JNI RegisterNatives: recover names for dynamically-registered
                 // native methods. Best-effort — skipped when the offset can't be
                 // located (symbol, or string xref on stripped ART).
-                match art::find_register_natives_offset(
-                    &config.libart,
-                    config.register_natives_offset,
-                ) {
+                // Minimal mode skips this hook: RegisterNatives fires for every
+                // JNI method a shell registers, making it one of the highest-
+                // frequency attachments and a candidate for what hardened
+                // targets sense.
+                match if config.probe_mode.attaches_jit() {
+                    art::find_register_natives_offset(
+                        &config.libart,
+                        config.register_natives_offset,
+                    )
+                } else {
+                    None
+                } {
                     Some(addr) => match attach_probe(
                         &mut ebpf,
                         pid,

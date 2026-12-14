@@ -4,6 +4,7 @@ package com.aurorix.ebpfdexdumper
 enum class CaptureMode(val cliValue: String) {
     FULL("full"),
     LIFECYCLE("lifecycle"),
+    MINIMAL("minimal"),
     MAPS_ONLY("maps-only");
 
     companion object {
@@ -17,9 +18,11 @@ enum class CaptureMode(val cliValue: String) {
             fullId: Int,
             lifecycleId: Int,
             mapsOnlyId: Int,
+            minimalId: Int = -1,
         ): CaptureMode = when (checkedId) {
             lifecycleId -> LIFECYCLE
             mapsOnlyId -> MAPS_ONLY
+            minimalId -> MINIMAL
             fullId -> FULL
             else -> FULL
         }
@@ -30,9 +33,11 @@ enum class CaptureMode(val cliValue: String) {
         fullId: Int,
         lifecycleId: Int,
         mapsOnlyId: Int,
+        minimalId: Int = -1,
     ): Int = when (this) {
         FULL -> fullId
         LIFECYCLE -> lifecycleId
         MAPS_ONLY -> mapsOnlyId
+        MINIMAL -> minimalId
     }
 }

@@ -168,6 +168,9 @@ enum ProbeModeArg {
     Full,
     /// Attach only DexFile lifecycle probes; keeps maps scan but reduces uprobe footprint.
     Lifecycle,
+    /// Interpreter plus DEX lifecycle only: no JIT entry, no RegisterNatives,
+    /// no native probes. The isolation set for hardened targets.
+    Minimal,
     /// Do not attach uprobes; only scan target process maps.
     MapsOnly,
 }
@@ -177,6 +180,7 @@ impl ProbeModeArg {
         match self {
             Self::Full => "full",
             Self::Lifecycle => "lifecycle",
+            Self::Minimal => "minimal",
             Self::MapsOnly => "maps-only",
         }
     }
@@ -187,6 +191,7 @@ impl From<ProbeModeArg> for dump::ProbeMode {
         match value {
             ProbeModeArg::Full => Self::Full,
             ProbeModeArg::Lifecycle => Self::Lifecycle,
+            ProbeModeArg::Minimal => Self::Minimal,
             ProbeModeArg::MapsOnly => Self::MapsOnly,
         }
     }

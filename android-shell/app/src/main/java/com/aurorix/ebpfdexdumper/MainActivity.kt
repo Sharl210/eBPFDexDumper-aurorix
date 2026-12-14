@@ -119,6 +119,7 @@ class MainActivity : AppCompatActivity() {
             fullId = R.id.modeFull,
             lifecycleId = R.id.modeLifecycle,
             mapsOnlyId = R.id.modeMaps,
+            minimalId = R.id.modeMinimal,
         ))
         traceSwitch = findViewById(R.id.traceSwitch)
         fixSwitch = findViewById(R.id.fixSwitch)
@@ -309,6 +310,7 @@ class MainActivity : AppCompatActivity() {
         fullId = R.id.modeFull,
         lifecycleId = R.id.modeLifecycle,
         mapsOnlyId = R.id.modeMaps,
+        minimalId = R.id.modeMinimal,
     ).cliValue
 
     private fun startRun() {
