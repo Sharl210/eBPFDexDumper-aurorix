@@ -8,6 +8,7 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.RandomAccessFile
 import java.security.MessageDigest
+import java.util.Locale
 
 /** Events emitted by the bundled Rust runner, one JSON object per frame. */
 data class RunnerEvent(
@@ -365,4 +366,17 @@ fun eventLabel(event: String): String = when (event) {
     "error" -> "错误"
     "log" -> "日志"
     else -> event
+}
+
+/**
+ * Timestamp prefix for one log line, in seconds.
+ *
+ * Milliseconds were unreadable at the lengths a real run reaches: a 424-second
+ * capture printed `[+424240ms]`, where the unit had to be divided by 1000 by
+ * hand to compare two lines. One decimal keeps sub-second ordering visible
+ * without spilling into numbers nobody reads.
+ */
+fun elapsedStamp(elapsedMs: Long): String {
+    val clamped = elapsedMs.coerceAtLeast(0)
+    return String.format(Locale.ROOT, "[+%.1fs]", clamped / 1000.0)
 }

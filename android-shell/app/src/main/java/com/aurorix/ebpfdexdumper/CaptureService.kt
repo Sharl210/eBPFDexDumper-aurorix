@@ -179,7 +179,7 @@ class CaptureService : Service() {
             else -> event.message ?: event.stage ?: event.path ?: event.kind ?: event.status ?: event.event
         }
         val elapsed = now - tracker.startedAt
-        CaptureStateStore.appendLog("[+${elapsed}ms] ${eventLabel(event.event)}  $eventText".trim(), next)
+        CaptureStateStore.appendLog("${elapsedStamp(elapsed)} ${eventLabel(event.event)}  $eventText".trim(), next)
         if (old.description != next.description && !refreshPending) {
             refreshPending = true
             main.postDelayed(refresh, 200)
@@ -230,7 +230,7 @@ class CaptureService : Service() {
         val pending = state.copy(stopping = true, status = getString(R.string.wait_stop), progress = tracker.current)
         val elapsed = SystemClock.elapsedRealtime() - tracker.startedAt
         val message = if (fromPanel) "悬浮面板请求停止，返回采集页" else "请求停止"
-        CaptureStateStore.appendLog("[+${elapsed}ms] $message", pending)
+        CaptureStateStore.appendLog("${elapsedStamp(elapsed)} $message", pending)
         // Keep the overlay visible through the launch request. Only a resumed
         // capture page can hide it; startActivity may be silently declined.
         if (fromPanel) {
@@ -275,7 +275,7 @@ class CaptureService : Service() {
         val terminal = state.copy(running = false, stopping = false, completion = result, status = status,
             completionSuccess = result == "completed", progress = finalProgress)
         val elapsed = SystemClock.elapsedRealtime() - tracker.startedAt
-        CaptureStateStore.appendLog("[+${elapsed}ms] ${runnerExitLabel(code)} · ${terminal.details}", terminal)
+        CaptureStateStore.appendLog("${elapsedStamp(elapsed)} ${runnerExitLabel(code)} · ${terminal.details}", terminal)
         session = null
         main.removeCallbacks(refresh)
         refreshPending = false

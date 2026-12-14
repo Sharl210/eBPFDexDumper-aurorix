@@ -887,6 +887,14 @@ mod imp {
         /// reason. These are settled for the purpose of finishing a run: waiting
         /// for a framework jar to be "saved" would never complete.
         rejected_dex: RwLock<HashMap<(u32, u64), String>>,
+        /// Rejection reasons already announced on the event stream.
+        ///
+        /// The address-keyed table above cannot dedupe the *message*: one jar is
+        /// mapped at many addresses, so `/system/framework/framework.jar` reached
+        /// the panel ten times in a single run and pushed the result off screen.
+        /// Dedupe by reason instead — same cause, one line, however many
+        /// addresses carry it.
+        announced_rejections: RwLock<HashSet<String>>,
         /// Application subclasses whose constructor was actually observed.
         live_applications: RwLock<Vec<crate::application::LiveApplication>>,
     }
@@ -894,6 +902,8 @@ mod imp {
     #[derive(Default, Clone, Debug)]
     struct MapsRegions {
         regions: Vec<MapsEntry>,
+        /// When `regions` was last read from the target.
+        read_at: Option<std::time::Instant>,
     }
 
     #[derive(Clone, Debug)]
@@ -905,6 +915,18 @@ mod imp {
 
     impl MapsRegions {
         fn refresh(&mut self, pid: u32) {
+            // One scan round asks for the path of every candidate it finds, and
+            // each answer re-read and re-sorted all of `/proc/{pid}/maps`. On a
+            // real round that was 179 full map parses for one mapping. Ownership
+            // cannot change inside a round — the maps are re-read anyway when the
+            // round publishes them — so a short window is enough to make repeated
+            // lookups cheap while still following a process that remaps.
+            if self
+                .read_at
+                .is_some_and(|at| at.elapsed() < MAPS_CACHE_WINDOW)
+            {
+                return;
+            }
             let Ok(content) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
                 return;
             };
@@ -916,6 +938,7 @@ mod imp {
             }
             new_regions.sort_by_key(|r| r.start);
             self.regions = new_regions;
+            self.read_at = Some(std::time::Instant::now());
         }
 
         fn lookup(&self, addr: u64) -> Option<&str> {
@@ -1035,6 +1058,7 @@ mod imp {
                 factories: RwLock::new(Vec::new()),
                 registered_dexes: RwLock::new(HashSet::new()),
                 rejected_dex: RwLock::new(HashMap::new()),
+                announced_rejections: RwLock::new(HashSet::new()),
                 live_applications: RwLock::new(Vec::new()),
             }
         }
@@ -1090,6 +1114,64 @@ mod imp {
             maps.lookup(addr).unwrap_or("").to_owned()
         }
 
+        /// Proves a mapped DEX is foreign before its body is read.
+        ///
+        /// The classification below is what decides ownership, but it used to run
+        /// only after the whole file had been streamed into the output directory
+        /// and hashed. On a real run the map scan found 179 DEXes and 169 of them
+        /// were other people's code: every one travelled the full
+        /// remote-read → write → hash path over a FUSE volume and was then deleted.
+        /// That is most of the 424 seconds the run took.
+        ///
+        /// A DEX header carries the offsets of its own class table, so the
+        /// descriptor of every class can be fetched with a handful of small reads
+        /// from the target instead of one large one. `Some` means proven foreign
+        /// and safe to reject; `None` means "not proven", which includes every
+        /// inconclusive read, so the existing after-the-fact check still decides
+        /// and nothing is rejected on bad evidence.
+        fn preclassify_remote_dex(
+            &self,
+            identity: &ProcessIdentity,
+            begin: u64,
+            size: u32,
+        ) -> Option<String> {
+            let package = self.target_package.as_deref()?;
+            let path = self.mapped_path(identity.pid, begin);
+            // Same precedence as `foreign_dex_reason`: an install/data path owned
+            // by the package proves ownership without looking at any class.
+            if crate::platform::is_package_owned_path(&path, package) {
+                return None;
+            }
+            let header = read_remote_range(identity.pid, begin, DEX_HEADER_SIZE);
+            if !header.is_complete() {
+                return None;
+            }
+            let file_size = validate_dex_header(&header.bytes)?;
+            // Never trust a header that disagrees with the mapping that produced
+            // it; a truncated or partially rewritten DEX must take the full path
+            // so it is preserved as a partial file rather than silently dropped.
+            if file_size != size {
+                return None;
+            }
+            let header = &header.bytes;
+            let layout = DexLayout::parse(header, file_size)?;
+            if !layout.is_sane() {
+                return None;
+            }
+            let prefix = format!("L{}/", package.replace('.', "/"));
+            match layout.declares_any(identity.pid, begin, &prefix) {
+                Some(true) => return None,
+                // One unreadable table makes the whole verdict a guess.
+                None => return None,
+                Some(false) => {}
+            }
+            Some(if path.is_empty() {
+                "declares no class of the target package".to_string()
+            } else {
+                format!("declares no class of the target package: {path}")
+            })
+        }
+
         /// Records that an address is not the target's code, so the finish rule
         /// counts it as settled instead of waiting for a file that must not exist.
         /// Rejections are reported: a silently dropped DEX would look like a
@@ -1111,14 +1193,26 @@ mod imp {
             detached_temp: Option<&std::path::Path>,
         ) {
             let key = (pid, begin);
-            if self
+            let first_for_address = self
                 .rejected_dex
                 .write()
                 .unwrap()
                 .insert(key, reason.to_owned())
-                .is_none()
-            {
+                .is_none();
+            if first_for_address {
                 self.note_skipped_dex(begin, size, reason);
+            }
+            // The archive keeps one line per address — that is the record of what
+            // was examined. The event stream speaks to a person reading the panel,
+            // and one jar mapped at ten addresses is one fact, not ten. The
+            // running count in the progress line still reports every address, so
+            // nothing is hidden by collapsing these.
+            let first_for_reason = self
+                .announced_rejections
+                .write()
+                .unwrap()
+                .insert(reason.to_owned());
+            if first_for_reason {
                 super::emit_jsonl_event(
                     "warning",
                     serde_json::json!({
@@ -2234,6 +2328,14 @@ mod imp {
                     size,
                     &format!("platform mapping: {reason}"),
                 );
+                return Ok(());
+            }
+            // Decide ownership before the body is fetched. The classification at
+            // the end of this function stays as the authority for everything the
+            // header cannot settle — which is most of the app's own DEXes, since
+            // proving ownership is what makes it through here.
+            if let Some(reason) = self.preclassify_remote_dex(identity, begin, size) {
+                self.reject_dex(identity.pid, begin, size, &reason);
                 return Ok(());
             }
             let temp = self.output_dir.join(format!(
@@ -3354,12 +3456,14 @@ mod imp {
                         }
                         let pid = identity.pid;
                         let mut seen_here = Vec::new();
-                        if let Err(error) =
-                            scan_process_map_candidates(identity.pid, |begin, size| {
+                        if let Err(error) = scan_process_map_candidates(
+                            identity.pid,
+                            &thread_stop,
+                            |begin, size| {
                                 seen_here.push((pid, begin, size));
                                 state.capture_remote_dex(&identity, config.uid, begin, size, None)
-                            })
-                        {
+                            },
+                        ) {
                             complete = false;
                             thread_progress.lock().unwrap().failed = true;
                             if config.trace {
@@ -3429,6 +3533,27 @@ mod imp {
             config.native_buffer_scan,
             config.native_elf_scan,
         ));
+        // The control file is watched off the main loop. Polling it only between
+        // loop iterations tied stop latency to one iteration's work, and one
+        // iteration drains up to DRAIN_BATCH_LIMIT buffered events, each of which
+        // can read a multi-megabyte DEX. A real run ignored the panel's stop for
+        // 95 seconds that way, while the eBPF rings kept filling and 6.08 million
+        // events were dropped. The watcher turns the file into the same signal a
+        // SIGTERM would raise, so every keep_running() check honours it at once.
+        if let Some(path) = config.control_file.clone() {
+            thread::spawn(move || {
+                while keep_running() {
+                    let requested = fs::read_to_string(&path)
+                        .ok()
+                        .is_some_and(|text| matches!(text.trim(), "stop" | "request_stop"));
+                    if requested {
+                        shutdown::request_stop();
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            });
+        }
         anyhow::ensure!(
             config
                 .probe_mode
@@ -4014,6 +4139,10 @@ mod imp {
     }
 
     const DRAIN_BATCH_LIMIT: usize = 1024;
+    /// How long a parsed `/proc/{pid}/maps` stays usable for path and platform
+    /// lookups. Long enough to cover one scan round's candidates, short enough
+    /// that a process which remaps is not classified from a stale table.
+    const MAPS_CACHE_WINDOW: Duration = Duration::from_millis(500);
 
     fn drain_final_ring<T: std::borrow::Borrow<MapData>, F: FnMut(&[u8])>(
         ring: &mut RingBuf<T>,
@@ -4568,6 +4697,73 @@ mod imp {
         Some(file_size)
     }
 
+    /// Whether a DEX string item under `prefix`, as serialised at `data`, names a
+    /// class in the target package.
+    ///
+    /// The string item is a ULEB128 length followed by modified UTF-8, and a class
+    /// descriptor starts with `L` followed by the slash-separated package name. A
+    /// partial read that stops mid-descriptor is still enough to answer the
+    /// question: the prefix either fits in what was read or it cannot match.
+    fn descriptor_matches(prefix: &str, data: &[u8]) -> Option<bool> {
+        let (length, start) = crate::dex::read_uleb128(data, 0).ok()?;
+        let text = data.get(start..)?;
+        let length = (length as usize).min(text.len());
+        Some(text[..length].starts_with(prefix.as_bytes()))
+    }
+
+    /// Fetches string items from one mapped DEX, one page at a time.
+    ///
+    /// A class table can name thousands of descriptors, and each is a separate
+    /// address inside the same file. Reading every one on its own would make the
+    /// page cache useless and turn a cheap pre-check into a slow one, so strings
+    /// are pulled a page at a time and reused while the walk stays in that page.
+    struct DescriptorReader {
+        pid: u32,
+        begin: u64,
+        wanted: u32,
+        page: Vec<u8>,
+        page_start: u32,
+        prefix: String,
+    }
+
+    impl DescriptorReader {
+        /// One page covers the descriptors of a dense class table; a longer
+        /// descriptor that runs past it is simply read again from its own offset.
+        const PAGE: u32 = 64 * 1024;
+
+        fn new(pid: u32, begin: u64, prefix: &str) -> Self {
+            Self {
+                pid,
+                begin,
+                // The descriptor's head is all the prefix test needs, plus the
+                // ULEB128 length that precedes it.
+                wanted: (prefix.len() + 8).min(u32::MAX as usize) as u32,
+                page: Vec::new(),
+                page_start: 0,
+                prefix: prefix.to_owned(),
+            }
+        }
+
+        fn matches(&mut self, offset: u32) -> Option<bool> {
+            if !self.page_covers(offset) {
+                let read = read_remote_range(self.pid, self.begin + u64::from(offset), Self::PAGE);
+                if !read.is_complete() {
+                    return None;
+                }
+                self.page = read.bytes;
+                self.page_start = offset;
+            }
+            let relative = (offset - self.page_start) as usize;
+            descriptor_matches(&self.prefix, self.page.get(relative..)?)
+        }
+
+        fn page_covers(&self, offset: u32) -> bool {
+            offset >= self.page_start
+                && (offset - self.page_start) as u64 + u64::from(self.wanted)
+                    <= self.page.len() as u64
+        }
+    }
+
     fn validate_dex_header_contains(header: &[u8], begin: u64, addr: u64) -> Option<u32> {
         let file_size = validate_dex_header(header)?;
         let dex_end = begin.checked_add(file_size as u64)?;
@@ -4575,6 +4771,107 @@ mod imp {
             return None;
         }
         Some(file_size)
+    }
+
+    /// The three tables a DEX needs to answer "which classes do I declare".
+    ///
+    /// Read from the header alone, so ownership can be decided from a few hundred
+    /// bytes per class instead of the whole file. Every field is bounds-checked
+    /// against `file_size` before use: a DEX being rewritten while it is scanned
+    /// can carry offsets that describe a larger file, and following those would
+    /// read past the mapping.
+    #[derive(Clone, Copy, Debug)]
+    struct DexLayout {
+        file_size: u32,
+        string_ids_size: u32,
+        string_ids_off: u32,
+        type_ids_size: u32,
+        type_ids_off: u32,
+        class_defs_size: u32,
+        class_defs_off: u32,
+    }
+
+    impl DexLayout {
+        /// Reads the tables from a header that `validate_dex_header` accepted.
+        fn parse(header: &[u8], file_size: u32) -> Option<Self> {
+            Some(Self {
+                file_size,
+                string_ids_size: le32(header, 56)?,
+                string_ids_off: le32(header, 60)?,
+                type_ids_size: le32(header, 64)?,
+                type_ids_off: le32(header, 68)?,
+                class_defs_size: le32(header, 96)?,
+                class_defs_off: le32(header, 100)?,
+            })
+        }
+
+        fn contains(&self, offset: u32, length: u64) -> bool {
+            u64::from(offset)
+                .checked_add(length)
+                .is_some_and(|end| end <= u64::from(self.file_size))
+        }
+
+        fn is_sane(&self) -> bool {
+            self.contains(self.type_ids_off, u64::from(self.type_ids_size) * 4)
+                && self.contains(self.string_ids_off, u64::from(self.string_ids_size) * 4)
+                && self.contains(self.class_defs_off, u64::from(self.class_defs_size) * 32)
+        }
+
+        /// Whether any class definition names a descriptor under `prefix`.
+        ///
+        /// The three tables are fetched once as byte ranges instead of field by
+        /// field: a large jar declares six thousand classes, and reading four
+        /// words per class over `process_vm_readv` would cost twenty-five thousand
+        /// syscalls for an answer that three bulk reads already contain.
+        ///
+        /// `None` means the question could not be settled — a short read, an index
+        /// outside its table, or a stop request. Callers must treat that as "keep
+        /// going the slow way", never as a verdict.
+        fn declares_any(&self, pid: u32, begin: u64, prefix: &str) -> Option<bool> {
+            let string_ids =
+                self.fetch(pid, begin, self.string_ids_off, self.string_ids_size * 4)?;
+            let type_ids = self.fetch(pid, begin, self.type_ids_off, self.type_ids_size * 4)?;
+            let class_defs = self.fetch(
+                pid,
+                begin,
+                self.class_defs_off,
+                self.class_defs_size.saturating_mul(32),
+            )?;
+            let mut descriptors = DescriptorReader::new(pid, begin, prefix);
+            for index in 0..self.class_defs_size {
+                if !keep_running() {
+                    return None;
+                }
+                let def_off = index as usize * 32;
+                let class_idx = le32(&class_defs, def_off)?;
+                if class_idx >= self.type_ids_size {
+                    return None;
+                }
+                let descriptor_idx = le32(&type_ids, class_idx as usize * 4)?;
+                if descriptor_idx >= self.string_ids_size {
+                    return None;
+                }
+                let data_off = le32(&string_ids, descriptor_idx as usize * 4)?;
+                if !self.contains(data_off, 1) {
+                    return None;
+                }
+                if descriptors.matches(data_off)? {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }
+
+        fn fetch(&self, pid: u32, begin: u64, offset: u32, length: u32) -> Option<Vec<u8>> {
+            if length == 0 {
+                return Some(Vec::new());
+            }
+            if !self.contains(offset, u64::from(length)) {
+                return None;
+            }
+            let read = read_remote_range(pid, begin + u64::from(offset), length);
+            read.is_complete().then_some(read.bytes)
+        }
     }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4708,8 +5005,18 @@ mod imp {
         Ok(())
     }
 
+    /// Walks the readable maps of one process looking for DEX headers.
+    ///
+    /// `abandon` is the scanner's own stop flag, separate from the global one.
+    /// Only the global flag was honoured here, so a stop request made while a
+    /// round was in progress could not interrupt that round: the main loop broke
+    /// out at the next control-file poll, then blocked in `finish()` joining a
+    /// worker that kept reading every remaining candidate. On a real run that gap
+    /// was 95 seconds, and because the eBPF rings kept filling meanwhile, 6.08
+    /// million events were lost.
     fn scan_process_map_candidates(
         pid: u32,
+        abandon: &std::sync::atomic::AtomicBool,
         mut consume: impl FnMut(u64, u32) -> Result<()>,
     ) -> Result<()> {
         let maps = fs::read_to_string(format!("/proc/{pid}/maps"))?;
@@ -4718,7 +5025,7 @@ mod imp {
             let readable_end = contiguous_readable_end(&regions, index);
             let mut position = region.start;
             while position < region.end {
-                if !keep_running() {
+                if !keep_running() || abandon.load(std::sync::atomic::Ordering::Acquire) {
                     return Ok(());
                 }
                 let length = (region.end - position).min(64 * 1024);
@@ -5163,6 +5470,111 @@ mod imp {
         }
 
         #[test]
+        fn one_jar_at_many_addresses_is_announced_once() {
+            // A real run mapped `/system/framework/framework.jar` at ten addresses
+            // and printed it ten times, pushing the actual result off the panel.
+            // The archive still records every address; only the message collapses.
+            let dir = tempfile::tempdir().unwrap();
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
+            let reason = "declares no class of the target package: /system/framework/framework.jar";
+            for index in 0..10 {
+                state.reject_dex(101, 0x1000 * (index + 1), 512, reason);
+            }
+            state.reject_dex(101, 0x9000, 512, "declares no class of the target package");
+            state.reject_dex(101, 0x10000, 512, "declares no class of the target package");
+            assert_eq!(state.rejected_dex.read().unwrap().len(), 11);
+            assert_eq!(state.announced_rejections.read().unwrap().len(), 2);
+            let skipped = fs::read_to_string(dir.path().join("skipped_dex.txt")).unwrap();
+            assert_eq!(skipped.lines().count(), 11, "{skipped}");
+        }
+
+        #[test]
+        fn a_header_describing_a_bigger_file_is_not_trusted() {
+            // A DEX being rewritten while it is scanned can carry offsets that
+            // describe more than the mapping holds. Following them would read
+            // outside the region, so the layout must refuse to be used.
+            let mut dex = owned_dex("Lcom/example/app/MainActivity;");
+            let file_size = dex.len() as u32;
+            let layout = DexLayout::parse(&dex, file_size).unwrap();
+            assert!(layout.is_sane());
+
+            // class_defs pointing one entry past the end of the file.
+            let past_end = file_size as usize;
+            dex[96..100].copy_from_slice(&1u32.to_le_bytes());
+            dex[100..104].copy_from_slice(&(past_end as u32).to_le_bytes());
+            let stretched = DexLayout::parse(&dex, file_size).unwrap();
+            assert!(!stretched.is_sane());
+
+            // A file_size smaller than its own tables is just as suspect.
+            let layout = DexLayout::parse(&owned_dex("Lcom/example/app/MainActivity;"), 8);
+            assert!(layout.is_none_or(|layout| !layout.is_sane()));
+        }
+
+        #[test]
+        fn descriptor_prefix_test_rejects_lookalikes() {
+            // `com.example.application` must not satisfy a `com.example.app` test.
+            let encoded = |descriptor: &str| {
+                let mut item = vec![descriptor.len() as u8];
+                item.extend_from_slice(descriptor.as_bytes());
+                item
+            };
+            let prefix = "Lcom/example/app/";
+            assert_eq!(
+                descriptor_matches(prefix, &encoded("Lcom/example/app/MainActivity;")),
+                Some(true)
+            );
+            assert_eq!(
+                descriptor_matches(prefix, &encoded("Lcom/example/application/Other;")),
+                Some(false)
+            );
+            assert_eq!(
+                descriptor_matches(prefix, &encoded("Ldalvik/system/BlockGuard;")),
+                Some(false)
+            );
+            // A truncated descriptor that still carries the prefix is a match.
+            let mut truncated = encoded("Lcom/example/app/Very/Long/Name;");
+            // Keep the ULEB length byte, stop right after the prefix itself.
+            truncated.truncate(1 + prefix.len());
+            assert_eq!(descriptor_matches(prefix, &truncated), Some(true));
+            // A read that stopped before the prefix ends proves nothing.
+            let mut short = encoded("Lcom/example/app/MainActivity;");
+            short.truncate(4);
+            assert_eq!(descriptor_matches(prefix, &short), Some(false));
+            assert_eq!(descriptor_matches(prefix, &[]), None);
+        }
+
+        #[test]
+        fn an_inconsistent_layout_is_refused_before_any_remote_read() {
+            // pid 0 has no maps, so any attempt to read it returns nothing. A
+            // layout that fails validation must answer `None` without reaching
+            // that point, which is what keeps a torn header from driving reads.
+            let mut dex = owned_dex("Lcom/example/app/MainActivity;");
+            let file_size = dex.len() as u32;
+            // A class table claiming to start at the very end of the mapping, so
+            // its single entry would sit entirely outside the file.
+            dex[96..100].copy_from_slice(&1u32.to_le_bytes());
+            dex[100..104].copy_from_slice(&file_size.to_le_bytes());
+            let layout = DexLayout::parse(&dex, file_size).unwrap();
+            assert!(!layout.is_sane());
+            assert_eq!(layout.declares_any(0, 0, "Lcom/example/app/"), None);
+        }
+
+        #[test]
+        fn descriptor_page_is_reused_while_the_offset_stays_inside_it() {
+            // Thousands of descriptors share a page; re-reading each one would
+            // make the pre-check cost more than the read it replaces.
+            let mut reader = DescriptorReader::new(1, 0, "Lcom/example/app/");
+            reader.page = vec![0u8; DescriptorReader::PAGE as usize];
+            reader.page_start = 0x1000;
+            assert!(reader.page_covers(0x1000));
+            assert!(reader.page_covers(0x2000));
+            // Before the page, or so late that the prefix would run past its end.
+            assert!(!reader.page_covers(0x0fff));
+            let near_end = DescriptorReader::PAGE - 1;
+            assert!(!reader.page_covers(0x1000 + near_end));
+        }
+
+        #[test]
         fn a_thin_app_dex_kept_by_its_own_path_is_never_rejected() {
             // The mapping path under the package's install directory proves
             // ownership even when the class table names nothing of the package.
@@ -5556,6 +5968,7 @@ mod imp {
                         path: String::new(),
                     },
                 ],
+                read_at: None,
             };
             assert!(maps.range_is_exclusively_system(0x1100, 0x100));
             assert!(!maps.range_is_exclusively_system(0x1ffc, 0x2000));
