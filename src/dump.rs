@@ -3461,6 +3461,9 @@ mod imp {
         /// The Application class the manifest declares, filled by the caller
         /// right after construction.
         pub declared_application_class: Option<String>,
+        /// The config written at attach, kept so a later PID retarget can
+        /// rewrite the entry without re-deriving the layout.
+        config_at_attach: BpfConfig,
     }
 
     impl BpfCapture {
@@ -3522,7 +3525,9 @@ mod imp {
         }
 
         fn attach(config: &DumpConfig, pid: u32) -> Result<Self> {
-            anyhow::ensure!(pid > 0 && pid <= i32::MAX as u32, "invalid target PID");
+            // pid == 0 is the early-attach mode: probes on the libart inode,
+            // every process, kernel-side UID filter deciding what counts.
+            anyhow::ensure!(pid <= i32::MAX as u32, "invalid target PID");
             let targets =
                 art::find_art_offsets(&config.libart, config.execute_offset, config.nterp_offset)
                     .with_context(|| {
@@ -3573,22 +3578,19 @@ mod imp {
                 native_events_needed(config.native_buffer_scan, config.native_elf_scan);
             let mut config_map: AyaHashMap<&mut MapData, u32, BpfConfig> =
                 AyaHashMap::try_from(ebpf.map_mut("config_map").context("config_map not found")?)?;
-            config_map.insert(
-                0,
-                BpfConfig {
-                    uid: config.uid,
-                    pid: pid as i32,
-                    code_item_fallback: u32::from(config.code_item_fallback),
-                    debug_layout: u32::from(config.debug_layout),
-                    native_buffer_scan: u32::from(native_probe_events_enabled),
-                    // Android 13+ ARM64: method_ at +0x08, followed by the
-                    // linker tag and the vregs. The exact value is layout
-                    // sourced so a ROM that moves it can override it.
-                    shadow_frame_vreg_offset: runtime_layout.shadow_frame_method_offset + 0x18,
-                    reserved: 0,
-                },
-                0,
-            )?;
+            let attach_config = BpfConfig {
+                uid: config.uid,
+                pid: pid as i32,
+                code_item_fallback: u32::from(config.code_item_fallback),
+                debug_layout: u32::from(config.debug_layout),
+                native_buffer_scan: u32::from(native_probe_events_enabled),
+                // Android 13+ ARM64: method_ at +0x08, followed by the
+                // linker tag and the vregs. The exact value is layout
+                // sourced so a ROM that moves it can override it.
+                shadow_frame_vreg_offset: runtime_layout.shadow_frame_method_offset + 0x18,
+                reserved: 0,
+            };
+            config_map.insert(0, attach_config, 0)?;
 
             let mut layout_map: AyaHashMap<&mut MapData, u32, art::ArtRuntimeLayout> =
                 AyaHashMap::try_from(
@@ -3835,8 +3837,27 @@ mod imp {
                 framework_holder_events,
                 loaded_apk_watch,
                 declared_application_class,
+                config_at_attach: attach_config,
             })
         }
+        /// Tightens the kernel filter to the now-known target PID.
+        ///
+        /// Early attach runs with the UID filter alone; once user space has a
+        /// verified PID, rewriting the config entry narrows every later event to
+        /// that process. Coverage is continuous: the probes were live before the
+        /// target existed, and only the filter tightens.
+        fn retarget_pid(&mut self, pid: u32) -> Result<()> {
+            let Some(ebpf) = self.ebpf.as_mut() else {
+                return Ok(());
+            };
+            let mut config_map: AyaHashMap<&mut MapData, u32, BpfConfig> =
+                AyaHashMap::try_from(ebpf.map_mut("config_map").context("config_map not found")?)?;
+            let mut current = self.config_at_attach;
+            current.pid = pid as i32;
+            config_map.insert(0u32, current, 0)?;
+            Ok(())
+        }
+
         fn drain(&mut self, state: &DumpState, final_pass: bool) {
             macro_rules! drain {
                 ($ring:ident, $handler:ident) => {
@@ -4280,11 +4301,33 @@ mod imp {
                 .supports_maps_scan_setting(config.maps_scan),
             "maps-only requires maps scanning"
         );
+        // Early attach: probes go on the libart inode before the target exists,
+        // so the first instruction the new process executes under the library is
+        // already covered. The kernel-side UID filter drops everything that does
+        // not belong to the target; when the PID is known the map is updated and
+        // the filter tightens, but the coverage never has a gap for user space to
+        // race with.
+        let mut early_capture: Option<BpfCapture> = None;
+        if config.probe_mode.uses_bpf() {
+            match BpfCapture::attach(&config, 0) {
+                Ok(capture) => {
+                    super::append_run_log(&format!(
+                        "attached\tearly\tprobe_mode={}\tattached_art={}",
+                        config.probe_mode.label(),
+                        capture.attached_art
+                    ));
+                    early_capture = Some(capture);
+                }
+                Err(error) => {
+                    eprintln!("[-] early attach failed, falling back to PID-scoped: {error:#}");
+                }
+            }
+        }
         super::emit_jsonl_event(
             "progress",
             serde_json::json!({
                 "stage":"armed", "launch_ready":true,
-                "message":"ready for normal target launch; no probes attached yet"
+                "message":"ready for normal target launch; probes cover the target from its first instruction"
             }),
         );
         let mut stop_reason = "requested";
@@ -4342,6 +4385,21 @@ mod imp {
                     state.forget_process(identity.pid);
                     state.set_process_identity(identity.clone());
                     if config.probe_mode.uses_bpf() {
+                        // Early attach owns the ART probes for the whole run;
+                        // once the PID is known, tighten the kernel filter to it
+                        // instead of attaching a second, redundant set.
+                        if early_capture.is_some() {
+                            if let Some(capture) = early_capture.as_mut() {
+                                capture.retarget_pid(identity.pid)?;
+                            }
+                            if process_identity(identity.pid, config.uid).as_ref() != Some(identity)
+                            {
+                                continue;
+                            }
+                            identities.push(identity.clone());
+                            captures.insert(identity.clone(), early_capture.take().unwrap());
+                            continue;
+                        }
                         match BpfCapture::attach(&config, identity.pid) {
                             Ok(mut capture) => {
                                 if process_identity(identity.pid, config.uid).as_ref()
@@ -4692,10 +4750,20 @@ mod imp {
             Ok(()) | Err(ProgramError::AlreadyLoaded) => {}
             Err(err) => return Err(err.into()),
         }
-        anyhow::ensure!(pid > 0 && pid <= i32::MAX as u32, "invalid target PID");
+        // pid == 0 means "attach to the inode, every process". The kernel-side
+        // UID filter keeps the run correct, and events start from the first
+        // instruction of any process that maps this library — including the
+        // target's earliest shell setup, which the PID-scoped mode missed
+        // because user space needed about a second to notice the new PID.
+        let pid_scoped = pid > 0;
+        anyhow::ensure!(pid <= i32::MAX as u32, "invalid target PID");
         let bytes = fs::read(target).with_context(|| format!("read {}", target.display()))?;
         let file_offset = executable_file_offset(&bytes, offset)?;
-        let link_id = program.attach(None, file_offset, target, Some(pid as i32))?;
+        let link_id = if pid_scoped {
+            program.attach(None, file_offset, target, Some(pid as i32))?
+        } else {
+            program.attach(None, file_offset, target, None)?
+        };
         links.push(program.take_link(link_id)?);
         Ok(())
     }

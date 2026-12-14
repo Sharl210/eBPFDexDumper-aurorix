@@ -903,13 +903,16 @@ static __always_inline int handle_art_method_with_frame(
 static __always_inline
 bool trace_allowed(struct config_t *conf, u32 pid, u32 uid)
 {
-    if (!conf || conf->pid <= 0 || !valid_uid(conf->uid)) return false;
+    if (!conf || !valid_uid(conf->uid)) return false;
 
-    if (valid_uid(conf->uid)) {
-        if (conf->uid != uid) {
-            return false;
-        }
+    // UID always gates: every event carries the target's UID or it is dropped.
+    if (conf->uid != uid) {
+        return false;
     }
+    // PID gates only when user space knows it. The early-attach mode probes the
+    // libart inode before the target exists (pid 0): the UID filter alone keeps
+    // the run correct, and the first event after fork-and-attach is captured
+    // instead of the first event after user space noticed the new PID.
     if (valid_uid(conf->pid)) {
         if (conf->pid != pid) {
             return false;
