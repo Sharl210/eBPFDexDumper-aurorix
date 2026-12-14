@@ -28,6 +28,20 @@ class CaptureProgressTest {
         assertNull(tracker.confirmedExit())
     }
 
+    @Test fun rejectedAddressesExplainWhySavedIsBelowDiscovered() {
+        // A real run saved 5 files out of 84 addresses because framework jars are
+        // mapped into the target. The panel must say so, not look stuck.
+        val tracker = CaptureProgressTracker(1, true)
+        tracker.event("unpack", 1_000, "waiting", rounds = 6, pending = 0,
+            discovered = 84, saved = 5, rejected = 79)
+        assertEquals("已发现 84 个 DEX · 已完整落盘 5 个 · 非目标 79 个 · 已扫描 6 轮",
+            tracker.current.label)
+        // A zero count is not worth a clause.
+        tracker.event("unpack", 2_000, "waiting", rounds = 7, pending = 0,
+            discovered = 6, saved = 6, rejected = 0)
+        assertEquals("已发现 6 个 DEX · 已完整落盘 6 个 · 已扫描 7 轮", tracker.current.label)
+    }
+
     @Test fun requestIsImmediateAndIdempotentAndFailureRestoresLatestObservation() {
         val tracker = CaptureProgressTracker(1, true)
         tracker.requestStop(10)
@@ -255,6 +269,7 @@ class CaptureProgressTest {
             success = true, message = null, stage = null, path = null, sha256 = null, validation = null,
             files = null, pid = null, status = null, launchReady = null, probeMode = null, attachedArt = null,
             reason = null, rounds = null, pending = null, discovered = null, saved = null,
+            rejected = null,
             repair = null, records = null, count = null)
         val warning = output.copy(event = "warning", kind = "method_records_without_dex_body", records = 7)
         val stats = OutputStats().observe(output).observe(output.copy(success = false))

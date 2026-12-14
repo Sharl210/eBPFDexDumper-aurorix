@@ -152,7 +152,7 @@ class CaptureService : Service() {
         val stage = if (finished) "run_finished" else event.stage.takeIf { event.event == "progress" }
         val now = SystemClock.elapsedRealtime()
         tracker.event(stage, now, event.reason, event.rounds, event.pending, event.repair,
-            event.discovered, event.saved)
+            event.discovered, event.saved, event.rejected)
         val progress = tracker.current
         val reported = if (finished) old.withResultReport(event.status, event.success) else old
         val next = reported.copy(status = describe(progress), progress = progress, stopping = progress.stopping,
@@ -169,6 +169,7 @@ class CaptureService : Service() {
                 event.reason ?: "检查中",
                 event.discovered?.let { "已发现 $it 个 DEX" },
                 event.saved?.let { "已完整落盘 $it 个" },
+                event.rejected?.takeIf { it > 0 }?.let { "非目标 $it 个" },
                 event.pending?.takeIf { it > 0 }?.let { "待拼装 $it 项" },
             ).joinToString(" · ")
             stage == "draining" -> "开始收尾 · ${stopLabel(event.reason) ?: event.reason ?: "未知原因"}"

@@ -33,6 +33,7 @@ data class RunnerEvent(
     val pending: Long?,
     /** DEX addresses seen in the target during the last completed scan round. */
     val discovered: Long?,
+    val rejected: Long?,
     /** DEX files completely saved and validated so far. */
     val saved: Long?,
     val repair: RepairWork?,
@@ -326,6 +327,7 @@ object RunnerEventParser {
                 rounds = number("rounds"),
                 pending = number("pending"),
                 discovered = number("discovered"),
+                rejected = number("rejected"),
                 saved = number("saved"),
                 records = number("records"),
                 count = number("count"),

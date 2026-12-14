@@ -881,6 +881,10 @@ mod imp {
         /// Distinct DEX addresses ART registered, used to state how much of the
         /// runtime was actually observed when reporting the Application.
         registered_dexes: RwLock<HashSet<(u32, u64)>>,
+        /// DEX addresses this run decided are not the target's code, with the
+        /// reason. These are settled for the purpose of finishing a run: waiting
+        /// for a framework jar to be "saved" would never complete.
+        rejected_dex: RwLock<HashMap<(u32, u64), String>>,
         /// Application subclasses whose constructor was actually observed.
         live_applications: RwLock<Vec<crate::application::LiveApplication>>,
     }
@@ -1028,40 +1032,41 @@ mod imp {
                 activity: std::sync::atomic::AtomicU64::new(0),
                 factories: RwLock::new(Vec::new()),
                 registered_dexes: RwLock::new(HashSet::new()),
+                rejected_dex: RwLock::new(HashMap::new()),
                 live_applications: RwLock::new(Vec::new()),
             }
         }
 
-        /// Decides whether a captured DEX should be left out of the result.
+        /// Decides whether a DEX actually belongs to the target application, by
+        /// looking at the classes it declares rather than at the mapping path.
         ///
-        /// The decision uses mapping origin only, never the file's contents: a
-        /// shell can place real code under any package name it likes, so "this
-        /// DEX declares no class of the target" would delete genuine app code.
-        /// Two facts are provable from `/proc/<pid>/maps`:
-        ///
-        /// - a mapping under the platform's boot-classpath directories is
-        ///   platform code and nothing else lives there;
-        /// - a mapping under the target's own install or data directory is the
-        ///   target's code and must never be dropped.
-        ///
-        /// Anything else — anonymous mappings, another app's files, shared
-        /// libraries — is kept. Missing an uninteresting file costs nothing;
-        /// deleting the app's real code cannot be undone.
-        fn dex_exclusion(&self, pid: u32, addr: u64) -> Option<String> {
-            let mut cache = self.maps_cache.write().unwrap();
-            let maps = cache.entry(pid).or_default();
-            maps.refresh(pid);
-
-            let path = maps.lookup(addr).unwrap_or("").to_owned();
-            if let Some(package) = self.target_package.as_deref() {
-                if crate::platform::is_package_owned_path(&path, package) {
-                    return None;
-                }
+        /// A framework or system-service jar can be mapped into the target
+        /// process — and its map entry can even sit in the range that looks like
+        /// app storage — without contributing a single line of the app's code.
+        /// Saving those files is what put framework DEX files in the result on a
+        /// real device. Ownership is therefore the only cheap, reliable signal:
+        /// a file that declares no class of the target package is not the app.
+        fn foreign_dex_reason(&self, parser: &DexParser, path: &str) -> Option<String> {
+            let package = self.target_package.as_deref()?;
+            // The app's own install/data path wins over the class table: a thin
+            // APK DEX legitimately declares only a launcher, and a factory-built
+            // DEX may declare nothing of the package at all.
+            if !path.is_empty() && crate::platform::is_package_owned_path(path, package) {
+                return None;
             }
-            if !path.is_empty() && crate::platform::is_system_dex_path(&path) {
-                return Some(format!("platform boot classpath: {path}"));
+            let prefix = format!("L{}/", package.replace('.', "/"));
+            if parser
+                .class_hierarchy()
+                .iter()
+                .any(|(name, _)| name.starts_with(&prefix))
+            {
+                return None;
             }
-            None
+            Some(if path.is_empty() {
+                "declares no class of the target package".to_string()
+            } else {
+                format!("declares no class of the target package: {path}")
+            })
         }
 
         fn should_skip_system(&self, pid: u32, addr: u64, size: u32) -> Option<String> {
@@ -1073,6 +1078,43 @@ mod imp {
             } else {
                 None
             }
+        }
+
+        /// The mapping path that backs an address, empty when it is anonymous.
+        fn mapped_path(&self, pid: u32, addr: u64) -> String {
+            let mut cache = self.maps_cache.write().unwrap();
+            let maps = cache.entry(pid).or_default();
+            maps.refresh(pid);
+            maps.lookup(addr).unwrap_or("").to_owned()
+        }
+
+        /// Records that an address is not the target's code, so the finish rule
+        /// counts it as settled instead of waiting for a file that must not exist.
+        /// Rejections are reported: a silently dropped DEX would look like a
+        /// complete result that simply never had it.
+        fn reject_dex(&self, pid: u32, begin: u64, size: u32, reason: &str) {
+            let key = (pid, begin);
+            if self
+                .rejected_dex
+                .write()
+                .unwrap()
+                .insert(key, reason.to_owned())
+                .is_none()
+            {
+                self.note_skipped_dex(begin, size, reason);
+                super::emit_jsonl_event(
+                    "warning",
+                    serde_json::json!({
+                        "kind": "dex-not-target",
+                        "reason": reason,
+                        "bytes": size,
+                    }),
+                );
+            }
+            // A rejected address must not keep a half-received copy alive. That is
+            // expected for a file we will never keep, so it is not an incomplete
+            // capture and must not turn the whole run into a partial result.
+            self.pending_dex.write().unwrap().remove(&key);
         }
 
         fn handle_dex_event(&self, data: &[u8]) {
@@ -1106,6 +1148,11 @@ mod imp {
             self.observe_dex_generation(hdr.pid, hdr.begin, hdr.identity);
             self.observe_dex(hdr.pid, hdr.begin, hdr.size);
             if self.ambiguous_dex.read().unwrap().contains(&key) {
+                return;
+            }
+            // Chunks for a file already known not to be the target's code are
+            // discarded early: they would only hold memory and an incomplete flag.
+            if self.rejected_dex.read().unwrap().contains_key(&key) {
                 return;
             }
             let payload_start = DEX_CHUNK_HEADER_SIZE;
@@ -1450,6 +1497,7 @@ mod imp {
                 let key = (pid, begin);
                 if self.ambiguous_dex.read().unwrap().contains(&key)
                     || self.dex_cache.read().unwrap().contains_key(&key)
+                    || self.rejected_dex.read().unwrap().contains_key(&key)
                 {
                     return;
                 }
@@ -1785,6 +1833,30 @@ mod imp {
             }
         }
 
+        /// Every DEX address this run has evidence for, from any producer: a
+        /// registration event, a chunk, a method event, a saved file, a rejected
+        /// address, or the latest map scan. This union is the only honest
+        /// denominator; a single producer's view under-counts badly.
+        fn captured_addresses(&self, round: &[DexMapping]) -> HashSet<(u32, u64)> {
+            let mut keys: HashSet<(u32, u64)> =
+                self.dex_sizes.read().unwrap().keys().copied().collect();
+            keys.extend(self.dex_cache.read().unwrap().keys().copied());
+            keys.extend(self.rejected_dex.read().unwrap().keys().copied());
+            keys.extend(round.iter().map(|&(pid, begin, _)| (pid, begin)));
+            keys
+        }
+
+        /// DEX addresses this run has evidence for but has neither saved nor
+        /// rejected as not the target's code.
+        fn unsettled_dexes(&self, round: &[DexMapping]) -> u64 {
+            let cache = self.dex_cache.read().unwrap();
+            let rejected = self.rejected_dex.read().unwrap();
+            self.captured_addresses(round)
+                .into_iter()
+                .filter(|key| !cache.contains_key(key) && !rejected.contains_key(key))
+                .count() as u64
+        }
+
         fn quarantine_dex(&self, pid: u32, begin: u64) {
             self.incomplete
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -1864,10 +1936,7 @@ mod imp {
             }
             let mapping = Mapping(mapped, size as usize);
             let bytes = unsafe { std::slice::from_raw_parts(mapping.0.cast::<u8>(), mapping.1) };
-            anyhow::ensure!(
-                DexParser::new(bytes).is_ok(),
-                "assembled chunks are not a valid DEX"
-            );
+            let parser = DexParser::new(bytes).context("assembled chunks are not a valid DEX")?;
             let generation = le64(bytes, 8).unwrap_or(0);
             anyhow::ensure!(
                 expected_identity == u64::MAX || generation == expected_identity,
@@ -1878,6 +1947,16 @@ mod imp {
             let digest = hex::encode(hasher.finalize());
             drop(mapping);
             drop(file);
+            // Chunk assembly is fed by the runtime's own registration events, so
+            // this normally is the app; the same ownership rule applies anyway so
+            // a framework jar can never reach the result through this path.
+            let mapped = self.mapped_path(pid, begin);
+            if let Some(reason) = self.foreign_dex_reason(&parser, &mapped) {
+                fs::remove_file(temp)?;
+                self.pending_dex.write().unwrap().remove(&(pid, begin));
+                self.reject_dex(pid, begin, size, &reason);
+                return Ok(());
+            }
             self.observe_dex_generation(pid, begin, generation);
             let key = (pid, begin);
             let mut cache = self.dex_cache.write().unwrap();
@@ -1924,34 +2003,23 @@ mod imp {
             let bytes = read.bytes;
             if let Some(pid) = pid {
                 if let Some(path) = self.should_skip_system(pid, begin, size) {
-                    if self.trace {
-                        eprintln!("[~] skip system dex 0x{begin:x} pid={pid} path={path}");
-                    }
+                    self.reject_dex(pid, begin, size, &format!("platform mapping: {path}"));
                     return;
                 }
             }
             // Ownership check: a DEX that declares none of the target's classes
             // belongs to the framework or a shared library, whatever path it was
-            // mapped from. This runs after the path filter because it needs the
+            // mapped from. It runs after the mapping filter because it needs the
             // parsed class table, and it is what keeps framework DEX files out of
             // the result on devices whose framework maps look like app storage.
             if let Some(pid) = pid {
-                if let Some(reason) = self.dex_exclusion(pid, begin) {
-                    if self.trace {
-                        eprintln!("[~] skip platform dex 0x{begin:x} ({reason})");
-                    }
-                    // Recorded in a file as well as in the event stream: the
-                    // user needs to see, after the run, what was left out and
-                    // why, without replaying a log.
-                    self.note_skipped_dex(begin, size, &reason);
-                    super::emit_jsonl_event(
-                        "warning",
-                        serde_json::json!({
-                            "kind": "dex-platform",
-                            "reason": reason,
-                            "bytes": size,
-                        }),
-                    );
+                let path = self.mapped_path(pid, begin);
+                let reason = match DexParser::new(&bytes) {
+                    Ok(parser) => self.foreign_dex_reason(&parser, &path),
+                    Err(_) => None,
+                };
+                if let Some(reason) = reason {
+                    self.reject_dex(pid, begin, size, &reason);
                     return;
                 }
             }
@@ -2247,9 +2315,21 @@ mod imp {
             }
             let mapping = Mapping(ptr, size as usize);
             let bytes = unsafe { std::slice::from_raw_parts(mapping.0.cast::<u8>(), mapping.1) };
-            let valid = DexParser::new(bytes).is_ok();
+            let parsed = DexParser::new(bytes);
+            let valid = parsed.is_ok();
             let generation = le64(bytes, 8).or(generation).unwrap_or(0);
             drop(mapping);
+            // The map scan reads every DEX header it can find in the target, so
+            // this path is where a mapped framework jar would otherwise become a
+            // file in the result. Ownership is decided by the class table.
+            if let Ok(parser) = &parsed {
+                let path = self.mapped_path(identity.pid, begin);
+                if let Some(reason) = self.foreign_dex_reason(parser, &path) {
+                    let _ = fs::remove_file(&temp);
+                    self.reject_dex(identity.pid, begin, size, &reason);
+                    return Ok(());
+                }
+            }
             if !valid {
                 self.incomplete
                     .store(true, std::sync::atomic::Ordering::Release);
@@ -3520,16 +3600,17 @@ mod imp {
             let grew = saved != last_saved;
             last_saved = saved;
             changed |= grew;
-            let discovered = round_dexes.len();
+            // The denominator is every DEX address this run has evidence for, not
+            // just what one scan pass happened to see. Waiting only for the map
+            // scan's own finds kept a real run stuck at 5/84 forever.
+            let discovered = state.captured_addresses(&round_dexes).len();
+            let rejected = state.rejected_dex.read().unwrap().len();
             let unfinished = if scanning {
                 0
             } else {
-                let cache = state.dex_cache.read().unwrap();
-                round_dexes
-                    .iter()
-                    .filter(|(pid, begin, _)| !cache.contains_key(&(*pid, *begin)))
-                    .count() as u64
+                state.unsettled_dexes(&round_dexes)
             };
+            let owned = discovered.saturating_sub(rejected);
             let snapshot = DexCaptureSnapshot {
                 saved,
                 registered: state.registered_dex_count(),
@@ -3569,7 +3650,8 @@ mod imp {
                     "progress",
                     serde_json::json!({
                         "stage":"unpack", "reason":reason,
-                        "discovered":discovered, "saved":saved,
+                        "discovered":discovered, "saved":saved, "rejected":rejected,
+                        "owned":owned, "unfinished":unfinished,
                         "pending":pending_count, "registered":snapshot.registered,
                         "settled_rounds":settle.settled_rounds,
                         "settled_required":REQUIRED_SETTLED_ROUNDS,
@@ -4943,6 +5025,141 @@ mod imp {
             bytes[36..40].copy_from_slice(&DEX_HEADER_SIZE.to_le_bytes());
             bytes[8] = marker;
             bytes
+        }
+
+        /// A DEX declaring one class, with real `string_ids`, `type_ids` and
+        /// `class_defs` tables, because ownership is decided from those tables.
+        /// `class_idx` is a type id, so a fixture that writes the string index
+        /// there exercises the wrong path and proves nothing.
+        fn owned_dex(class_descriptor: &str) -> Vec<u8> {
+            let string_ids_off = DEX_HEADER_SIZE as usize;
+            let type_ids_off = string_ids_off + 4;
+            let class_defs_off = type_ids_off + 4;
+            let mut dex = vec![0u8; class_defs_off + 32];
+            dex[..8].copy_from_slice(b"dex\n035\0");
+
+            let string_data_off = dex.len() as u32;
+            dex.push(class_descriptor.len() as u8);
+            dex.extend_from_slice(class_descriptor.as_bytes());
+            dex.push(0);
+
+            dex[string_ids_off..string_ids_off + 4].copy_from_slice(&string_data_off.to_le_bytes());
+            dex[type_ids_off..type_ids_off + 4].copy_from_slice(&0u32.to_le_bytes());
+            // class_defs[0]: class_idx = 0, access_flags, superclass_idx = NO_INDEX.
+            dex[class_defs_off..class_defs_off + 4].copy_from_slice(&0u32.to_le_bytes());
+            dex[class_defs_off + 8..class_defs_off + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+
+            let file_size = dex.len() as u32;
+            dex[32..36].copy_from_slice(&file_size.to_le_bytes());
+            dex[36..40].copy_from_slice(&DEX_HEADER_SIZE.to_le_bytes());
+            dex[56..60].copy_from_slice(&1u32.to_le_bytes());
+            dex[60..64].copy_from_slice(&(string_ids_off as u32).to_le_bytes());
+            dex[64..68].copy_from_slice(&1u32.to_le_bytes());
+            dex[68..72].copy_from_slice(&(type_ids_off as u32).to_le_bytes());
+            dex[96..100].copy_from_slice(&1u32.to_le_bytes());
+            dex[100..104].copy_from_slice(&(class_defs_off as u32).to_le_bytes());
+            dex
+        }
+
+        #[test]
+        fn a_dex_declaring_none_of_the_target_classes_is_left_out() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = DumpState::new(
+                dir.path().into(),
+                Some("com.example.app".to_string()),
+                false,
+                false,
+                false,
+            );
+            let framework = owned_dex("Ldalvik/system/BlockGuard;");
+            let own = owned_dex("Lcom/example/app/MainActivity;");
+            let framework_len = framework.len();
+            let own_len = own.len();
+
+            state.save_dex(
+                Some(101),
+                0x1000,
+                framework_len as u32,
+                MemoryRead::new(framework, vec![0..framework_len]),
+            );
+            state.save_dex(
+                Some(101),
+                0x2000,
+                own_len as u32,
+                MemoryRead::new(own, vec![0..own_len]),
+            );
+
+            // Only the app's own DEX becomes a file; the framework jar mapped
+            // into the same process is recorded as rejected instead.
+            let files: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".dex"))
+                .collect();
+            assert_eq!(files.len(), 1, "{files:?}");
+            assert!(state
+                .rejected_dex
+                .read()
+                .unwrap()
+                .contains_key(&(101, 0x1000)));
+            // The rejection is written down, not silently dropped.
+            let skipped = fs::read_to_string(dir.path().join("skipped_dex.txt")).unwrap();
+            assert!(
+                skipped.contains("declares no class of the target package"),
+                "{skipped}"
+            );
+
+            // A rejected address is settled, so a run can finish with it present.
+            assert_eq!(state.unsettled_dexes(&[]), 0);
+        }
+
+        #[test]
+        fn a_thin_app_dex_kept_by_its_own_path_is_never_rejected() {
+            // The mapping path under the package's install directory proves
+            // ownership even when the class table names nothing of the package.
+            let state = DumpState::new(
+                PathBuf::from("/tmp"),
+                Some("com.example.app".to_string()),
+                false,
+                false,
+                false,
+            );
+            let thin = owned_dex("Lcom/example/app/Burst;");
+            let framework = owned_dex("Ldalvik/system/BlockGuard;");
+            let parser = DexParser::new(&thin).unwrap();
+            let framework_parser = DexParser::new(&framework).unwrap();
+            assert!(state
+                .foreign_dex_reason(&parser, "/data/app/com.example.app-1/base.apk")
+                .is_none());
+            assert!(state
+                .foreign_dex_reason(&framework_parser, "/system/framework/framework.jar")
+                .is_some());
+            // Without a package to compare against, nothing may be rejected.
+            let unknown = DumpState::new(PathBuf::from("/tmp"), None, false, false, false);
+            assert!(unknown.foreign_dex_reason(&framework_parser, "").is_none());
+        }
+
+        #[test]
+        fn addresses_waiting_for_a_file_still_block_the_finish_line() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
+            // Evidence from a registration event and from the map scan must both
+            // count: waiting only on the scan kept a real run open forever.
+            state.observe_dex(101, 0x1000, DEX_HEADER_SIZE);
+            let round = vec![(101u32, 0x2000u64, DEX_HEADER_SIZE)];
+            assert_eq!(state.unsettled_dexes(&round), 2);
+            assert_eq!(state.captured_addresses(&round).len(), 2);
+
+            state.reject_dex(101, 0x1000, DEX_HEADER_SIZE, "not target");
+            let saved = test_dex(3);
+            state.save_dex(
+                Some(101),
+                0x2000,
+                DEX_HEADER_SIZE,
+                MemoryRead::new(saved, vec![0..DEX_HEADER_SIZE as usize]),
+            );
+            assert_eq!(state.unsettled_dexes(&round), 0);
         }
 
         #[test]

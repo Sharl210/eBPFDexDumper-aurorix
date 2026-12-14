@@ -47,8 +47,11 @@ data class CaptureProgress(
     val rounds: Long? = null,
     val pending: Long? = null,
     // Real unpacking progress: DEX addresses seen in the target vs fully saved.
+    // `rejected` counts addresses proven not to be the target's code, so the
+    // panel can explain why saved is below discovered instead of looking stuck.
     val discovered: Long? = null,
     val saved: Long? = null,
+    val rejected: Long? = null,
     val repair: RepairWork? = null,
     // Unlike startedAt (current collection/finalization phase), this is the log's time origin.
     val sessionStartedAt: Long = startedAt,
@@ -78,7 +81,9 @@ data class CaptureProgress(
      */
     private fun unpackLabel(): List<String> = listOfNotNull(
         discovered?.takeIf { it > 0 }?.let { total ->
-            "已发现 $total 个 DEX" + (saved?.let { " · 已完整落盘 ${minOf(it, total)} 个" } ?: "")
+            "已发现 $total 个 DEX" +
+                (saved?.let { " · 已完整落盘 ${minOf(it, total)} 个" } ?: "") +
+                (rejected?.takeIf { it > 0 }?.let { " · 非目标 $it 个" } ?: "")
         },
         pending?.takeIf { it > 0 }?.let { "待拼装 $it 项" },
         rounds?.takeIf { it > 0 }?.let { "已扫描 $it 轮" },
@@ -110,7 +115,7 @@ class CaptureProgressTracker(val startedAt: Long, autoFix: Boolean) {
 
     fun event(stage: String?, now: Long, reason: String? = null, rounds: Long? = null,
         pending: Long? = null, repair: RepairWork? = null,
-        discovered: Long? = null, saved: Long? = null) {
+        discovered: Long? = null, saved: Long? = null, rejected: Long? = null) {
         if (stage == null || stage == "exit") return
         if (stage == "repair_work") {
             val previous = finalizing ?: return
@@ -144,6 +149,7 @@ class CaptureProgressTracker(val startedAt: Long, autoFix: Boolean) {
                 collecting = collecting.copy(stage = stage, reason = reason,
                     rounds = rounds ?: collecting.rounds, pending = pending ?: collecting.pending,
                     discovered = discovered ?: collecting.discovered,
+                    rejected = rejected ?: collecting.rejected,
                     saved = saved ?: collecting.saved)
             }
         }
