@@ -1516,6 +1516,16 @@ mod imp {
             failed_offset: Option<u32>,
             mut read: MemoryRead,
         ) {
+            // A rejected address is known not to be the target's code; keeping a
+            // partial copy of it would only add noise and an incomplete flag.
+            if self
+                .rejected_dex
+                .read()
+                .unwrap()
+                .contains_key(&(pid, begin))
+            {
+                return;
+            }
             read.resize_to(size as usize);
             self.incomplete
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -2169,6 +2179,10 @@ mod imp {
         }
 
         /// Appends one line to `skipped_dex.txt` for a DEX that was left out.
+        ///
+        /// Written once per address: the platform filter runs on every scan pass,
+        /// so an appending writer produced 630 lines for 82 addresses in a real
+        /// run and buried the actual result.
         fn note_skipped_dex(&self, begin: u64, size: u32, reason: &str) {
             let path = self.output_dir.join("skipped_dex.txt");
             let line = format!("0x{begin:x}\t{size}\t{reason}\n");
@@ -2202,7 +2216,12 @@ mod imp {
             use std::io::{Read, Write};
             use std::os::fd::AsRawFd;
             if let Some(reason) = self.should_skip_system(identity.pid, begin, size) {
-                self.note_skipped_dex(begin, size, &reason);
+                self.reject_dex(
+                    identity.pid,
+                    begin,
+                    size,
+                    &format!("platform mapping: {reason}"),
+                );
                 return Ok(());
             }
             let temp = self.output_dir.join(format!(
@@ -2449,7 +2468,14 @@ mod imp {
 
         fn preserve_pending(&self) {
             let pending = std::mem::take(&mut *self.pending_dex.write().unwrap());
+            // A half-received copy of a file that is not the target's code is not
+            // a partial result: it must not be preserved, counted or reported.
+            let rejected = self.rejected_dex.read().unwrap().clone();
             for ((pid, begin), entry) in pending {
+                if rejected.contains_key(&(pid, begin)) {
+                    let _ = fs::remove_file(&entry.path);
+                    continue;
+                }
                 self.incomplete
                     .store(true, std::sync::atomic::Ordering::Release);
                 let dir = self.output_dir.join("partial");
@@ -5112,6 +5138,26 @@ mod imp {
 
             // A rejected address is settled, so a run can finish with it present.
             assert_eq!(state.unsettled_dexes(&[]), 0);
+        }
+
+        #[test]
+        fn one_rejection_is_written_once_however_often_it_is_seen() {
+            // The platform filter runs on every scan pass. A real run produced 630
+            // lines for 82 addresses, which buried the result it was meant to explain.
+            let dir = tempfile::tempdir().unwrap();
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
+            for _ in 0..40 {
+                state.reject_dex(
+                    101,
+                    0x1000,
+                    512,
+                    "platform mapping: /system/framework/framework.jar",
+                );
+            }
+            state.reject_dex(101, 0x2000, 512, "declares no class of the target package");
+            let skipped = fs::read_to_string(dir.path().join("skipped_dex.txt")).unwrap();
+            assert_eq!(skipped.lines().count(), 2, "{skipped}");
+            assert!(skipped.contains("0x1000") && skipped.contains("0x2000"));
         }
 
         #[test]
