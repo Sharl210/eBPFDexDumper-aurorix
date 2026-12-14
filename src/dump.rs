@@ -796,6 +796,8 @@ mod imp {
     const LAYOUT_DEBUG_EVENT_SIZE: usize = 40;
     const NATIVE_BUFFER_EVENT_SIZE: usize = 32;
     const DEX_HEADER_FILE_SIZE_OFFSET: usize = 0x20;
+    /// The 20-byte SHA-1 a DEX carries over everything but its own header.
+    const DEX_SIGNATURE_RANGE: std::ops::Range<usize> = 12..32;
     const DEX_HEADER_SIZE_OFFSET: usize = 0x24;
     const DEX_HEADER_ENDIAN_TAG_OFFSET: usize = 0x28;
     const DEX_HEADER_MAP_OFF_OFFSET: usize = 0x34;
@@ -860,6 +862,16 @@ mod imp {
         native_buffer_scan: bool,
         native_elf_scan: bool,
         dex_cache: RwLock<HashMap<(u32, u64), PathBuf>>,
+        /// The 20-byte DEX signature of the file `dex_cache` points at.
+        ///
+        /// A DEX signature is a SHA-1 over everything but its own header, so two
+        /// identical signatures mean identical class tables, strings and code —
+        /// the difference between two DEXes is inside what it covers. Comparing
+        /// it to the first 32 bytes of the next scan's read proves the file did
+        /// not change without fetching or hashing the whole thing again. A map
+        /// scan re-reads every candidate on every round, so for a large app this
+        /// turns most of the repeated IO into one 32-byte read per address.
+        dex_signatures: RwLock<HashMap<(u32, u64), [u8; 20]>>,
         ambiguous_dex: RwLock<HashSet<(u32, u64)>>,
         native_elf_cache: RwLock<HashSet<(u32, u64)>>,
         dex_sizes: RwLock<HashMap<(u32, u64), u32>>,
@@ -1040,6 +1052,7 @@ mod imp {
                 native_buffer_scan,
                 native_elf_scan,
                 dex_cache: RwLock::new(HashMap::new()),
+                dex_signatures: RwLock::new(HashMap::new()),
                 ambiguous_dex: RwLock::new(HashSet::new()),
                 native_elf_cache: RwLock::new(HashSet::new()),
                 dex_sizes: RwLock::new(HashMap::new()),
@@ -1146,18 +1159,7 @@ mod imp {
             if !header.is_complete() {
                 return None;
             }
-            let file_size = validate_dex_header(&header.bytes)?;
-            // Never trust a header that disagrees with the mapping that produced
-            // it; a truncated or partially rewritten DEX must take the full path
-            // so it is preserved as a partial file rather than silently dropped.
-            if file_size != size {
-                return None;
-            }
-            let header = &header.bytes;
-            let layout = DexLayout::parse(header, file_size)?;
-            if !layout.is_sane() {
-                return None;
-            }
+            let layout = DexLayout::from_mapping(&header.bytes, size)?;
             let prefix = format!("L{}/", package.replace('.', "/"));
             match layout.declares_any(identity.pid, begin, &prefix) {
                 Some(true) => return None,
@@ -1170,6 +1172,51 @@ mod imp {
             } else {
                 format!("declares no class of the target package: {path}")
             })
+        }
+
+        /// Whether this address already holds exactly the bytes we saved.
+        ///
+        /// The map scan re-reads every candidate on every round, so without this
+        /// a large app is streamed out of the target and written through the FUSE
+        /// volume again and again while nothing changes. The DEX signature covers
+        /// everything except the header itself, so an unchanged file is proven by
+        /// one 112-byte read; the recorded length is checked too, since a torn
+        /// rewrite could keep a signature while changing the extent.
+        ///
+        /// `false` means "not proven unchanged", which sends the file down the
+        /// full capture path — the safe direction, because the slow path is what
+        /// saves a genuinely new version.
+        fn already_saved_unchanged(&self, pid: u32, begin: u64, size: u32) -> bool {
+            let key = (pid, begin);
+            let Some(saved) = self.dex_cache.read().unwrap().get(&key).cloned() else {
+                return false;
+            };
+            // A file saved before the signature table existed, or by a run whose
+            // header read failed, still has one on disk. Read it once and remember
+            // it: without this an address whose recording failed is re-read from
+            // the target on every round for the life of the run.
+            // The guard must be released before `record_dex_signature`, which
+            // takes the write side of this same lock.
+            let recorded = self.dex_signatures.read().unwrap().get(&key).copied();
+            let signature = match recorded {
+                Some(signature) => signature,
+                None => {
+                    self.record_dex_signature(key, &saved);
+                    let Some(signature) = self.dex_signatures.read().unwrap().get(&key).copied()
+                    else {
+                        return false;
+                    };
+                    signature
+                }
+            };
+            let header = read_remote_range(pid, begin, DEX_HEADER_SIZE);
+            if !header.is_complete() || header.bytes.len() < DEX_HEADER_SIZE as usize {
+                return false;
+            }
+            if !header_matches_saved_signature(&header.bytes, &signature) {
+                return false;
+            }
+            fs::metadata(&saved).is_ok_and(|meta| meta.len() == u64::from(size))
         }
 
         /// Records that an address is not the target's code, so the finish rule
@@ -1921,6 +1968,7 @@ mod imp {
                 }
                 self.quarantine_dex(pid, begin);
                 self.dex_cache.write().unwrap().remove(&key);
+                self.dex_signatures.write().unwrap().remove(&key);
                 self.dex_sizes.write().unwrap().remove(&key);
                 self.ambiguous_dex.write().unwrap().remove(&key);
                 self.method_sig_cache
@@ -1965,6 +2013,9 @@ mod imp {
             }
             let previous = self.dex_sizes.write().unwrap().insert((pid, begin), size);
             if previous.is_some_and(|old| old != size) {
+                // The recorded signature described a different extent, so the
+                // skip proof it would provide is no longer about this mapping.
+                self.dex_signatures.write().unwrap().remove(&(pid, begin));
                 self.quarantine_dex(pid, begin);
             }
         }
@@ -2096,6 +2147,8 @@ mod imp {
             cache.insert(key, path.clone());
             self.pending_dex.write().unwrap().remove(&key);
             self.note_output();
+            drop(cache);
+            self.record_dex_signature(key, &path);
             super::emit_jsonl_event(
                 "artifact",
                 serde_json::json!({"kind":"dex","path":path,"bytes":size,
@@ -2187,6 +2240,7 @@ mod imp {
                         .unwrap()
                         .retain(|(p, b, _), _| (*p, *b) != key);
                     cache.insert(key, file_name.clone());
+                    self.record_dex_signature(key, &file_name);
                     println!("Dex file saved to {}, size {}", file_name.display(), size);
                     super::emit_jsonl_event(
                         "artifact",
@@ -2209,6 +2263,28 @@ mod imp {
                     eprintln!("Write dexData failed for {}: {err}", file_name.display());
                 }
             }
+        }
+
+        /// Remembers the signature of the file just written, so the next round
+        /// can recognise it without reading it. Read back from the file rather
+        /// than taken from the caller's buffer: the file is what later rounds
+        /// compare against, and it must be described by its own bytes.
+        fn record_dex_signature(&self, key: (u32, u64), path: &std::path::Path) {
+            use std::io::Read as _;
+            let mut head = [0u8; 32];
+            let Ok(mut file) = fs::File::open(path) else {
+                return;
+            };
+            if file.read_exact(&mut head).is_err() {
+                return;
+            }
+            let Some(signature) = head
+                .get(DEX_SIGNATURE_RANGE)
+                .and_then(|sig| sig.try_into().ok())
+            else {
+                return;
+            };
+            self.dex_signatures.write().unwrap().insert(key, signature);
         }
 
         fn dex_content_hash(bytes: &[u8]) -> [u8; 20] {
@@ -2328,6 +2404,12 @@ mod imp {
                     size,
                     &format!("platform mapping: {reason}"),
                 );
+                return Ok(());
+            }
+            // Nothing to do when this address still holds the bytes already saved.
+            // Checked before ownership so an app's own large DEX also stops being
+            // streamed out again on every following round.
+            if self.already_saved_unchanged(identity.pid, begin, size) {
                 return Ok(());
             }
             // Decide ownership before the body is fetched. The classification at
@@ -2519,6 +2601,8 @@ mod imp {
             cache.insert(key, path.clone());
             self.pending_dex.write().unwrap().remove(&key);
             self.note_output();
+            drop(cache);
+            self.record_dex_signature(key, &path);
             super::emit_jsonl_event(
                 "artifact",
                 serde_json::json!({"kind":"dex","path":path,
@@ -4711,6 +4795,18 @@ mod imp {
         Some(text[..length].starts_with(prefix.as_bytes()))
     }
 
+    /// Whether a header read from the target carries the signature of what was
+    /// already written for that address.
+    ///
+    /// Split out so the comparison has one definition: the writer records the
+    /// signature of the bytes it actually stored, and this is the only reader of
+    /// the live header, so a mismatch here always means the mapping changed.
+    fn header_matches_saved_signature(header: &[u8], saved: &[u8; 20]) -> bool {
+        header
+            .get(DEX_SIGNATURE_RANGE)
+            .is_some_and(|signature| signature == saved)
+    }
+
     /// Fetches string items from one mapped DEX, one page at a time.
     ///
     /// A class table can name thousands of descriptors, and each is a separate
@@ -4720,6 +4816,7 @@ mod imp {
     struct DescriptorReader {
         pid: u32,
         begin: u64,
+        file_size: u32,
         wanted: u32,
         page: Vec<u8>,
         page_start: u32,
@@ -4731,10 +4828,11 @@ mod imp {
         /// descriptor that runs past it is simply read again from its own offset.
         const PAGE: u32 = 64 * 1024;
 
-        fn new(pid: u32, begin: u64, prefix: &str) -> Self {
+        fn new(pid: u32, begin: u64, file_size: u32, prefix: &str) -> Self {
             Self {
                 pid,
                 begin,
+                file_size,
                 // The descriptor's head is all the prefix test needs, plus the
                 // ULEB128 length that precedes it.
                 wanted: (prefix.len() + 8).min(u32::MAX as usize) as u32,
@@ -4746,7 +4844,12 @@ mod imp {
 
         fn matches(&mut self, offset: u32) -> Option<bool> {
             if !self.page_covers(offset) {
-                let read = read_remote_range(self.pid, self.begin + u64::from(offset), Self::PAGE);
+                // Stay inside the file. A descriptor near its end would otherwise
+                // ask for a page that runs past the mapping, fail the read, and
+                // send every such DEX down the slow path for no reason.
+                let available = self.file_size.checked_sub(offset)?;
+                let want = Self::PAGE.min(available);
+                let read = read_remote_range(self.pid, self.begin + u64::from(offset), want);
                 if !read.is_complete() {
                     return None;
                 }
@@ -4792,6 +4895,20 @@ mod imp {
     }
 
     impl DexLayout {
+        /// Reads the tables from a header read out of a live mapping.
+        ///
+        /// Rejects a header whose stated size disagrees with the region the map
+        /// scan handed over: a truncated or half-rewritten DEX must take the full
+        /// capture path, so it is preserved as a partial file rather than dropped.
+        fn from_mapping(header: &[u8], mapped_size: u32) -> Option<Self> {
+            let file_size = validate_dex_header(header)?;
+            if file_size != mapped_size {
+                return None;
+            }
+            let layout = Self::parse(header, file_size)?;
+            layout.is_sane().then_some(layout)
+        }
+
         /// Reads the tables from a header that `validate_dex_header` accepted.
         fn parse(header: &[u8], file_size: u32) -> Option<Self> {
             Some(Self {
@@ -4812,9 +4929,16 @@ mod imp {
         }
 
         fn is_sane(&self) -> bool {
-            self.contains(self.type_ids_off, u64::from(self.type_ids_size) * 4)
-                && self.contains(self.string_ids_off, u64::from(self.string_ids_size) * 4)
-                && self.contains(self.class_defs_off, u64::from(self.class_defs_size) * 32)
+            self.contains(
+                self.type_ids_off,
+                u64::from(self.type_ids_size).saturating_mul(4),
+            ) && self.contains(
+                self.string_ids_off,
+                u64::from(self.string_ids_size).saturating_mul(4),
+            ) && self.contains(
+                self.class_defs_off,
+                u64::from(self.class_defs_size).saturating_mul(32),
+            )
         }
 
         /// Whether any class definition names a descriptor under `prefix`.
@@ -4828,16 +4952,25 @@ mod imp {
         /// outside its table, or a stop request. Callers must treat that as "keep
         /// going the slow way", never as a verdict.
         fn declares_any(&self, pid: u32, begin: u64, prefix: &str) -> Option<bool> {
-            let string_ids =
-                self.fetch(pid, begin, self.string_ids_off, self.string_ids_size * 4)?;
-            let type_ids = self.fetch(pid, begin, self.type_ids_off, self.type_ids_size * 4)?;
+            let string_ids = self.fetch(
+                pid,
+                begin,
+                self.string_ids_off,
+                self.string_ids_size.saturating_mul(4),
+            )?;
+            let type_ids = self.fetch(
+                pid,
+                begin,
+                self.type_ids_off,
+                self.type_ids_size.saturating_mul(4),
+            )?;
             let class_defs = self.fetch(
                 pid,
                 begin,
                 self.class_defs_off,
                 self.class_defs_size.saturating_mul(32),
             )?;
-            let mut descriptors = DescriptorReader::new(pid, begin, prefix);
+            let mut descriptors = DescriptorReader::new(pid, begin, self.file_size, prefix);
             for index in 0..self.class_defs_size {
                 if !keep_running() {
                     return None;
@@ -5563,7 +5696,7 @@ mod imp {
         fn descriptor_page_is_reused_while_the_offset_stays_inside_it() {
             // Thousands of descriptors share a page; re-reading each one would
             // make the pre-check cost more than the read it replaces.
-            let mut reader = DescriptorReader::new(1, 0, "Lcom/example/app/");
+            let mut reader = DescriptorReader::new(1, 0, 0x100000, "Lcom/example/app/");
             reader.page = vec![0u8; DescriptorReader::PAGE as usize];
             reader.page_start = 0x1000;
             assert!(reader.page_covers(0x1000));
@@ -5572,6 +5705,50 @@ mod imp {
             assert!(!reader.page_covers(0x0fff));
             let near_end = DescriptorReader::PAGE - 1;
             assert!(!reader.page_covers(0x1000 + near_end));
+        }
+
+        #[test]
+        fn a_saved_dex_is_only_skipped_on_a_matching_signature() {
+            // The skip proof is one comparison, and every way of failing it must
+            // land on "not proven": a changed signature, a short header, or a
+            // header with no signature field at all.
+            let mut header = owned_dex("Lcom/example/app/MainActivity;");
+            let saved: [u8; 20] = header[DEX_SIGNATURE_RANGE].try_into().unwrap();
+            assert!(header_matches_saved_signature(&header, &saved));
+
+            let mut changed = saved;
+            changed[0] ^= 0xff;
+            assert!(!header_matches_saved_signature(&header, &changed));
+            assert!(!header_matches_saved_signature(&header[..16], &saved));
+            assert!(!header_matches_saved_signature(&[], &saved));
+
+            // Rewriting the signature is what a repacked DEX does; the recorded
+            // one must stop matching rather than silently keep the old verdict.
+            header[12] ^= 0xff;
+            assert!(!header_matches_saved_signature(&header, &saved));
+        }
+
+        #[test]
+        fn a_missing_recorded_signature_is_rebuilt_from_the_file_on_disk() {
+            // Recording happens by reading the file back, so it can fail on its
+            // own while the file itself was written. An address whose recording
+            // failed must not then be re-read from the target every round for the
+            // rest of the run; the file still describes it.
+            let dir = tempfile::tempdir().unwrap();
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
+            let bytes = owned_dex("Lcom/example/app/MainActivity;");
+            let path = dir.path().join("dex_1_1000_98.dex");
+            fs::write(&path, &bytes).unwrap();
+            let key = (1u32, 0x1000u64);
+            state.dex_cache.write().unwrap().insert(key, path.clone());
+            assert!(!state.dex_signatures.read().unwrap().contains_key(&key));
+            // pid 0 has no maps, so the comparison cannot be proven and the answer
+            // stays "not proven"; what matters is that the table was repopulated.
+            assert!(!state.already_saved_unchanged(1, 0x1000, bytes.len() as u32));
+            assert_eq!(
+                state.dex_signatures.read().unwrap().get(&key).copied(),
+                Some(<[u8; 20]>::try_from(&bytes[DEX_SIGNATURE_RANGE]).unwrap())
+            );
         }
 
         #[test]
