@@ -17,25 +17,30 @@ class CaptureModeTest {
     @Test fun everyRadioChoiceMapsToTheRunnerCliValue() {
         assertEquals(
             "full",
-            CaptureMode.fromRadioButtonId(10, 10, 11, 12).cliValue,
+            CaptureMode.fromRadioButtonId(10, 10, 11, 12, 13).cliValue,
         )
         assertEquals(
             "lifecycle",
-            CaptureMode.fromRadioButtonId(11, 10, 11, 12).cliValue,
+            CaptureMode.fromRadioButtonId(11, 10, 11, 12, 13).cliValue,
+        )
+        assertEquals(
+            "minimal",
+            CaptureMode.fromRadioButtonId(13, 10, 11, 12, 13).cliValue,
         )
         assertEquals(
             "maps-only",
-            CaptureMode.fromRadioButtonId(12, 10, 11, 12).cliValue,
+            CaptureMode.fromRadioButtonId(12, 10, 11, 12, 13).cliValue,
         )
         assertEquals(
             "full",
-            CaptureMode.fromRadioButtonId(-1, 10, 11, 12).cliValue,
+            CaptureMode.fromRadioButtonId(-1, 10, 11, 12, 13).cliValue,
         )
     }
 
     @Test fun persistedModeRestoresTheSameRadioChoice() {
-        assertEquals(10, CaptureMode.FULL.radioButtonId(10, 11, 12))
-        assertEquals(11, CaptureMode.LIFECYCLE.radioButtonId(10, 11, 12))
-        assertEquals(12, CaptureMode.MAPS_ONLY.radioButtonId(10, 11, 12))
+        assertEquals(10, CaptureMode.FULL.radioButtonId(10, 11, 12, 13))
+        assertEquals(11, CaptureMode.LIFECYCLE.radioButtonId(10, 11, 12, 13))
+        assertEquals(13, CaptureMode.MINIMAL.radioButtonId(10, 11, 12, 13))
+        assertEquals(12, CaptureMode.MAPS_ONLY.radioButtonId(10, 11, 12, 13))
     }
 }
