@@ -187,8 +187,11 @@ class CaptureProgressTracker(val startedAt: Long, autoFix: Boolean) {
             if (index >= 0 && index != count) return
             finalizing = CaptureProgress(true, if (index == count) count + 1 else count,
                 checkpoints.size, stage, previous?.startedAt ?: now, previous?.reason ?: reason,
-                // A new checkpoint means the previous step's file list is over.
-                repair = previous?.repair?.takeIf { stage == "repair" },
+                // The repair count survives a checkpoint change on purpose: the
+                // finished repair is what the result page reports, and clearing it
+                // here dropped that result. The per-file step does not survive: it
+                // belongs to the stage that just ended.
+                repair = previous?.repair,
                 sessionStartedAt = startedAt)
             return
         }
