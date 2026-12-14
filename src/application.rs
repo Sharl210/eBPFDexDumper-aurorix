@@ -413,7 +413,7 @@ mod tests {
 
     #[test]
     fn a_package_without_any_application_subclass_gets_the_default() {
-        // yiyuan.boost-style packages define no Application subclass anywhere.
+        // A sample package of this shape defines no Application subclass anywhere.
         // The captured class tables prove the absence by construction; the
         // verdict must be the framework default, not "insufficient data" —
         // that verdict is for packages that DO define an entry but whose
