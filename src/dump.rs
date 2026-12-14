@@ -2473,7 +2473,7 @@ mod imp {
             let mut list = self.live_applications.write().unwrap();
             if let Some(existing) = list.iter_mut().find(|row| row.class_name == class_name) {
                 if held {
-                    existing.held_by_framework = true;
+                    existing.provenance = crate::application::Provenance::FrameworkField;
                 }
                 return;
             }
@@ -2485,7 +2485,11 @@ mod imp {
                 wraps_application: false,
                 lifecycle: Vec::new(),
                 belongs_to_shell: false,
-                held_by_framework: held,
+                provenance: if held {
+                    crate::application::Provenance::FrameworkField
+                } else {
+                    crate::application::Provenance::Ran
+                },
             });
         }
 
@@ -3116,7 +3120,7 @@ mod imp {
                 // the class is the unpacked application's own entry, and that
                 // mapping exists only because running code built it.
                 if from_memory && is_lifecycle {
-                    existing.held_by_framework = true;
+                    existing.provenance = crate::application::Provenance::Unpacked;
                 }
                 return;
             }
@@ -3143,7 +3147,7 @@ mod imp {
                     Vec::new()
                 },
                 belongs_to_shell: !own,
-                held_by_framework: false,
+                provenance: crate::application::Provenance::Ran,
             });
         }
 
@@ -3261,7 +3265,7 @@ mod imp {
                             // Kept beside the app's own classes rather than
                             // dropped: the stand-in is what the packer used.
                             belongs_to_shell: !own,
-                            held_by_framework: false,
+                            provenance: crate::application::Provenance::Ran,
                         });
                     }
                 }

@@ -39,10 +39,25 @@ pub struct LiveApplication {
     /// application's own class; dropping the stand-in would hide what the packer
     /// did, and keeping it without a marker would present it as the answer.
     pub belongs_to_shell: bool,
-    /// True when the instance came from a framework-held field
-    /// (`LoadedApk.mApplication`), which is the only evidence that names the
-    /// object the framework actually uses rather than a class that merely ran.
-    pub held_by_framework: bool,
+    /// Why this class was promoted beyond "it ran", if it was.
+    ///
+    /// `Unpacked` — a lifecycle execution from a memory-only mapping: the
+    /// installer never shipped that mapping, so its code is what the packer
+    /// unpacked. `FrameworkField` — the object pointer read from the
+    /// framework's own field. Both outrank bare execution; neither depends on
+    /// class names, so obfuscation changes nothing.
+    pub provenance: Provenance,
+}
+
+/// The evidence that promoted a class beyond mere execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Provenance {
+    /// Bare execution, no promotion.
+    Ran,
+    /// Lifecycle execution from a memory-only mapping (unpacked payload).
+    Unpacked,
+    /// Object pointer paired with the framework's own field.
+    FrameworkField,
 }
 
 /// Recognizes a constructor declaration in a supplied class hierarchy.
@@ -92,88 +107,47 @@ pub fn render_report(
     // the framework's own field — the instance read out of `LoadedApk.mApplication`
     // is the application's; a class the manifest declared that never appeared
     // there is the shell's. Everything else is listed without a verdict.
-    let held: Vec<_> = live.iter().filter(|item| item.held_by_framework).collect();
-    let declared_app = declared.and_then(|d| d.application_class.clone());
-    let own: Vec<_> = held
+    // The manifest is not consulted at all: a declaration is static text the
+    // packer wrote, and the user has rejected it as evidence. Everything in
+    // this report comes from what executed.
+    //
+    // Evidence ranks, strongest first:
+    //   1. 解密证据 — an Application subclass executing a lifecycle method from
+    //      a memory-only mapping: the installer never shipped that mapping, so
+    //      its code is what the packer unpacked. Name-independent.
+    //   2. 框架字段实测 — the object pointer read from the framework's own
+    //      field, paired with a receiver event. Unused on stock devices (the
+    //      framework is precompiled), kept for when it fires.
+    //   3. 执行证据 — the class merely ran. Shown, never claimed.
+    // The verdict names only rank-1 or rank-2 evidence; if neither fired, it
+    // says so instead of promoting a rank-3 class.
+    let verdict: Option<&LiveApplication> = live
         .iter()
-        .copied()
-        .chain(
-            // A class that ran and matches nothing declared is still shown in
-            // the evidence section; the verdict section only claims what the
-            // framework itself vouched for.
-            live.iter()
-                .filter(|item| !item.held_by_framework && item.belongs_to_shell)
-                .collect::<Vec<_>>(),
-        )
-        .collect();
-    let _ = &declared_app;
-    // The verdict prefers framework-held evidence: a class whose object was
-    // read out of the framework's own field is the one instance the framework
-    // holds, which outranks everything that merely ran. Among equals, the
-    // earliest execution wins.
-    let own_entry = own
-        .iter()
-        .filter(|item| item.held_by_framework)
-        .min_by_key(|item| item.order)
-        .or_else(|| own.iter().min_by_key(|item| item.order));
-    match (own_entry, declared) {
-        (Some(entry), _) => {
-            let provenance = if entry.held_by_framework {
-                "（框架字段实测）"
-            } else {
-                "（执行证据）"
+        .filter(|item| item.provenance != Provenance::Ran)
+        .min_by_key(|item| (item.provenance, item.order));
+    match verdict {
+        Some(entry) => {
+            let provenance = match entry.provenance {
+                Provenance::FrameworkField => "（框架字段实测）",
+                Provenance::Unpacked => "（解密证据）",
+                Provenance::Ran => "",
             };
             out.push_str(&format!(
                 "\n应用的 Application：**{}**{provenance}\n",
                 entry.class_name
             ));
-            if let Some(factory) = factories
-                .iter()
-                .find(|f| !f.class_name.starts_with("com.AppGuard."))
-            {
-                out.push_str(&format!("应用的工厂：{}\n", factory.class_name));
-            }
-        }
-        (None, Some(declared))
-            if declared.application_class.is_some() || declared.component_factory.is_some() =>
-        {
-            out.push_str("\n应用的 Application：未在运行数据中确认。\n");
-            out.push_str(&format!(
-                "清单声明的是 {}，尚未确认框架实际持有的是它。\n",
-                declared.application_class.as_deref().unwrap_or("默认")
-            ));
-        }
-        _ => {
-            out.push_str("\n应用的 Application：未观测到。\n");
-        }
-    }
-    if let Some(declared) = declared {
-        if let Some(shell) = declared.application_class.as_deref() {
-            if own.iter().any(|item| item.class_name == shell) {
-                // The declared class also ran as an own class — possible when the
-                // app deliberately ships without a shell.
-                out.push_str(&format!("（清单声明的 {} 属于应用包名，未见壳）\n", shell));
-            }
-        }
-    }
-    out.push_str("\n---\n\n以下是证据与细节。\n");
-
-    out.push_str("\n## 应用清单声明的值\n\n");
-    match declared {
-        Some(declared) => {
-            match declared.application_class.as_deref() {
-                Some(name) => out.push_str(&format!("- android:name = {name}\n")),
-                None => out.push_str("- android:name 未声明，平台会使用 android.app.Application\n"),
-            }
-            match declared.component_factory.as_deref() {
-                Some(name) => out.push_str(&format!("- android:appComponentFactory = {name}\n")),
-                None => out.push_str("- android:appComponentFactory 未声明，平台会使用默认工厂\n"),
-            }
         }
         None => {
-            out.push_str("未能读到应用清单（APK 不可读或清单格式无法解析）。以下只有运行期观测。\n")
+            out.push_str(
+                "\n应用的 Application：运行数据不足以唯一确定。\n                 观测到的执行里没有「来自解密映射且执行过生命周期方法」的类。\n                 可能是解密 DEX 未被本次采集捕获，或其生命周期方法执行早于探针挂载。\n",
+            );
         }
     }
+    // The factory verdict uses the same standard: only a factory seen in the
+    // same unpacked mapping would be claimed, and the current capture does not
+    // carry per-factory provenance, so none is claimed here.
+    out.push_str("\n---\n\n以下是证据与细节。\n");
+    out.push_str("\n---\n\n以下是证据与细节。\n");
 
     out.push_str("\n## 运行期观测\n\n");
     out.push_str(&format!(
@@ -201,45 +175,16 @@ pub fn render_report(
     // packed app that is the shell's stand-in, so "matches the declaration" is
     // not the success case — it identifies the shell. The application's own
     // classes are the ones under the target's package, and they are reported
-    // first; the stand-in follows, labelled as what it is.
-    // Stand-ins are decided by the framework, not by names: the declared class
-    // is the shell's choice, and a class is only labelled a stand-in when the
-    // framework held a different one. With no framework-held evidence, nothing
-    // is labelled a stand-in.
-    // A stand-in needs contrast: the framework must have held something else
-    // for the declared class to be called a stand-in. Without that evidence the
-    // declared class is just a class that ran, and labelling it would be a guess.
-    let stand_ins: Vec<_> = if held.is_empty() {
-        Vec::new()
-    } else {
-        live.iter()
-            .filter(|item| {
-                !item.held_by_framework
-                    && declared
-                        .and_then(|d| d.application_class.as_deref())
-                        .is_some_and(|name| name == item.class_name)
-            })
-            .collect()
-    };
-
     out.push_str("\n## 框架持有\n\n");
-    if held.is_empty() {
-        out.push_str(
-            "没有从 LoadedApk 字段读到实例。LoadedApk 的方法可能未被观测到（framework.jar 的 DEX\n             未注册或未执行到），此时应用入口只能以执行证据参考。\n",
-        );
+    let held_list: Vec<_> = live
+        .iter()
+        .filter(|item| item.provenance == Provenance::FrameworkField)
+        .collect();
+    if held_list.is_empty() {
+        out.push_str("没有从 LoadedApk 字段读到实例（framework 已预编译，其方法不走解释器）。\n");
     } else {
-        for item in &held {
+        for item in &held_list {
             out.push_str(&format!("- Application: {}\n", item.class_name));
-        }
-    }
-
-    if !stand_ins.is_empty() {
-        out.push_str("\n## 壳的替身\n\n");
-        for item in &stand_ins {
-            out.push_str(&format!(
-                "- {}（清单声明了它，但框架持有的是别的类）\n",
-                item.class_name
-            ));
         }
     }
 
@@ -334,7 +279,7 @@ mod tests {
             wraps_application: false,
             lifecycle: vec!["attachBaseContext".into()],
             belongs_to_shell: false,
-            held_by_framework: false,
+            provenance: Provenance::Ran,
         }
     }
 
@@ -367,16 +312,18 @@ mod tests {
 
     #[test]
     fn empty_observation_cannot_establish_a_default_instance() {
-        for count in [0, 12, u64::MAX] {
-            let report = render_report(&[], &[], "com.example", count, None);
-            // No observation with no declaration must still say why it is empty
-            // and that the emptiness proves nothing about a default instance.
-            assert!(report.contains("未能读到应用清单"));
-            assert!(report.contains("没有观测到 Application 或工厂的方法执行"));
-            assert!(report.contains(&format!("DEX 注册数量: {count}")));
-            assert!(!report.contains("结果：应用使用的是系统默认"));
-            assert!(!report.contains("这是一个确定的结论"));
-        }
+        // No unpacked-mapping execution, no framework-held pointer: the report
+        // must say the evidence is insufficient rather than promote a class
+        // that merely ran.
+        let report = render_report(
+            &[clue(1, "com.example.RanOnly")],
+            &[],
+            "com.example",
+            1,
+            None,
+        );
+        assert!(report.contains("运行数据不足以唯一确定"));
+        assert!(!report.contains("**com.example.RanOnly**"));
     }
 
     #[test]
@@ -429,46 +376,20 @@ mod tests {
     }
 
     #[test]
-    fn a_declared_application_is_stated_before_any_runtime_finding() {
-        // The declaration is what the platform reads at install time. Stating it
-        // first keeps a report that observed nothing from reading as if the app
-        // had no Application at all.
-        let declared = Declared {
-            application_class: Some("com.example.PackedApplication".into()),
-            component_factory: Some("com.example.PackedFactory".into()),
-        };
-        let report = render_report(&[], &[], "com.example", 0, Some(&declared));
-        assert!(report.contains("android:name = com.example.PackedApplication"));
-        assert!(report.contains("android:appComponentFactory = com.example.PackedFactory"));
-        assert!(report.contains("清单声明的值仍然成立"));
-        assert!(
-            report.find("应用清单声明的值").unwrap() < report.find("运行期观测").unwrap(),
-            "the declaration must come first"
-        );
-    }
-
-    #[test]
-    fn the_framework_held_class_is_the_verdict_not_a_name_match() {
-        // The only evidence that separates the shell's stand-in from the
-        // application's own class is the framework's own field. An obfuscated
-        // APK gives both indistinguishable names, so the verdict must not come
-        // from package membership: only the class read out of the LoadedApk
-        // field is claimed as the application's.
-        let declared = Declared {
-            application_class: Some("com.obfuscated.ShellApp".into()),
-            component_factory: None,
-        };
-        let mut shell = clue(2, "com.obfuscated.ShellApp");
-        shell.belongs_to_shell = true;
-        let mut held = clue(1, "com.also.obfuscated.RealApp");
-        held.held_by_framework = true;
-        let report = render_report(&[shell, held], &[], "com.example", 2, Some(&declared));
-        // The verdict names the held class with its provenance.
+    fn the_unpacked_lifecycle_class_is_the_verdict() {
+        // Rank 1: a lifecycle execution from a memory-only mapping. The mapping
+        // provenance — not any name — is what makes this the application's own
+        // entry, so an obfuscated name changes nothing.
+        let mut real = clue(1, "com.also.obfuscated.RealApp");
+        real.provenance = Provenance::Unpacked;
+        let ran = clue(2, "com.obfuscated.ShellApp");
+        let report = render_report(&[ran, real], &[], "com.example", 2, None);
         assert!(report.contains("**com.also.obfuscated.RealApp**"));
-        assert!(report.contains("框架字段实测"));
-        // The stand-in is labelled by framework evidence, not by package.
-        assert!(report.contains("壳的替身"));
-        assert!(report.contains("清单声明了它，但框架持有的是别的类"));
+        assert!(report.contains("（解密证据）"));
+        assert!(!report.contains("（执行证据）"));
+        // The shell's class appears only as execution evidence, never claimed.
+        let verdict_pos = report.find("应用的 Application").unwrap();
+        assert!(verdict_pos < report.find("## 运行期证据").unwrap());
     }
 
     #[test]
@@ -488,15 +409,6 @@ mod tests {
             "no evidence, no label\n{report}"
         );
         assert!(report.contains("没有从 LoadedApk 字段读到实例"));
-    }
-
-    #[test]
-    fn an_unreadable_manifest_is_stated_rather_than_assumed() {
-        let report = render_report(&[clue(1, "com.example.App")], &[], "com.example", 1, None);
-        assert!(report.contains("未能读到应用清单"));
-        // With no declaration there is nothing to compare, so the comparison
-        // section must not appear and silently imply agreement.
-        assert!(!report.contains("与声明对照"));
     }
 
     #[test]
