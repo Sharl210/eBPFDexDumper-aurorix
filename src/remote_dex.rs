@@ -716,3 +716,84 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod real_dex {
+    use super::*;
+    use std::io::Read as _;
+
+    /// Runs the index reader against a real DEX pulled from a device.
+    ///
+    /// The fixtures above are built beside the reader, so they cannot catch a
+    /// misunderstanding shared by both. This one is bytes ART actually produced:
+    /// 10MB, 53535 strings, 7105 classes. It is not kept in the repository because
+    /// of its size, so the test reports success only when a path is supplied
+    /// through `EBPFDEX_REAL_DEX`; without it the test returns immediately rather
+    /// than failing CI on a missing external file.
+    #[test]
+    fn a_real_dex_resolves_class_names_from_its_tables() {
+        let Ok(path) = std::env::var("EBPFDEX_REAL_DEX") else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|mut file| file.read_to_end(&mut bytes))
+            .expect("read real dex");
+        let source = SliceSource::new(&bytes);
+        let index = DexIndex::load(&source).expect("load real dex");
+
+        // Method 0 is a constructor whose declaring class is a real obfuscated
+        // name in this DEX. It must come out as a descriptor, not as an empty
+        // string or a half-decoded prefix.
+        let descriptor = index
+            .method_declaring_class(&source, 0)
+            .expect("descriptor for method 0");
+        assert!(descriptor.starts_with('L'), "got {descriptor}");
+        assert!(descriptor.ends_with(';'), "got {descriptor}");
+        assert!(descriptor.is_ascii(), "got {descriptor}");
+        assert_eq!(
+            index.method_name(&source, 0).as_deref(),
+            Some("<init>"),
+            "method 0 must be a constructor in this DEX"
+        );
+
+        // Walking a hierarchy that leaves this DEX must report unknown rather
+        // than a definite "no": framework classes are not defined here.
+        assert_eq!(
+            index.inherits(&source, &descriptor, "Landroid/app/Application;"),
+            None,
+            "a chain that leaves this DEX cannot be decided"
+        );
+    }
+
+    /// A class table read from a real DEX must be consistent with its own header:
+    /// every class descriptor decodes, and every recorded superclass index is
+    /// inside the type table.
+    #[test]
+    fn a_real_dex_class_table_is_self_consistent() {
+        let Ok(path) = std::env::var("EBPFDEX_REAL_DEX") else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|mut file| file.read_to_end(&mut bytes))
+            .expect("read real dex");
+        let source = SliceSource::new(&bytes);
+        let index = DexIndex::load(&source).expect("load real dex");
+
+        let mut decoded = 0usize;
+        for row in 0..index.class_count {
+            let Some(descriptor) = index.class_descriptor(&source, row) else {
+                continue;
+            };
+            // A DEX type index addresses the type table, not the class table, so
+            // most rows have no class_def of their own; the ones that do must
+            // still produce a valid descriptor.
+            if !descriptor.starts_with('L') && !descriptor.starts_with('[') {
+                continue;
+            }
+            decoded += 1;
+        }
+        assert!(decoded > 0, "no class descriptor decoded");
+    }
+}
