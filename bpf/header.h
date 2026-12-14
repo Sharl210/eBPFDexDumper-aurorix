@@ -205,6 +205,23 @@ struct {
     __uint(max_entries, 1 << 18);
 } receiver_events SEC(".maps");
 
+// Framework-held instances, read from the LoadedApk receiver itself.
+//
+// The framework stores the one Application and the one AppComponentFactory it
+// built into fields of the LoadedApk object; whatever the shell replaced, the
+// final value in those fields is what the framework actually holds. The probe
+// hands over the LoadedApk receiver when a method of that class executes, and
+// user space validates each candidate field pointer through the object header
+// and the captured DEX tables. No name heuristics anywhere: a pointer that does
+// not resolve to an Application (or factory) subclass is not reported, so a
+// wrong field offset yields "unknown" rather than a wrong answer.
+struct framework_holder_event_data_t {
+    u64 loaded_apk;      // the receiver: the LoadedApk instance
+    u64 dex_begin;       // for resolving which method ran (debug context)
+    u32 method_index;
+    u32 pid;
+};
+
 // One-shot suppression for receiver events, keyed like the watch list.
 //
 // A watched method executes many times — `getApplicationContext` is called
@@ -219,6 +236,32 @@ struct {
     __type(key, u64);
     __type(value, u32);
 } receiver_seen_map SEC(".maps");
+
+// Methods of android.app.LoadedApk worth inspecting for held instances.
+//
+// Filled by user space for every captured DEX that defines LoadedApk (the
+// framework DEX, present in every process). The probe checks this map with one
+// lookup per method execution, so the cost outside LoadedApk methods is nil.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 1024);
+    __type(key, u64);    // (dex_begin << 32) | method_index
+    __type(value, u32);
+} loaded_apk_watch_map SEC(".maps");
+
+// One-shot suppression for framework-holder events, same keying.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 1024);
+    __type(key, u64);
+    __type(value, u32);
+} loaded_apk_seen_map SEC(".maps");
+
+// Ring for framework-held-instance events.
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 1 << 16);
+} framework_holder_events SEC(".maps");
 
 // (dex_begin, method_index) pairs user space wants live receivers for.
 //

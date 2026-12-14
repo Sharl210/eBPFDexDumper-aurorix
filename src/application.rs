@@ -39,6 +39,10 @@ pub struct LiveApplication {
     /// application's own class; dropping the stand-in would hide what the packer
     /// did, and keeping it without a marker would present it as the answer.
     pub belongs_to_shell: bool,
+    /// True when the instance came from a framework-held field
+    /// (`LoadedApk.mApplication`), which is the only evidence that names the
+    /// object the framework actually uses rather than a class that merely ran.
+    pub held_by_framework: bool,
 }
 
 /// Recognizes a constructor declaration in a supplied class hierarchy.
@@ -82,16 +86,47 @@ pub fn render_report(
     // The verdict comes first: which class is the application's own entry, and
     // whether the shell's stand-in was declared instead. Everything after the
     // divider is evidence for that verdict, for the reader who wants it.
-    let (own, stand_ins): (Vec<_>, Vec<_>) = live.iter().partition(|item| !item.belongs_to_shell);
-    // The entry is the class that ran first, not the first in any list: the
-    // report's verdict must not depend on caller-side ordering.
+    // Package membership no longer decides anything: an obfuscated APK gives
+    // the shell and the application indistinguishable names. The only evidence
+    // that separates the shell's stand-in from the application's own class is
+    // the framework's own field — the instance read out of `LoadedApk.mApplication`
+    // is the application's; a class the manifest declared that never appeared
+    // there is the shell's. Everything else is listed without a verdict.
+    let held: Vec<_> = live.iter().filter(|item| item.held_by_framework).collect();
+    let declared_app = declared.and_then(|d| d.application_class.clone());
+    let own: Vec<_> = held
+        .iter()
+        .copied()
+        .chain(
+            // A class that ran and matches nothing declared is still shown in
+            // the evidence section; the verdict section only claims what the
+            // framework itself vouched for.
+            live.iter()
+                .filter(|item| !item.held_by_framework && item.belongs_to_shell)
+                .collect::<Vec<_>>(),
+        )
+        .collect();
+    let _ = &declared_app;
+    // The verdict prefers framework-held evidence: a class whose object was
+    // read out of the framework's own field is the one instance the framework
+    // holds, which outranks everything that merely ran. Among equals, the
+    // earliest execution wins.
     let own_entry = own
         .iter()
+        .filter(|item| item.held_by_framework)
         .min_by_key(|item| item.order)
-        .or_else(|| own.first());
+        .or_else(|| own.iter().min_by_key(|item| item.order));
     match (own_entry, declared) {
         (Some(entry), _) => {
-            out.push_str(&format!("\n应用的 Application：**{}**\n", entry.class_name));
+            let provenance = if entry.held_by_framework {
+                "（框架字段实测）"
+            } else {
+                "（执行证据）"
+            };
+            out.push_str(&format!(
+                "\n应用的 Application：**{}**{provenance}\n",
+                entry.class_name
+            ));
             if let Some(factory) = factories
                 .iter()
                 .find(|f| !f.class_name.starts_with("com.AppGuard."))
@@ -104,7 +139,7 @@ pub fn render_report(
         {
             out.push_str("\n应用的 Application：未在运行数据中确认。\n");
             out.push_str(&format!(
-                "清单声明的是 {}（这是壳的替身，不是应用的入口）。\n",
+                "清单声明的是 {}，尚未确认框架实际持有的是它。\n",
                 declared.application_class.as_deref().unwrap_or("默认")
             ));
         }
@@ -167,44 +202,44 @@ pub fn render_report(
     // not the success case — it identifies the shell. The application's own
     // classes are the ones under the target's package, and they are reported
     // first; the stand-in follows, labelled as what it is.
-    let own_factories: Vec<_> = factories.iter().collect();
+    // Stand-ins are decided by the framework, not by names: the declared class
+    // is the shell's choice, and a class is only labelled a stand-in when the
+    // framework held a different one. With no framework-held evidence, nothing
+    // is labelled a stand-in.
+    // A stand-in needs contrast: the framework must have held something else
+    // for the declared class to be called a stand-in. Without that evidence the
+    // declared class is just a class that ran, and labelling it would be a guess.
+    let stand_ins: Vec<_> = if held.is_empty() {
+        Vec::new()
+    } else {
+        live.iter()
+            .filter(|item| {
+                !item.held_by_framework
+                    && declared
+                        .and_then(|d| d.application_class.as_deref())
+                        .is_some_and(|name| name == item.class_name)
+            })
+            .collect()
+    };
 
-    out.push_str("\n## 应用自己的类\n\n");
-    if own.is_empty() && own_factories.is_empty() {
+    out.push_str("\n## 框架持有\n\n");
+    if held.is_empty() {
         out.push_str(
-            "没有在运行数据里找到属于应用包名的 Application 或工厂类。\n             如果清单声明的是壳的类（见上），说明真正的应用类还没有被加载，\n             或者解密后的 DEX 没有被本次采集抓到。\n",
+            "没有从 LoadedApk 字段读到实例。LoadedApk 的方法可能未被观测到（framework.jar 的 DEX\n             未注册或未执行到），此时应用入口只能以执行证据参考。\n",
         );
     } else {
-        for item in &own {
-            out.push_str(&format!(
-                "- {}（继承链: {}）\n",
-                item.class_name,
-                if item.chain.is_empty() {
-                    "未解析".to_owned()
-                } else {
-                    item.chain.join(" → ")
-                }
-            ));
-        }
-        for item in &own_factories {
-            out.push_str(&format!("- 工厂 {}\n", item.class_name));
+        for item in &held {
+            out.push_str(&format!("- Application: {}\n", item.class_name));
         }
     }
 
     if !stand_ins.is_empty() {
         out.push_str("\n## 壳的替身\n\n");
         for item in &stand_ins {
-            let declared_note = declared
-                .and_then(|d| d.application_class.as_deref())
-                .map(|name| {
-                    if name == item.class_name.as_str() {
-                        "（清单声明的正是它）".to_owned()
-                    } else {
-                        format!("（清单声明的是 {}）", name)
-                    }
-                })
-                .unwrap_or_default();
-            out.push_str(&format!("- {}{}\n", item.class_name, declared_note));
+            out.push_str(&format!(
+                "- {}（清单声明了它，但框架持有的是别的类）\n",
+                item.class_name
+            ));
         }
     }
 
@@ -299,6 +334,7 @@ mod tests {
             wraps_application: false,
             lifecycle: vec!["attachBaseContext".into()],
             belongs_to_shell: false,
+            held_by_framework: false,
         }
     }
 
@@ -412,40 +448,46 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_stand_in_is_labelled_as_the_shell_not_as_the_answer() {
-        // The manifest names the stand-in a packer registered; presenting it as
-        // "matching the declaration" would make the shell look like the answer.
-        // It must appear under its own heading, tied back to the declaration.
+    fn the_framework_held_class_is_the_verdict_not_a_name_match() {
+        // The only evidence that separates the shell's stand-in from the
+        // application's own class is the framework's own field. An obfuscated
+        // APK gives both indistinguishable names, so the verdict must not come
+        // from package membership: only the class read out of the LoadedApk
+        // field is claimed as the application's.
         let declared = Declared {
-            application_class: Some("com.AppGuard.AppGuard.AGApplication".into()),
+            application_class: Some("com.obfuscated.ShellApp".into()),
             component_factory: None,
         };
-        let mut shell = clue(1, "com.AppGuard.AppGuard.AGApplication");
+        let mut shell = clue(2, "com.obfuscated.ShellApp");
         shell.belongs_to_shell = true;
-        let report = render_report(&[shell], &[], "com.dji.mimo", 1, Some(&declared));
+        let mut held = clue(1, "com.also.obfuscated.RealApp");
+        held.held_by_framework = true;
+        let report = render_report(&[shell, held], &[], "com.example", 2, Some(&declared));
+        // The verdict names the held class with its provenance.
+        assert!(report.contains("**com.also.obfuscated.RealApp**"));
+        assert!(report.contains("框架字段实测"));
+        // The stand-in is labelled by framework evidence, not by package.
         assert!(report.contains("壳的替身"));
-        assert!(report.contains("清单声明的正是它"));
+        assert!(report.contains("清单声明了它，但框架持有的是别的类"));
     }
 
     #[test]
-    fn the_application_s_own_class_is_reported_first() {
-        // `DJIApplication` lives under the target's package: it is what the
-        // report exists to name, and the stand-in must not bury it.
+    fn without_framework_evidence_nothing_is_labelled_a_stand_in() {
+        // Package membership used to decide this, which misclassified an
+        // obfuscated app's own classes. The verdict section must not claim
+        // anything the framework did not vouch for.
         let declared = Declared {
-            application_class: Some("com.AppGuard.AppGuard.AGApplication".into()),
+            application_class: Some("com.obfuscated.ShellApp".into()),
             component_factory: None,
         };
-        let mut shell = clue(2, "com.AppGuard.AppGuard.AGApplication");
-        shell.belongs_to_shell = true;
-        let own = clue(1, "com.dji.mimo.main.DJIApplication");
-        let report = render_report(&[shell, own], &[], "com.dji.mimo", 2, Some(&declared));
-        assert!(report.contains("com.dji.mimo.main.DJIApplication"));
-        let own_pos = report.find("应用自己的类").unwrap();
-        let shell_pos = report.find("壳的替身").unwrap();
+        let mut ran = clue(1, "com.obfuscated.ShellApp");
+        ran.belongs_to_shell = false;
+        let report = render_report(&[ran], &[], "com.example", 1, Some(&declared));
         assert!(
-            own_pos < shell_pos,
-            "own classes must come before the stand-in"
+            !report.contains("壳的替身"),
+            "no evidence, no label\n{report}"
         );
+        assert!(report.contains("没有从 LoadedApk 字段读到实例"));
     }
 
     #[test]

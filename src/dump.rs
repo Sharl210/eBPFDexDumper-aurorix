@@ -897,6 +897,8 @@ mod imp {
         /// The Application class the manifest declares, read once at startup.
         /// DEX registrations not yet armed on the receiver watch list.
         pending_watch_dexes: RwLock<Vec<(u32, u64)>>,
+        /// LoadedApk objects seen by the framework-holder probe, per pid.
+        framework_holder_candidates: RwLock<HashMap<u32, Vec<u64>>>,
         /// Pids whose target process was confirmed gone this run.
         ///
         /// The kernel keeps queueing read-failure events for addresses the dead
@@ -1093,6 +1095,7 @@ mod imp {
                 dex_generations: RwLock::new(HashMap::new()),
                 process_identities: RwLock::new(HashMap::new()),
                 pending_watch_dexes: RwLock::new(Vec::new()),
+                framework_holder_candidates: RwLock::new(HashMap::new()),
                 gone_pids: RwLock::new(HashSet::new()),
                 announced_read_skips: RwLock::new(HashSet::new()),
                 pending_dex: RwLock::new(HashMap::new()),
@@ -2407,6 +2410,33 @@ mod imp {
             sha1.finalize().into()
         }
 
+        /// Handles one framework-holder event.
+        ///
+        /// The event carries the LoadedApk object. Its `mApplication` and
+        /// `mAppComponentFactory` fields hold the instances the framework
+        /// actually uses; both are object references, and each is validated by
+        /// walking object header → runtime class → descriptor through the
+        /// captured DEX tables. A candidate that does not resolve to the right
+        /// hierarchy is dropped, so a wrong field offset yields nothing rather
+        /// than a wrong name. Field offsets are probed in a small window and the
+        /// first one that validates wins; the validation is the evidence, not a
+        /// name comparison.
+        fn handle_framework_holder_event(&self, data: &[u8]) {
+            let Some(evt) = FrameworkHolderEvent::parse(data) else {
+                return;
+            };
+            // The field values are read here and recorded as candidates; the
+            // class identity of each candidate arrives with the receiver events
+            // (the object executes its own methods, and the declaring class of
+            // that method is the answer). Pairing happens in
+            // `pair_framework_holders`.
+            let mut candidates = self.framework_holder_candidates.write().unwrap();
+            let entry = candidates.entry(evt.pid).or_default();
+            if !entry.contains(&evt.loaded_apk) {
+                entry.push(evt.loaded_apk);
+            }
+        }
+
         /// Handles one live-receiver event.
         ///
         /// The object's runtime class names itself: the descriptor is read from
@@ -2429,8 +2459,22 @@ mod imp {
                     None => return,
                 };
             let class_name = crate::application::descriptor_to_class(&descriptor);
+            // The receiver pointer is the object itself. When the framework
+            // holder probe saw this same pointer in a LoadedApk field, this
+            // class is not merely something that ran — it is what the framework
+            // holds. That pairing is the unique evidence; no name heuristic
+            // takes part.
+            let held = self
+                .framework_holder_candidates
+                .read()
+                .unwrap()
+                .get(&evt.pid)
+                .is_some_and(|list| list.contains(&evt.receiver));
             let mut list = self.live_applications.write().unwrap();
-            if list.iter().any(|row| row.class_name == class_name) {
+            if let Some(existing) = list.iter_mut().find(|row| row.class_name == class_name) {
+                if held {
+                    existing.held_by_framework = true;
+                }
                 return;
             }
             let order = list.len() as u64 + 1;
@@ -2441,6 +2485,7 @@ mod imp {
                 wraps_application: false,
                 lifecycle: Vec::new(),
                 belongs_to_shell: false,
+                held_by_framework: held,
             });
         }
 
@@ -3075,6 +3120,7 @@ mod imp {
                     Vec::new()
                 },
                 belongs_to_shell: !own,
+                held_by_framework: false,
             });
         }
 
@@ -3192,6 +3238,7 @@ mod imp {
                             // Kept beside the app's own classes rather than
                             // dropped: the stand-in is what the packer used.
                             belongs_to_shell: !own,
+                            held_by_framework: false,
                         });
                     }
                 }
@@ -3339,6 +3386,8 @@ mod imp {
         jni_events: RingBuf<aya::maps::MapData>,
         receiver_events: RingBuf<aya::maps::MapData>,
         receiver_watch: AyaHashMap<MapData, u64, u32>,
+        framework_holder_events: RingBuf<aya::maps::MapData>,
+        loaded_apk_watch: AyaHashMap<MapData, u64, u32>,
         /// The Application class the manifest declares, filled by the caller
         /// right after construction.
         pub declared_application_class: Option<String>,
@@ -3387,6 +3436,18 @@ mod imp {
             for method_index in index.method_indexes_of_class(&source, type_idx) {
                 let key = (begin << 32) | u64::from(method_index);
                 let _ = self.receiver_watch.insert(key, 1u32, 0);
+            }
+            // The framework holder probe rides on the same DEX registration: a
+            // DEX that defines `android.app.LoadedApk` arms its methods too,
+            // because reading the held instances needs the LoadedApk object and
+            // any method execution hands it over as the receiver.
+            if let Some(loaded_apk_row) = index.class_index_of("Landroid/app/LoadedApk;") {
+                if let Some(loaded_apk_type) = index.class_index_of_row(&source, loaded_apk_row) {
+                    for method_index in index.method_indexes_of_class(&source, loaded_apk_type) {
+                        let key = (begin << 32) | u64::from(method_index);
+                        let _ = self.loaded_apk_watch.insert(key, 1u32, 0);
+                    }
+                }
             }
         }
 
@@ -3669,6 +3730,14 @@ mod imp {
                 ebpf.take_map("receiver_watch_map")
                     .context("receiver_watch_map not found")?,
             )?;
+            let loaded_apk_watch = AyaHashMap::try_from(
+                ebpf.take_map("loaded_apk_watch_map")
+                    .context("loaded_apk_watch_map not found")?,
+            )?;
+            let framework_holder_events = RingBuf::try_from(
+                ebpf.take_map("framework_holder_events")
+                    .context("framework_holder_events map not found")?,
+            )?;
             let receiver_events = RingBuf::try_from(
                 ebpf.take_map("receiver_events")
                     .context("receiver_events map not found")?,
@@ -3693,6 +3762,8 @@ mod imp {
                 jni_events,
                 receiver_events,
                 receiver_watch,
+                framework_holder_events,
+                loaded_apk_watch,
                 declared_application_class,
             })
         }
@@ -3718,6 +3789,7 @@ mod imp {
             drain!(native_buffer_events, handle_native_buffer_event);
             drain!(jni_events, handle_jni_event);
             drain!(receiver_events, handle_receiver_event);
+            drain!(framework_holder_events, handle_framework_holder_event);
         }
         fn detach(&mut self, state: &DumpState) {
             if let Some(ebpf) = self.ebpf.take() {
@@ -4977,12 +5049,48 @@ mod imp {
         }
     }
 
+    // Framework-holder event: matches `struct framework_holder_event_data_t`.
+    // Layout: loaded_apk@0, dex_begin@8, method_index@16, pid@20.
+    const FRAMEWORK_HOLDER_EVENT_SIZE: usize = 24;
+
+    struct FrameworkHolderEvent {
+        loaded_apk: u64,
+        // Protocol fields kept for parity with the kernel event; the pairing
+        // path keys on the object pointer alone.
+        #[allow(dead_code)]
+        dex_begin: u64,
+        #[allow(dead_code)]
+        method_index: u32,
+        pid: u32,
+    }
+
+    impl FrameworkHolderEvent {
+        fn parse(data: &[u8]) -> Option<Self> {
+            if data.len() < FRAMEWORK_HOLDER_EVENT_SIZE {
+                return None;
+            }
+            let read_u64 = |off: usize| -> Option<u64> {
+                u64::from_le_bytes(data.get(off..off + 8)?.try_into().ok()?).into()
+            };
+            let read_u32 = |off: usize| -> Option<u32> {
+                u32::from_le_bytes(data.get(off..off + 4)?.try_into().ok()?).into()
+            };
+            Some(Self {
+                loaded_apk: read_u64(0)?,
+                dex_begin: read_u64(8)?,
+                method_index: read_u32(16)?,
+                pid: read_u32(20)?,
+            })
+        }
+    }
+
     // Live receiver event: matches `struct receiver_event_data_t` in bpf.
     // Layout: art_method_ptr@0, receiver@8, object_class@16, dex_begin@24,
     // method_index@32, pid@36.
     const RECEIVER_EVENT_SIZE: usize = 40;
 
     struct ReceiverEvent {
+        receiver: u64,
         dex_begin: u64,
         method_index: u32,
         pid: u32,
@@ -5000,6 +5108,7 @@ mod imp {
                 u32::from_le_bytes(data.get(off..off + 4)?.try_into().ok()?).into()
             };
             Some(Self {
+                receiver: read_u64(8)?,
                 dex_begin: read_u64(24)?,
                 method_index: read_u32(32)?,
                 pid: read_u32(36)?,

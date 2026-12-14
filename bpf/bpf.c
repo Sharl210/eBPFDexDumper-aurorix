@@ -772,6 +772,51 @@ static __always_inline void maybe_submit_receiver_event(
     bpf_ringbuf_submit(event, 0);
 }
 
+// Reports the LoadedApk receiver once per (dex, method) pair.
+//
+// The fields user space wants (`mApplication`, `mAppComponentFactory`) are
+// stable once written, so one event per method suffices; user space reads the
+// field values itself from the handed-over object.
+static __always_inline void maybe_submit_framework_holder_event(
+    struct config_t *conf,
+    u32 pid,
+    const unsigned char *shadow_frame_ptr,
+    u32 vreg_offset,
+    u64 dex_begin,
+    u32 method_index)
+{
+    if (shadow_frame_ptr == 0 || dex_begin == 0) {
+        return;
+    }
+    u64 key = (dex_begin << 32) | (u64)method_index;
+    if (bpf_map_lookup_elem(&loaded_apk_watch_map, &key) == NULL) {
+        return;
+    }
+    u32 one = 1;
+    if (bpf_map_update_elem(&loaded_apk_seen_map, &key, &one, BPF_ANY) != 0) {
+        return;
+    }
+    u64 receiver = 0;
+    if (bpf_probe_read_user(
+            &receiver, sizeof(receiver), shadow_frame_ptr + vreg_offset) != 0) {
+        return;
+    }
+    receiver = (u64)untag((void *)receiver);
+    if (receiver < 0x1000) {
+        return;
+    }
+    struct framework_holder_event_data_t *event =
+        bpf_ringbuf_reserve(&framework_holder_events, sizeof(*event), 0);
+    if (!event) {
+        return;
+    }
+    event->loaded_apk = receiver;
+    event->dex_begin = dex_begin;
+    event->method_index = method_index;
+    event->pid = pid;
+    bpf_ringbuf_submit(event, 0);
+}
+
 static __always_inline int handle_art_method_with_frame(
     struct config_t *conf,
     u32 pid,
@@ -829,6 +874,7 @@ static __always_inline int handle_art_method_with_frame(
         return 0;
     }
     maybe_submit_receiver_event(conf, pid, shadow_frame_ptr, vreg_offset, begin, dex_method_index);
+    maybe_submit_framework_holder_event(conf, pid, shadow_frame_ptr, vreg_offset, begin, dex_method_index);
     u8 ch = 0;
     bpf_probe_read_user(&ch, sizeof(u8), (void *)untag((void *)begin));
     if (ch != 0x64) {
