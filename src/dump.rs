@@ -1096,6 +1096,21 @@ mod imp {
         /// Rejections are reported: a silently dropped DEX would look like a
         /// complete result that simply never had it.
         fn reject_dex(&self, pid: u32, begin: u64, size: u32, reason: &str) {
+            self.reject_dex_with_temp(pid, begin, size, reason, None);
+        }
+
+        /// Same rejection, plus the assembled chunk temporary the caller already
+        /// detached from the pending table. Completion removes that entry before
+        /// the DEX is classified, so passing it here is the only way the file gets
+        /// deleted instead of orphaned in the result directory.
+        fn reject_dex_with_temp(
+            &self,
+            pid: u32,
+            begin: u64,
+            size: u32,
+            reason: &str,
+            detached_temp: Option<&std::path::Path>,
+        ) {
             let key = (pid, begin);
             if self
                 .rejected_dex
@@ -1117,7 +1132,22 @@ mod imp {
             // A rejected address must not keep a half-received copy alive. That is
             // expected for a file we will never keep, so it is not an incomplete
             // capture and must not turn the whole run into a partial result.
-            self.pending_dex.write().unwrap().remove(&key);
+            // The temporary chunk file is removed too: dropping the bookkeeping
+            // entry alone left a `.chunks_*.tmp` behind on every rejected jar.
+            let orphan = self
+                .pending_dex
+                .write()
+                .unwrap()
+                .remove(&key)
+                .map(|pending| pending.path)
+                .or_else(|| detached_temp.map(|path| path.to_path_buf()));
+            if let Some(path) = orphan {
+                if let Err(error) = fs::remove_file(&path) {
+                    if self.trace {
+                        eprintln!("[chunks] drop {}: {error}", path.display());
+                    }
+                }
+            }
         }
 
         fn handle_dex_event(&self, data: &[u8]) {
@@ -1972,8 +2002,7 @@ mod imp {
             drop(file);
             if let Some(reason) = foreign {
                 fs::remove_file(temp)?;
-                self.pending_dex.write().unwrap().remove(&(pid, begin));
-                self.reject_dex(pid, begin, size, &reason);
+                self.reject_dex_with_temp(pid, begin, size, &reason, Some(temp));
                 return Ok(());
             }
             self.observe_dex_generation(pid, begin, generation);
@@ -5334,6 +5363,67 @@ mod imp {
                     .join(format!("dex_{pid:x}_1000_70_code.json"))
                     .exists());
             }
+        }
+
+        #[test]
+        fn a_foreign_dex_arriving_in_chunks_is_rejected_without_a_crash() {
+            // Reproduces the reported run: the shell hands over framework jars in
+            // chunks. Assembly now classifies a live mapping, and a rejected jar
+            // must leave neither a .dex nor its temporary chunk file behind.
+            let dir = tempfile::tempdir().unwrap();
+            let state = DumpState::new(
+                dir.path().into(),
+                Some("com.example.app".to_owned()),
+                false,
+                false,
+                false,
+            );
+            let foreign = owned_dex("Lcom/example/framework/Widget;");
+            let total = foreign.len() as u32;
+            let identity = u64::from_le_bytes(foreign[8..16].try_into().unwrap());
+            let cut = 56usize;
+            // chunk_event pins the size field to the DEX header length, which is
+            // shorter than this fixture, so build the header with the real total.
+            let piece = |offset: usize, payload: &[u8]| {
+                let mut bytes = vec![0u8; DEX_CHUNK_HEADER_SIZE];
+                bytes[..8].copy_from_slice(&0x1000u64.to_le_bytes());
+                bytes[8..12].copy_from_slice(&303u32.to_le_bytes());
+                bytes[12..16].copy_from_slice(&total.to_le_bytes());
+                bytes[16..20].copy_from_slice(&(offset as u32).to_le_bytes());
+                bytes[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+                // Must equal the DEX header word at offset 8, or assembly drops it.
+                bytes[24..32].copy_from_slice(&identity.to_le_bytes());
+                bytes.extend_from_slice(payload);
+                bytes
+            };
+            state.handle_dex_chunk(&piece(0, &foreign[..cut]));
+            assert_eq!(
+                state.pending_dex.read().unwrap().len(),
+                1,
+                "first chunk is pending"
+            );
+            state.handle_dex_chunk(&piece(cut, &foreign[cut..]));
+            assert!(state.pending_dex.read().unwrap().is_empty());
+            assert!(state.dex_cache.read().unwrap().is_empty());
+            assert!(!dir.path().join("dex_12f_1000_bb8.dex").exists());
+            let leftovers: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".chunks_"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "temporary chunks left behind: {leftovers:?} rejected={:?}",
+                state
+                    .rejected_dex
+                    .read()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>()
+            );
+            let skipped = fs::read_to_string(dir.path().join("skipped_dex.txt")).unwrap();
+            assert!(skipped.contains("0x1000"), "{skipped}");
         }
 
         #[test]
