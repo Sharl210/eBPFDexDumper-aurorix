@@ -3207,7 +3207,20 @@ mod imp {
             // find.
             let mut hierarchy = crate::remote_dex::Hierarchy::default();
             let mut loaded: Vec<(crate::remote_dex::DexIndex, Vec<u8>)> = Vec::new();
+            // Reading every captured DEX added 18 seconds to a real run's
+            // shutdown — the shell's own DEX alone is 300MB, and none of its
+            // classes can prove anything the execution path hasn't already. The
+            // scan only needs DEXes that could contain unpacked payload: small
+            // ones. Large APK-backed DEXes are skipped entirely; their classes
+            // are observed through method events anyway.
+            const SCAN_SIZE_LIMIT: u64 = 32 * 1024 * 1024;
             for path in &paths {
+                let Ok(meta) = fs::metadata(path) else {
+                    continue;
+                };
+                if meta.len() > SCAN_SIZE_LIMIT {
+                    continue;
+                }
                 if let Ok(bytes) = fs::read(path) {
                     let source = crate::remote_dex::SliceSource::new(&bytes);
                     if let Some(index) = crate::remote_dex::DexIndex::load(&source) {

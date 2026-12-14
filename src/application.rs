@@ -143,10 +143,9 @@ pub fn render_report(
             );
         }
     }
-    // The factory verdict uses the same standard: only a factory seen in the
-    // same unpacked mapping would be claimed, and the current capture does not
-    // carry per-factory provenance, so none is claimed here.
-    out.push_str("\n---\n\n以下是证据与细节。\n");
+    // The factory verdict needs provenance per factory, which the capture does
+    // not carry yet; claiming one would repeat the mistake of promoting a class
+    // on bare execution. The evidence section lists what ran.
     out.push_str("\n---\n\n以下是证据与细节。\n");
 
     out.push_str("\n## 运行期观测\n\n");
