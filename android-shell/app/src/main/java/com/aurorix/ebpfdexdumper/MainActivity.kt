@@ -153,13 +153,23 @@ class MainActivity : AppCompatActivity() {
             renderModeSummary()
         }
 
-        fixSwitch.isChecked = true
-        // Native coverage is a read-only scan of memory the target already
-        // mapped, so it is on unless the user turns it off.
-        elfSwitch.isChecked = true
-        // Off by default: most candidates are not a DEX, so this is work the user
-        // opts into rather than paying for on every run.
-        nativeBufferSwitch.isChecked = false
+        // Restored from preferences, not hard-coded: a switch that resets on
+        // every launch makes the user re-check it before each run, and one that
+        // silently changed the next run's behavior is worse than a wrong default.
+        traceSwitch.isChecked = prefs.trace
+        fixSwitch.isChecked = prefs.autoFix
+        elfSwitch.isChecked = prefs.nativeElf
+        nativeBufferSwitch.isChecked = prefs.nativeBuffer
+        listOf(traceSwitch, fixSwitch, elfSwitch, nativeBufferSwitch).forEach { switch ->
+            switch.setOnCheckedChangeListener { _, checked ->
+                when (switch.id) {
+                    R.id.traceSwitch -> prefs.trace = checked
+                    R.id.fixSwitch -> prefs.autoFix = checked
+                    R.id.elfSwitch -> prefs.nativeElf = checked
+                    R.id.nativeBufferSwitch -> prefs.nativeBuffer = checked
+                }
+            }
+        }
         statusText.text = getString(R.string.status_ready)
         renderOutputPath()
         renderBatteryCard()

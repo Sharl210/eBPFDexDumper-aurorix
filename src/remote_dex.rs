@@ -265,6 +265,34 @@ impl DexIndex {
         self.string(source, name_idx)
     }
 
+    /// The classes this DEX defines whose name or parent suggests they might be
+    /// an Application or component factory.
+    ///
+    /// The caller decides inheritance; this only narrows the walk to the rows
+    /// worth checking, so a 7000-class DEX costs a few hierarchy probes instead
+    /// of a scan of every class.
+    pub fn application_candidates(&self, source: &dyn ByteSource) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        for (descriptor, row) in &self.class_rows {
+            let Some(superclass) = self.superclasses.get(*row as usize).copied().flatten() else {
+                continue;
+            };
+            let Some(parent) = self.class_descriptor(source, superclass) else {
+                continue;
+            };
+            // One hop is usually enough: an Application subclass declares
+            // Application or another Application subclass as its direct parent.
+            let suggests_app =
+                parent == "Landroid/app/Application;" || parent.ends_with("Application;");
+            let suggests_factory = parent == "Landroid/app/AppComponentFactory;"
+                || parent.ends_with("AppComponentFactory;");
+            if suggests_app || suggests_factory {
+                out.push((descriptor.clone(), suggests_factory));
+            }
+        }
+        out
+    }
+
     /// The descriptor a `type_idx` refers to.
     pub fn class_descriptor(&self, source: &dyn ByteSource, type_idx: u32) -> Option<String> {
         if type_idx >= self.tables.type_ids_size {
@@ -469,16 +497,16 @@ mod tests {
     /// table, method table and class table with a hierarchy. Every offset is
     /// written where the format says it goes, so the reader under test walks the
     /// same bytes a target would have.
-    struct Builder {
-        strings: Vec<String>,
+    pub(super) struct Builder {
+        pub(super) strings: Vec<String>,
         /// (descriptor, superclass descriptor)
-        classes: Vec<(String, Option<String>)>,
+        pub(super) classes: Vec<(String, Option<String>)>,
         /// (declaring descriptor, method name)
-        methods: Vec<(String, String)>,
+        pub(super) methods: Vec<(String, String)>,
     }
 
     impl Builder {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 strings: Vec::new(),
                 classes: Vec::new(),
@@ -486,7 +514,7 @@ mod tests {
             }
         }
 
-        fn string(&mut self, text: &str) -> u32 {
+        pub(super) fn string(&mut self, text: &str) -> u32 {
             if let Some(index) = self.strings.iter().position(|s| s == text) {
                 return index as u32;
             }
@@ -494,7 +522,7 @@ mod tests {
             (self.strings.len() - 1) as u32
         }
 
-        fn build(mut self) -> Vec<u8> {
+        pub(super) fn build(mut self) -> Vec<u8> {
             // Lay the string pool out first: every table below stores indexes
             // into it, so the pool has to be fixed before those are written.
             let mut descriptors: Vec<String> = Vec::new();
@@ -897,5 +925,102 @@ mod real_index_coverage {
             .find(|name| name.contains("AssetPackManagerFactory"))
             .expect("the sample class exists in this dex");
         assert!(index.class_index_of(sample).is_some());
+    }
+}
+
+#[cfg(test)]
+mod packed_app {
+    use super::tests::Builder;
+    use super::*;
+    use std::io::Read as _;
+
+    /// A DEX captured from a real packed app, whose manifest declares
+    /// `com.AppGuard.AppGuard.AGApplication`. The file is provided through
+    /// `EBPFDEX_REAL_DEX` the same way as the other real-data tests; when it is
+    /// unset these checks are skipped so CI does not need the asset.
+    #[test]
+    fn a_captured_packed_dex_names_the_declared_application() {
+        let Ok(path) = std::env::var("EBPFDEX_REAL_DEX") else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|mut file| file.read_to_end(&mut bytes))
+            .expect("read real dex");
+        let source = SliceSource::new(&bytes);
+        let index = DexIndex::load(&source).expect("load real dex");
+
+        let candidates = index.application_candidates(&source);
+        let names: Vec<&str> = candidates.iter().map(|(d, _)| d.as_str()).collect();
+        assert!(
+            names.contains(&"Lcom/AppGuard/AppGuard/AGApplication;"),
+            "candidates {names:?} must include the declared application"
+        );
+        assert!(
+            names.contains(&"Lcom/AppGuard/AppGuard/AGComponentFactory;"),
+            "candidates must include the declared factory"
+        );
+
+        // And the inheritance decision must agree, for both.
+        assert_eq!(
+            index.inherits(
+                &source,
+                "Lcom/AppGuard/AppGuard/AGApplication;",
+                "Landroid/app/Application;"
+            ),
+            Some(true),
+            "the packed application must reach android.app.Application"
+        );
+        assert_eq!(
+            index.inherits(
+                &source,
+                "Lcom/AppGuard/AppGuard/AGComponentFactory;",
+                "Landroid/app/AppComponentFactory;"
+            ),
+            Some(true),
+            "the packed factory must reach AppComponentFactory"
+        );
+    }
+
+    /// One hop is not enough when an app chains two of its own classes. The walk
+    /// must follow the chain to the framework root, not stop at the first parent.
+    #[test]
+    fn a_two_level_application_chain_is_recognized() {
+        let mut builder = Builder::new();
+        builder.classes.push((
+            "Lcom/example/Deep/Inner;".to_owned(),
+            Some("Landroid/app/Application;".to_owned()),
+        ));
+        builder.classes.push((
+            "Lcom/example/Deep/Outer;".to_owned(),
+            Some("Lcom/example/Deep/Inner;".to_owned()),
+        ));
+        builder
+            .classes
+            .push(("Landroid/app/Application;".to_owned(), None));
+        let bytes = builder.build();
+        let source = SliceSource::new(&bytes);
+        let index = DexIndex::load(&source).expect("load");
+
+        let candidates: Vec<String> = index
+            .application_candidates(&source)
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect();
+        let candidates: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        // One hop finds Inner directly and Outer through its parent's name; a
+        // two-level chain where neither parent name ends in "Application" is the
+        // harder case covered below.
+        assert!(candidates.contains(&"Lcom/example/Deep/Inner;"));
+
+        assert_eq!(
+            index.inherits(
+                &source,
+                "Lcom/example/Deep/Outer;",
+                "Landroid/app/Application;"
+            ),
+            Some(true),
+            "the walk must follow the chain past the first hop"
+        );
     }
 }

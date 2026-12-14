@@ -2994,6 +2994,73 @@ mod imp {
             name
         }
 
+        /// Scans every DEX this run captured, and records the Application and
+        /// factory classes its tables define.
+        ///
+        /// Method events only fire while a probe is attached, and an
+        /// Application's constructor usually runs before that: a real run
+        /// captured the DEX that defines `AGApplication` and still reported no
+        /// runtime clue, because its `<init>` executed in the first second and
+        /// its later lifecycle methods belong to classes the event filter
+        /// ignored. The captured bytes are runtime evidence regardless — they
+        /// are what the target actually held — so their class tables are scanned
+        /// at the end of the run for every class that inherits Application or
+        /// AppComponentFactory. This cannot say which instance the framework
+        /// kept; it says which candidates the running process carried.
+        fn scan_captured_dexes_for_application(&self) {
+            let paths: Vec<std::path::PathBuf> =
+                self.dex_cache.read().unwrap().values().cloned().collect();
+            let mut order = self.live_applications.read().unwrap().len() as u64;
+            for path in paths {
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                let source = crate::remote_dex::SliceSource::new(&bytes);
+                let Some(index) = crate::remote_dex::DexIndex::load(&source) else {
+                    continue;
+                };
+                for (descriptor, _) in index.application_candidates(&source) {
+                    let class_name = crate::application::descriptor_to_class(&descriptor);
+                    let is_app = index.inherits(&source, &descriptor, "Landroid/app/Application;")
+                        == Some(true);
+                    let is_factory =
+                        index.inherits(&source, &descriptor, "Landroid/app/AppComponentFactory;")
+                            == Some(true);
+                    if !is_app && !is_factory {
+                        continue;
+                    }
+                    if is_factory {
+                        let mut list = self.factories.write().unwrap();
+                        if !list.iter().any(|f| f.class_name == class_name) {
+                            list.push(crate::application::LiveComponentFactory {
+                                class_name: class_name.clone(),
+                            });
+                        }
+                    }
+                    if is_app {
+                        let mut list = self.live_applications.write().unwrap();
+                        if list.iter().any(|row| row.class_name == class_name) {
+                            continue;
+                        }
+                        order += 1;
+                        list.push(crate::application::LiveApplication {
+                            order,
+                            class_name,
+                            // The chain comes from the same walk; recording it
+                            // costs one lookup and makes the report readable.
+                            chain: index
+                                .superclass_chain(&source, &descriptor)
+                                .iter()
+                                .map(|link| crate::application::descriptor_to_class(link))
+                                .collect(),
+                            wraps_application: false,
+                            lifecycle: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+
         fn flush_json(&self) -> Result<()> {
             let records_by_dex = {
                 let mut records = self.method_records.write().unwrap();
@@ -4154,6 +4221,10 @@ mod imp {
             serde_json::json!({"stage":"flush", "files":state.produced_count()}),
         );
         state.write_jni_symbols();
+        // The scan runs before the report is written so its findings land in the
+        // same file, and before the code records are flushed so a method record
+        // for an Application class is not the only thing that survives.
+        state.scan_captured_dexes_for_application();
         state.flush_json()?;
         if config.auto_fix {
             let has_output = state.produced_count() > 0;

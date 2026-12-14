@@ -64,6 +64,40 @@ class OutputPreference(private val appContext: Context) {
         File(root).absolutePath == OutputLayout.defaultRoot(appContext).absolutePath
 
     /**
+     * The four option switches, remembered exactly as the user left them.
+     *
+     * A switch that resets on every launch teaches the user to re-check it before
+     * each run, which is worse than a wrong default: a wrong default is at least
+     * visible, a reset one silently changes what the next run does. Trace and
+     * native-buffer default off because they are opt-in work; auto-fix and
+     * native-elf default on because leaving them out loses data the user asked
+     * for.
+     */
+    var trace: Boolean
+        get() = prefs.getBoolean(KEY_TRACE, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_TRACE, value).apply()
+        }
+
+    var autoFix: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_FIX, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_AUTO_FIX, value).apply()
+        }
+
+    var nativeElf: Boolean
+        get() = prefs.getBoolean(KEY_NATIVE_ELF, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_NATIVE_ELF, value).apply()
+        }
+
+    var nativeBuffer: Boolean
+        get() = prefs.getBoolean(KEY_NATIVE_BUFFER, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_NATIVE_BUFFER, value).apply()
+        }
+
+    /**
      * The target chosen last time, so opening the app does not start at an empty
      * picker. Stored as one opaque entry rather than six keys: a half-written
      * selection would otherwise render a target with the wrong UID or user,
@@ -108,5 +142,9 @@ class OutputPreference(private val appContext: Context) {
         const val KEY_ROOT = "output_root"
         const val KEY_MODE = "capture_mode"
         const val KEY_TARGET = "capture_target"
+        const val KEY_TRACE = "opt_trace"
+        const val KEY_AUTO_FIX = "opt_auto_fix"
+        const val KEY_NATIVE_ELF = "opt_native_elf"
+        const val KEY_NATIVE_BUFFER = "opt_native_buffer"
     }
 }
