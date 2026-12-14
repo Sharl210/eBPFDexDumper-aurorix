@@ -3461,9 +3461,6 @@ mod imp {
         /// The Application class the manifest declares, filled by the caller
         /// right after construction.
         pub declared_application_class: Option<String>,
-        /// The config written at attach, kept so a later PID retarget can
-        /// rewrite the entry without re-deriving the layout.
-        config_at_attach: BpfConfig,
     }
 
     impl BpfCapture {
@@ -3837,27 +3834,8 @@ mod imp {
                 framework_holder_events,
                 loaded_apk_watch,
                 declared_application_class,
-                config_at_attach: attach_config,
             })
         }
-        /// Tightens the kernel filter to the now-known target PID.
-        ///
-        /// Early attach runs with the UID filter alone; once user space has a
-        /// verified PID, rewriting the config entry narrows every later event to
-        /// that process. Coverage is continuous: the probes were live before the
-        /// target existed, and only the filter tightens.
-        fn retarget_pid(&mut self, pid: u32) -> Result<()> {
-            let Some(ebpf) = self.ebpf.as_mut() else {
-                return Ok(());
-            };
-            let mut config_map: AyaHashMap<&mut MapData, u32, BpfConfig> =
-                AyaHashMap::try_from(ebpf.map_mut("config_map").context("config_map not found")?)?;
-            let mut current = self.config_at_attach;
-            current.pid = pid as i32;
-            config_map.insert(0u32, current, 0)?;
-            Ok(())
-        }
-
         fn drain(&mut self, state: &DumpState, final_pass: bool) {
             macro_rules! drain {
                 ($ring:ident, $handler:ident) => {
@@ -4385,19 +4363,57 @@ mod imp {
                     state.forget_process(identity.pid);
                     state.set_process_identity(identity.clone());
                     if config.probe_mode.uses_bpf() {
-                        // Early attach owns the ART probes for the whole run;
-                        // once the PID is known, tighten the kernel filter to it
-                        // instead of attaching a second, redundant set.
+                        // Early attach covers the birth window. Once the PID is
+                        // verified, the global probes come down and a
+                        // PID-scoped set takes over: a PID-scoped uprobe only
+                        // fires for that process, so every other app — a game,
+                        // anything — pays nothing from here on. The handoff
+                        // happens seconds into the target's life, far past the
+                        // birth window the early probes exist to cover, so the
+                        // millisecond gap between detach and attach costs
+                        // nothing that matters.
                         if early_capture.is_some() {
-                            if let Some(capture) = early_capture.as_mut() {
-                                capture.retarget_pid(identity.pid)?;
-                            }
                             if process_identity(identity.pid, config.uid).as_ref() != Some(identity)
                             {
                                 continue;
                             }
-                            identities.push(identity.clone());
-                            captures.insert(identity.clone(), early_capture.take().unwrap());
+                            let mut early = early_capture.take().unwrap();
+                            early.detach(&state);
+                            match BpfCapture::attach(&config, identity.pid) {
+                                Ok(capture) => {
+                                    if capture.incomplete {
+                                        state
+                                            .incomplete
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                    }
+                                    attached_art_total = attached_art_total
+                                        .saturating_add(capture.attached_art as u64);
+                                    identities.push(identity.clone());
+                                    captures.insert(identity.clone(), capture);
+                                    super::append_run_log(&format!(
+                                        "attached\tpid-scoped-takeover\tpid={}",
+                                        identity.pid
+                                    ));
+                                }
+                                Err(error) => {
+                                    // The scoped attach failed; the early probes
+                                    // were already down. Re-attach globally so
+                                    // the run keeps its coverage, and report.
+                                    super::append_run_log(&format!(
+                                        "attach-fallback\tpid={}\terror={error:#}",
+                                        identity.pid
+                                    ));
+                                    match BpfCapture::attach(&config, 0) {
+                                        Ok(capture) => {
+                                            early_capture = Some(capture);
+                                        }
+                                        Err(retry) => {
+                                            capture_error = Some(error.context(retry));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             continue;
                         }
                         match BpfCapture::attach(&config, identity.pid) {
