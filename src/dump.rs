@@ -215,6 +215,9 @@ fn log_summary(fields: &serde_json::Value) -> String {
         "pending",
         "discovered",
         "saved",
+        "rejected",
+        "owned",
+        "unfinished",
         "registered",
         "settled_rounds",
         "settled_required",
@@ -4912,16 +4915,22 @@ mod imp {
 
         #[test]
         fn archived_events_keep_numbers_reasons_and_outcomes_on_one_line() {
-            let fields = serde_json::json!({"stage":"unpack", "reason":"pending",
-                "pending":3, "rounds":20, "discovered":9, "saved":7, "files":95,
+            let fields = serde_json::json!({"stage":"unpack", "reason":"unfinished",
+                "pending":0, "rounds":6, "discovered":84, "saved":5, "rejected":79,
+                "owned":5, "unfinished":0, "files":95,
                 "message":"one\ntwo", "private":true});
             let text = super::super::log_summary(&fields);
             assert_eq!(text.lines().count(), 1);
             let summary: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(summary["reason"], "pending");
-            assert_eq!(summary["rounds"], 20);
-            assert_eq!(summary["discovered"], 9);
-            assert_eq!(summary["saved"], 7);
+            assert_eq!(summary["reason"], "unfinished");
+            assert_eq!(summary["rounds"], 6);
+            assert_eq!(summary["discovered"], 84);
+            assert_eq!(summary["saved"], 5);
+            // The counts that explain why saved is below discovered must survive
+            // the archive, or run.log cannot answer the question it exists for.
+            assert_eq!(summary["rejected"], 79);
+            assert_eq!(summary["owned"], 5);
+            assert_eq!(summary["unfinished"], 0);
             assert!(summary.get("private").is_none());
             let terminal = serde_json::json!({"status":"partial", "success":false});
             assert_eq!(super::super::log_summary(&terminal), terminal.to_string());
