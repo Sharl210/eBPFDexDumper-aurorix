@@ -189,7 +189,7 @@ pub fn render_report(
 
     out.push_str("\n## 运行期证据\n\n");
     out.push_str(
-        "按首次执行的先后排列；执行过不代表框架最终持有它。\n\n         工厂（AppComponentFactory）如果没出现在这里，是因为它的实例化发生在进程最早期、\n         探针挂载之前——工厂比 Application 更早被框架调用，这一段执行永远采集不到。\n\n",
+        "按首次执行的先后排列；执行过不代表框架最终持有它。\n\n         工厂（AppComponentFactory）如果没出现在这里，通常是壳代码不走解释器执行\n         （JIT 或预编译路径不产生方法事件），观测覆盖不到它的执行方式。\n\n",
     );
     let mut clues: Vec<_> = live.iter().collect();
     clues.sort_by_key(|item| item.order);
