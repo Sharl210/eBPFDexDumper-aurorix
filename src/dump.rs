@@ -3176,7 +3176,12 @@ mod imp {
                 .load(BPF_OBJECT)
                 .context("failed to load eBPF object")?;
 
-            let native_probe_events_enabled = config.native_buffer_scan || config.native_elf_scan;
+            // Native ELF capture rides on the libc copy/mmap events, but scanning
+            // those buffers for a DEX is a separate, speculative job. Keep the
+            // producer switched on for ELF capture and let user space do only the
+            // work each flag asked for.
+            let native_probe_events_enabled =
+                native_events_needed(config.native_buffer_scan, config.native_elf_scan);
             let mut config_map: AyaHashMap<&mut MapData, u32, BpfConfig> =
                 AyaHashMap::try_from(ebpf.map_mut("config_map").context("config_map not found")?)?;
             config_map.insert(
@@ -4438,6 +4443,16 @@ mod imp {
     }
 
     const DRAIN_BATCH_LIMIT: usize = 1024;
+
+    /// Whether the libc probe producer has any consumer this run.
+    ///
+    /// Both native features read the same events, so the producer is on when
+    /// either asked for it. What must not happen is one feature turning the
+    /// other's consumer on: buffer scanning is speculative and most candidates
+    /// are rejected, so it stays bound to its own flag.
+    fn native_events_needed(native_buffer_scan: bool, native_elf_scan: bool) -> bool {
+        native_buffer_scan || native_elf_scan
+    }
     /// How long a parsed `/proc/{pid}/maps` stays usable for path and platform
     /// lookups. Long enough to cover one scan round's candidates, short enough
     /// that a process which remaps is not classified from a stale table.
@@ -5848,6 +5863,32 @@ mod imp {
             let skipped = fs::read_to_string(dir.path().join("skipped_dex.txt")).unwrap();
             assert_eq!(skipped.lines().count(), 2, "{skipped}");
             assert!(skipped.contains("0x1000") && skipped.contains("0x2000"));
+        }
+
+        #[test]
+        fn elf_capture_does_not_turn_on_buffer_scanning() {
+            // These two used to be one flag: `--native-elf-scan` also enabled the
+            // speculative DEX buffer scan, which then charged the chunk ring for
+            // candidates that were mostly not DEXes. Each feature now switches on
+            // only its own work, while the shared producer still comes up for ELF.
+            assert!(!native_events_needed(false, false));
+            assert!(
+                native_events_needed(false, true),
+                "ELF capture needs the events"
+            );
+            assert!(
+                native_events_needed(true, false),
+                "buffer scan needs the events"
+            );
+            assert!(native_events_needed(true, true));
+
+            // The scan itself is what must stay off, and it is bound to its own
+            // flag rather than to whether any native event exists at all.
+            let dir = tempfile::tempdir().unwrap();
+            let without_scan = DumpState::new(dir.path().into(), None, false, false, true);
+            assert!(!without_scan.native_buffer_scan);
+            let with_scan = DumpState::new(dir.path().into(), None, false, true, false);
+            assert!(with_scan.native_buffer_scan);
         }
 
         #[test]

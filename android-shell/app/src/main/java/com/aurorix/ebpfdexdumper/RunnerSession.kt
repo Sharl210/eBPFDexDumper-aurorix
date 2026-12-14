@@ -58,22 +58,33 @@ fun RunnerEvent.warningText(): String = when (kind) {
             .take(2)
             .joinToString("、") { lossSlotLabel(it.key) }
         val detail = if (where.isEmpty()) "" else "（主要是 $where）"
-        "缓冲已满，${count ?: "未知数量的"} 条运行时事件没能记下来$detail（不影响已保存的文件）"
+        // "缓冲已满 / 运行时事件" told the reader nothing about what actually
+        // happened and read like a fault. What happened is that the target
+        // produced data faster than it could be read, and it is worth saying so
+        // plainly, together with what it did and did not cost.
+        "程序读得没目标产生得快，这一小段没跟上$detail；已保存的文件不受影响"
     }
     "dex-partial" -> "只读到一部分，已保留：${path ?: message ?: kind}"
     else -> listOfNotNull(kind, message, reason, path).filter { it.isNotBlank() }
         .distinct().joinToString(" · ").ifBlank { "未提供详细原因" }
 }
 
-/** Names of the producer loss slots, matching `enum loss_slot` in bpf.c. */
+/**
+ * Names of the producer loss slots, matching `enum loss_slot` in bpf.c.
+ *
+ * These appear inside the warning sentence, so they name the thing a person
+ * was waiting for rather than the kernel structure it travelled through. "DEX
+ * 分块" or "读取失败通知" described the mechanism and left the reader no better
+ * off than the bare count did.
+ */
 fun lossSlotLabel(slot: String): String = when (slot) {
-    "dex_header_ring" -> "DEX 头事件"
-    "method_ring" -> "方法事件"
-    "dex_chunk_ring" -> "DEX 分块"
-    "read_failure_ring" -> "读取失败通知"
-    "layout_debug_ring" -> "布局诊断（仅调试）"
-    "native_buffer_ring" -> "native 缓冲候选"
-    "map_update" -> "内核跟踪表写入"
+    "dex_header_ring" -> "文件开头信息"
+    "method_ring" -> "方法调用记录"
+    "dex_chunk_ring" -> "文件内容"
+    "read_failure_ring" -> "补读请求"
+    "layout_debug_ring" -> "调试诊断（可关）"
+    "native_buffer_ring" -> "内存里的候选文件"
+    "map_update" -> "跟踪表写入"
     else -> slot
 }
 
@@ -117,6 +128,7 @@ class RunnerSession(
         trace: Boolean,
         autoFix: Boolean,
         nativeElf: Boolean,
+        nativeBuffer: Boolean,
         listener: RunnerListener,
     ) {
         val command = buildList {
@@ -148,6 +160,9 @@ class RunnerSession(
             if (trace) add("--trace")
             if (!autoFix) add("--no-auto-fix")
             if (nativeElf) add("--native-elf-scan")
+            // Independent of ELF capture: scanning libc buffers for a DEX is
+            // speculative work that most candidates fail, so it is opt-in.
+            if (nativeBuffer) add("--native-buffer-scan")
         }
 
         // `su -c` runs one command line; every argv element is quoted so a package

@@ -76,6 +76,7 @@ class CaptureService : Service() {
             intent.getIntExtra("uid", -1), intent.getIntExtra("user", 0), output,
             intent.getStringExtra("mode") ?: "full", intent.getBooleanExtra("trace", false),
             intent.getBooleanExtra("fix", true), intent.getBooleanExtra("elf", true),
+            intent.getBooleanExtra("nativeBuffer", false),
             intent.getStringExtra("version"), intent.getBooleanExtra("clone", false))
         val config = request!!
         generation += 1
@@ -100,7 +101,8 @@ class CaptureService : Service() {
                 val runner = RunnerSession(applicationContext, binary, events)
                 // Publish the handle only after start has cleared the control file.
                 runner.start(config.packageName, config.uid, config.outputDir, config.probeMode,
-                    config.trace, config.autoFix, config.nativeElf, listener = object : RunnerListener {
+                    config.trace, config.autoFix, config.nativeElf, config.nativeBuffer,
+                    listener = object : RunnerListener {
                         override fun onEvent(event: RunnerEvent) { main.post { if (generation == token) applyEvent(event) } }
                         override fun onDiagnostic(line: String) { main.post { if (generation == token) addLog(line) } }
                         override fun onExit(code: Int) { main.post { if (generation == token) finish(code) } }
@@ -199,6 +201,26 @@ class CaptureService : Service() {
 
     private fun launchTarget() {
         val target = request ?: return
+        // Every live process of the target ends before the official launch, so
+        // the run always probes a process it started itself. Skipping this let a
+        // warm process that was already running be probed in whatever state it
+        // happened to be in, which is not reproducible between runs. `su` blocks,
+        // so it runs off the main thread and the launch waits for it: a kill that
+        // lands after the launch would defeat the point.
+        thread(name = "target-pre-kill") {
+            val killed = TargetProcess.kill(target.packageName, target.userId)
+            main.post {
+                // A stop request or a replaced run between the kill and here means
+                // this launch is no longer wanted; starting the app anyway would
+                // leave it running with no capture attached.
+                if (stopRequested || request != target) return@post
+                addLog(if (killed) "已结束目标原有进程，准备启动" else "未能结束目标原有进程，继续启动")
+                startTargetActivity(target)
+            }
+        }
+    }
+
+    private fun startTargetActivity(target: CaptureRequest) {
         runCatching {
             require(target.uid > 0 && target.uid / 100000 == target.userId) { "所选用户与 UID 不一致，已取消启动" }
             val ownUser = android.os.Process.myUid() / 100000
@@ -283,6 +305,19 @@ class CaptureService : Service() {
         val elapsed = SystemClock.elapsedRealtime() - tracker.startedAt
         CaptureStateStore.appendLog("${elapsedStamp(elapsed)} ${runnerExitLabel(code)} · ${terminal.details}", terminal)
         session = null
+        // The target's processes end with the run. A process left alive was
+        // probed by us; leaving it running would keep whatever the probes did to
+        // it in the user's hands after the dump is over. This is fire-and-forget
+        // on a worker: the result is already sealed, and a kill must not delay
+        // the report or the return to the capture page.
+        request?.let { target ->
+            thread(name = "target-post-kill") {
+                val killed = TargetProcess.kill(target.packageName, target.userId)
+                main.post {
+                    if (killed) addLog("已结束目标进程")
+                }
+            }
+        }
         main.removeCallbacks(refresh)
         refreshPending = false
         OverlayBallService.stop(this)
@@ -434,7 +469,8 @@ class CaptureService : Service() {
                 .putExtra("package", request.packageName).putExtra("label", request.label)
                 .putExtra("uid", request.uid).putExtra("user", request.userId)
                 .putExtra("output", request.outputDir).putExtra("mode", request.probeMode)
-                .putExtra("trace", request.trace).putExtra("fix", request.autoFix).putExtra("elf", request.nativeElf)
+                .putExtra("trace", request.trace).putExtra("fix", request.autoFix)
+                .putExtra("elf", request.nativeElf).putExtra("nativeBuffer", request.nativeBuffer)
                 .putExtra("version", request.versionName).putExtra("clone", request.isClone)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
             else context.startService(intent)

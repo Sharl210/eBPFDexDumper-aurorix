@@ -409,7 +409,22 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="2dp"
+                        android:layout_marginBottom="10dp"
                         android:text="@string/opt_elf_desc"
+                        android:textColor="@color/muted"
+                        android:textSize="12sp" />
+                    <androidx.appcompat.widget.SwitchCompat
+                        android:id="@+id/nativeBufferSwitch"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/opt_native_buffer"
+                        android:textColor="@color/ink"
+                        android:textSize="14sp" />
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="@string/opt_native_buffer_desc"
                         android:textColor="@color/muted"
                         android:textSize="12sp" />
                 </LinearLayout>

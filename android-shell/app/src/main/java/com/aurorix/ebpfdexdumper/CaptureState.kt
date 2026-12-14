@@ -6,7 +6,7 @@ import java.util.Locale
 data class CaptureRequest(
     val packageName: String, val label: String, val uid: Int, val userId: Int,
     val outputDir: String, val probeMode: String, val trace: Boolean,
-    val autoFix: Boolean, val nativeElf: Boolean,
+    val autoFix: Boolean, val nativeElf: Boolean, val nativeBuffer: Boolean = false,
     val versionName: String? = null, val isClone: Boolean = false,
 )
 
@@ -43,7 +43,7 @@ data class OutputStats(
     val issues: String get() = listOfNotNull(
         "$partialNotices 个文件只保存了一部分，已放进 partial 目录".takeIf { partialNotices > 0 },
         "$missingRecords 条方法记录没等到对应的 DEX，未写入代码文件".takeIf { missingRecords > 0 },
-        "$lostEvents 条运行时事件超过缓冲上限，没有记下来".takeIf { lostEvents > 0 },
+        "目标产生的数据有一小段没跟上读取，$lostEvents 处没能记下来".takeIf { lostEvents > 0 },
     ).joinToString("\n")
 }
 

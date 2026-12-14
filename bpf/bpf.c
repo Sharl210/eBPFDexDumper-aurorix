@@ -128,6 +128,11 @@ static __always_inline void submit_layout_debug_event(
 {
     bool layout_debug_enable = conf && conf->debug_layout != 0;
     bool code_item_fallback_enable = !conf || conf->code_item_fallback != 0;
+    // reason 0 is the pure diagnostic: it records a layout the ART chain already
+    // resolved and produces nothing but a trace line, so it follows `debug_layout`
+    // and is off by default. The failure reasons are not diagnostics: they carry
+    // a code_item pointer that user space follows to recover a DEX the ART chain
+    // could not name, so they stay on with the fallback that consumes them.
     if (!layout_debug_enable) {
         if (reason == 0 || !code_item_fallback_enable) {
             return;
@@ -582,8 +587,15 @@ void submit_method_event_with_bytecode(u64 begin, u32 pid, u32 size, u64 art_met
     }
 }
 
-// Max chunks per invocation to control runtime
-#define MAX_CHUNKS_PER_CALL 128  // Retain the established chunk coverage per probe invocation
+// Max chunks per invocation to control runtime.
+//
+// The chunk ring is 16MB and each record reserves a fixed 128KB, so 128 records
+// fill it exactly. With the old limit of 128 one probe invocation could take the
+// whole ring, and since this runs on every method execution the next call found
+// it full and reported a loss without moving its offset. That is how a single
+// stalled DEX produced 2.7 million "losses". A small per-call budget leaves room
+// for the other DEXes in flight and lets user space keep draining between calls.
+#define MAX_CHUNKS_PER_CALL 8
 
 static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 size) {
     if (size == 0) return;
@@ -598,6 +610,15 @@ static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 si
             return; // completed
         }
     }
+    // This offset already failed to reserve. Retrying it on every method
+    // execution cannot succeed while the ring is full, and counting each retry
+    // buries the real number. User space reads the DEX by address anyway, so
+    // the probe stops re-reporting the same stall and lets the next DEX proceed.
+    u32 *stalled = (u32 *)bpf_map_lookup_elem(&chunkStall_map, &key);
+    if (stalled && *stalled == next_off) {
+        return;
+    }
+    int clear_stall = stalled != 0;
 
     // compute max payload per record
     const u32 hdr_sz = sizeof(struct dex_chunk_event_t);
@@ -622,6 +643,9 @@ static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 si
         struct dex_chunk_event_t *evt = (struct dex_chunk_event_t *)bpf_ringbuf_reserve(&dex_chunks, RINGBUF_SIZE, 0);
         if (!evt) {
             note_capture_loss(LOSS_DEX_CHUNK);
+            // Remember which offset could not be served so the retries that
+            // follow do not each count another loss.
+            bpf_map_update_elem(&chunkStall_map, &key, &next_off, BPF_ANY);
             // Failed to reserve, stop processing
             // Notify user space about read failure so it can use a fallback reader.
             struct dex_read_failure_t *failure_evt = (struct dex_read_failure_t *)bpf_ringbuf_reserve(&read_failures, sizeof(struct dex_read_failure_t), 0);
@@ -670,6 +694,12 @@ static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 si
         bpf_ringbuf_submit(evt, BPF_RB_FORCE_WAKEUP);
 
         next_off += payload;
+        // Progress moved past the recorded stall, so that offset is no longer
+        // the one to skip. A later stall records its own offset.
+        if (clear_stall) {
+            bpf_map_delete_elem(&chunkStall_map, &key);
+            clear_stall = 0;
+        }
     }
 
     // store progress

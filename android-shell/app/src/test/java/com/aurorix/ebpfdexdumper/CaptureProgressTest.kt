@@ -293,7 +293,11 @@ class CaptureProgressTest {
         assertFalse(text.contains("缺少主体"))
         assertTrue(text.contains("3 个文件只保存了一部分"))
         assertTrue(text.contains("15151 条方法记录"))
-        assertTrue(text.contains("6406552 条运行时事件"))
+        assertTrue(text.contains("6406552 处"))
+        // A reader has no way to act on "缓冲" or "运行时事件"; both described
+        // the mechanism instead of the thing that happened.
+        assertFalse(text.contains("缓冲"))
+        assertFalse(text.contains("运行时事件"))
     }
 
     @Test fun a_full_bufferLossSaysItDidNotAffectSavedFiles() {
@@ -305,8 +309,10 @@ class CaptureProgressTest {
             records = null, count = 4_096)
         val text = event.warningText()
         assertFalse(text.startsWith("丢失"))
-        assertTrue(text.contains("4096"))
-        assertTrue(text.contains("不影响已保存的文件"))
+        assertFalse(text.contains("缓冲"))
+        assertFalse(text.contains("运行时事件"))
+        assertTrue(text.contains("没跟上"))
+        assertTrue(text.contains("已保存的文件不受影响"))
     }
 
     @Test fun perFileWorkShowsWhatIsLeftRatherThanAFrozenScreen() {
@@ -356,8 +362,8 @@ class CaptureProgressTest {
                 "layout_debug_ring" to 9_011L))
         val text = event.warningText()
         assertTrue(text.contains("5009011"))
-        assertTrue(text.contains("方法事件"))
-        assertTrue(text.contains("布局诊断"))
+        assertTrue(text.contains("方法调用记录"))
+        assertTrue(text.contains("调试诊断"))
     }
 
     @Test fun everyLossSlotHasAReadableName() {

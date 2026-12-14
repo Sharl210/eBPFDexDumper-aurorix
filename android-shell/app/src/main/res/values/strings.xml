@@ -35,6 +35,8 @@
     <string name="opt_fix_desc">多花一点时间。关掉的话，拿到的原始数据要另外跑一次整理，遇到结构损坏也不会自动处理。</string>
     <string name="opt_elf">顺带抓应用自己带的 .so 库</string>
     <string name="opt_elf_desc">只能抓到一部分：代码是动态生成、或者加载后马上从内存里抹掉的，抓不到。文件可能很大。这一项还在早期，结果需要自己核对。</string>
+    <string name="opt_native_buffer">再从内存缓冲区里找一遍没登记的 DEX</string>
+    <string name="opt_native_buffer_desc">有些 DEX 在交给系统之前先在内存里拼好，正常途径看不到。打开后程序会盯着内存拷贝动作去捞，能多找到一些，但大部分候选都是普通数据，会被逐个检查后丢掉，比较费时。默认关闭。</string>
 
     <string name="output_title">结果放在哪</string>
     <string name="output_hint">采集出来的文件都放这里。下面「明细」页只显示这个目录里的东西，换目录之后原来的结果不会消失。</string>

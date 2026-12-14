@@ -230,6 +230,21 @@ struct
     __type(value, u32);
 } dexFileCache_map SEC(".maps");
 
+// Where a DEX stopped being streamed because the chunk ring was full.
+//
+// The ring is shared by every DEX in flight. When one cannot reserve, its
+// offset does not move, and every later method execution retries that exact
+// offset and counts another loss each time. A real run reported 2.7 million
+// losses that way while only one address was actually stuck. Recording the
+// stalled offset lets the probe skip repeats instead of re-reporting them.
+struct
+{
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 10240);
+    __type(key, struct capture_key_t);
+    __type(value, u32);
+} chunkStall_map SEC(".maps");
+
 // methodCodeCache map to track which methods have had their bytecode read.
 // LRU for the same reason as dexFileCache_map; an evicted entry just causes
 // one bytecode re-read, which user space dedups by content.

@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var traceSwitch: SwitchCompat
     private lateinit var fixSwitch: SwitchCompat
     private lateinit var elfSwitch: SwitchCompat
+    private lateinit var nativeBufferSwitch: SwitchCompat
     private lateinit var modeSummary: TextView
     private lateinit var homeContent: View
     private lateinit var settingsContent: View
@@ -83,6 +84,10 @@ class MainActivity : AppCompatActivity() {
         val user = data.getIntExtra(AppPickerActivity.EXTRA_USER, 0)
         val clone = data.getBooleanExtra(AppPickerActivity.EXTRA_CLONE, false)
         selected = InstalledApp(pkg, label.ifBlank { pkg }, version, uid, false, user, clone)
+        // Remembering the choice is what makes the next run one tap: the same
+        // app is what a user dumps repeatedly, and re-picking it every time was
+        // pure friction.
+        prefs.target = selected
         renderTarget()
     }
 
@@ -118,6 +123,7 @@ class MainActivity : AppCompatActivity() {
         traceSwitch = findViewById(R.id.traceSwitch)
         fixSwitch = findViewById(R.id.fixSwitch)
         elfSwitch = findViewById(R.id.elfSwitch)
+        nativeBufferSwitch = findViewById(R.id.nativeBufferSwitch)
         modeSummary = findViewById(R.id.modeSummary)
         homeContent = findViewById(R.id.homeContent)
         settingsContent = findViewById(R.id.settingsContent)
@@ -151,6 +157,9 @@ class MainActivity : AppCompatActivity() {
         // Native coverage is a read-only scan of memory the target already
         // mapped, so it is on unless the user turns it off.
         elfSwitch.isChecked = true
+        // Off by default: most candidates are not a DEX, so this is work the user
+        // opts into rather than paying for on every run.
+        nativeBufferSwitch.isChecked = false
         statusText.text = getString(R.string.status_ready)
         renderOutputPath()
         renderBatteryCard()
@@ -166,6 +175,11 @@ class MainActivity : AppCompatActivity() {
                 savedInstanceState.getString("selectedVersion"), savedInstanceState.getInt("selectedUid", -1),
                 false, savedInstanceState.getInt("selectedUser", 0), savedInstanceState.getBoolean("selectedClone"))
         }
+        // A saved instance state only exists across a config change. On a cold
+        // start the last target comes from preferences, so the page opens ready
+        // to start instead of asking for the same app again. A run already in
+        // flight keeps its own request, which is the authority while it runs.
+        if (selected == null && !CaptureStateStore.state.running) selected = prefs.target
         renderTarget()
         renderModeSummary()
         showTab(savedInstanceState?.getInt("selectedTab", TAB_CAPTURE) ?: TAB_CAPTURE)
@@ -297,7 +311,8 @@ class MainActivity : AppCompatActivity() {
         }
         val request = CaptureRequest(app.packageName, app.label, app.uid, app.userId,
             runDirectory(app.packageName).absolutePath, selectedMode(), traceSwitch.isChecked,
-            fixSwitch.isChecked, elfSwitch.isChecked, app.versionName, app.isClone)
+            fixSwitch.isChecked, elfSwitch.isChecked, nativeBufferSwitch.isChecked,
+            app.versionName, app.isClone)
         runCatching { CaptureService.start(this, request) }
             .onFailure { appendLog("无法启动采集服务：${it.message}") }
     }
@@ -468,6 +483,7 @@ class MainActivity : AppCompatActivity() {
         traceSwitch.isEnabled = !state.running
         fixSwitch.isEnabled = !state.running
         elfSwitch.isEnabled = !state.running
+        nativeBufferSwitch.isEnabled = !state.running
         findViewById<View>(R.id.pickPathButton).isEnabled = !state.running
         findViewById<View>(R.id.rootCheckButton).isEnabled = !state.running
         findViewById<View>(R.id.batteryButton).isEnabled = !state.running

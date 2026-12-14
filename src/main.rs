@@ -126,9 +126,14 @@ struct DumpArgs {
     #[arg(long)]
     no_maps_scan: bool,
 
-    /// Disable libc native buffer probes for mmap/mprotect/memcpy/memmove.
+    /// Scan libc mmap/mprotect/memcpy buffers for DEX candidates.
+    ///
+    /// Off by default. The events are speculative: every candidate costs a ring
+    /// slot and a user-space scan, and most of them are not a DEX. It used to be
+    /// on whenever native ELF capture was on, which silently charged the DEX
+    /// rings for work that only that other feature needed.
     #[arg(long)]
-    no_native_buffer_scan: bool,
+    native_buffer_scan: bool,
 
     /// Experimental: dump anonymous executable ARM64 ELF candidates from native loader behavior.
     #[arg(long)]
@@ -633,7 +638,7 @@ fn dispatch(cli: Cli) -> Result<Option<dump::RunOutcome>> {
                 debug_layout: args.debug_layout,
                 code_item_fallback: !args.no_code_item_fallback,
                 maps_scan: !args.no_maps_scan,
-                native_buffer_scan: !args.no_native_buffer_scan,
+                native_buffer_scan: args.native_buffer_scan,
                 native_elf_scan: args.native_elf_scan,
                 auto_stop: args.auto_stop && !args.no_auto_stop,
                 wait_for_target: args.wait_for_target,
