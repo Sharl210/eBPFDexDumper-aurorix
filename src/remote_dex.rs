@@ -53,6 +53,13 @@ impl ByteSource for SliceSource<'_> {
 /// keeps "the process died mid-read" from becoming "this class has no parent".
 pub struct ProcessSource {
     pub pid: u32,
+    /// Where the DEX starts in the target's address space.
+    ///
+    /// The index reader works in file offsets, so every read is `base + offset`.
+    /// Using an offset as an address reads the process's first pages instead of
+    /// the DEX and silently returns someone else's bytes, which then parses as
+    /// nonsense rather than as an error.
+    pub base: u64,
     /// Reads `len` bytes at `address` in the target. Returns whatever was
     /// readable, which may be empty.
     pub read: fn(u32, u64, u32) -> Vec<u8>,
@@ -60,7 +67,8 @@ pub struct ProcessSource {
 
 impl ByteSource for ProcessSource {
     fn read(&self, offset: u64, len: u32) -> Option<Vec<u8>> {
-        let bytes = (self.read)(self.pid, offset, len);
+        let address = self.base.checked_add(offset)?;
+        let bytes = (self.read)(self.pid, address, len);
         if bytes.is_empty() {
             None
         } else {
@@ -103,6 +111,28 @@ fn le16(bytes: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
+/// Resolves a type index to its descriptor from the given tables.
+///
+/// Used while building the class index; the public path goes through `DexIndex`
+/// so the tables are validated once.
+fn read_descriptor(source: &dyn ByteSource, tables: &Tables, type_idx: u32) -> Option<String> {
+    if type_idx >= tables.type_ids_size {
+        return None;
+    }
+    let offset = u64::from(tables.type_ids_off).checked_add(u64::from(type_idx).checked_mul(4)?)?;
+    let entry = source.read(offset, 4)?;
+    let string_idx = le32(&entry, 0)?;
+    if string_idx >= tables.string_ids_size {
+        return None;
+    }
+    let id_offset =
+        u64::from(tables.string_ids_off).checked_add(u64::from(string_idx).checked_mul(4)?)?;
+    let id = source.read(id_offset, 4)?;
+    let data_off = le32(&id, 0)?;
+    let bytes = source.read(u64::from(data_off), STRING_WINDOW)?;
+    decode_mutf8(&bytes)
+}
+
 /// A DEX with its tables located, able to answer class-name questions with a few
 /// small reads.
 pub struct DexIndex {
@@ -111,9 +141,14 @@ pub struct DexIndex {
     /// superclass index is NO_INDEX (java.lang.Object does not appear here as a
     /// class of its own in most app DEXes, but the field can hold it).
     superclasses: Vec<Option<u32>>,
-    /// Highest class index the table can address, so lookups reject garbage
-    /// without a second pass.
-    class_count: u32,
+    /// `descriptor → row` for the classes this DEX defines.
+    ///
+    /// Without this, resolving one class name re-read the whole class table, and
+    /// a hierarchy walk re-read it once per level. On a real app DEX that table
+    /// is 7105 rows (227KB) and method events arrive by the million, so the scan
+    /// turned a bounded lookup into the dominant cost. Building the map once at
+    /// load keeps each later walk to a hash probe.
+    class_rows: std::collections::HashMap<String, u32>,
 }
 
 impl DexIndex {
@@ -160,6 +195,7 @@ impl DexIndex {
         }
 
         let mut superclasses = Vec::new();
+        let mut class_rows = std::collections::HashMap::new();
         if tables.class_defs_size > 0 {
             let len = tables.class_defs_size.checked_mul(CLASS_DEF_SIZE)?;
             let table = source.read(u64::from(tables.class_defs_off), len)?;
@@ -176,13 +212,27 @@ impl DexIndex {
                 } else {
                     Some(superclass)
                 });
+                // Record the row's own name now, once, rather than rescanning
+                // this table on every lookup.
+                if let Some(class_idx) = le32(&table, base) {
+                    if let Some(descriptor) = read_descriptor(source, &tables, class_idx) {
+                        class_rows.insert(descriptor, index as u32);
+                    }
+                }
             }
+        }
+
+        // The index must name every class the table defines. A short index would
+        // silently turn "this class has a parent in this DEX" into "unknown",
+        // which weakens every hierarchy answer without any error surfacing.
+        if class_rows.len() != tables.class_defs_size as usize {
+            return None;
         }
 
         Some(Self {
             tables,
             superclasses,
-            class_count: tables.class_defs_size,
+            class_rows,
         })
     }
 
@@ -259,7 +309,7 @@ impl DexIndex {
         let mut seen = std::collections::BTreeSet::new();
         while seen.insert(current.clone()) && seen.len() <= MAX_CHAIN {
             chain.push(current.clone());
-            let Some(class_idx) = self.class_index_of(source, &current) else {
+            let Some(class_idx) = self.class_index_of(&current) else {
                 break;
             };
             let Some(superclass) = self.superclasses.get(class_idx as usize).copied().flatten()
@@ -296,7 +346,7 @@ impl DexIndex {
         // The test distinguishes the two by asking whether that final class has a
         // row at all, not merely whether it appeared in the walk.
         let last = chain.last()?;
-        if self.class_index_of(source, last).is_some() {
+        if self.class_index_of(last).is_some() {
             // Reached a row for it; a row with no superclass is a root.
             Some(false)
         } else {
@@ -306,32 +356,27 @@ impl DexIndex {
 
     /// Finds the class_def whose `class_idx` names `descriptor`.
     ///
-    /// The class table is keyed by class index, not by name, so this resolves
-    /// each candidate's descriptor until one matches. That is bounded by the
-    /// number of classes and only runs while a hierarchy is being walked.
-    fn class_index_of(&self, source: &dyn ByteSource, descriptor: &str) -> Option<u32> {
-        if self.class_count == 0 {
+    /// Resolved from the map built at load time: the class table is keyed by
+    /// class index, not by name, so a name lookup needs either this map or a scan
+    /// per call.
+    fn class_index_of(&self, descriptor: &str) -> Option<u32> {
+        self.class_rows.get(descriptor).copied()
+    }
+
+    /// The type index stored in one class table row.
+    ///
+    /// A row's class index is a type index, while the row number is a position;
+    /// `class_descriptor` takes the former, so anything checking a row against
+    /// its own name has to go through this.
+    #[cfg(test)]
+    fn class_index_of_row(&self, source: &dyn ByteSource, row: u32) -> Option<u32> {
+        if row >= self.class_rows.len() as u32 {
             return None;
         }
-        // The class_defs table stores class_idx at +0; the superclass table was
-        // built from the same order, so position == row and class_idx is the
-        // value read back here.
-        let len = self.class_count.checked_mul(CLASS_DEF_SIZE)?;
-        let table = source.read(u64::from(self.tables.class_defs_off), len)?;
-        if table.len() != len as usize {
-            return None;
-        }
-        for row in 0..self.class_count as usize {
-            let base = row * CLASS_DEF_SIZE as usize;
-            let class_idx = le32(&table, base)?;
-            let Some(candidate) = self.class_descriptor(source, class_idx) else {
-                continue;
-            };
-            if candidate == descriptor {
-                return Some(row as u32);
-            }
-        }
-        None
+        let offset = u64::from(self.tables.class_defs_off)
+            .checked_add(u64::from(row.checked_mul(CLASS_DEF_SIZE)?))?;
+        let bytes = source.read(offset, 4)?;
+        le32(&bytes, 0)
     }
 }
 
@@ -782,7 +827,7 @@ mod real_dex {
         let index = DexIndex::load(&source).expect("load real dex");
 
         let mut decoded = 0usize;
-        for row in 0..index.class_count {
+        for row in 0..index.class_rows.len() as u32 {
             let Some(descriptor) = index.class_descriptor(&source, row) else {
                 continue;
             };
@@ -795,5 +840,62 @@ mod real_dex {
             decoded += 1;
         }
         assert!(decoded > 0, "no class descriptor decoded");
+    }
+}
+
+#[cfg(test)]
+mod real_index_coverage {
+    use super::*;
+    use std::io::Read as _;
+
+    /// The class index built at load must name every class the table defines.
+    ///
+    /// Indexing moved name resolution from a scan-per-lookup to one pass at load,
+    /// and an ordering mistake there would silently drop entries: a class that
+    /// exists but is missing from the map reads as "not defined here", which
+    /// turns a decidable hierarchy into "unknown". This compares the index against
+    /// the table it was built from, on a real DEX.
+    #[test]
+    fn every_defined_class_is_in_the_index() {
+        let Ok(path) = std::env::var("EBPFDEX_REAL_DEX") else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|mut file| file.read_to_end(&mut bytes))
+            .expect("read real dex");
+        let source = SliceSource::new(&bytes);
+        let index = DexIndex::load(&source).expect("load real dex");
+
+        assert!(!index.class_rows.is_empty(), "dex has no classes");
+        assert_eq!(
+            index.class_rows.len(),
+            index.superclasses.len(),
+            "index has {} entries for {} classes",
+            index.class_rows.len(),
+            index.superclasses.len()
+        );
+
+        // Each mapping must point back at the row that produced it. The row is a
+        // position in the class table, and the table's own class index for that
+        // row is a type index — `class_descriptor` takes the latter, so reading
+        // the row's class index first is what makes this check mean anything.
+        for (descriptor, row) in &index.class_rows {
+            let row_class_idx = index
+                .class_index_of_row(&source, *row)
+                .expect("row has a class index");
+            let resolved = index
+                .class_descriptor(&source, row_class_idx)
+                .expect("class index resolves to a descriptor");
+            assert_eq!(&resolved, descriptor, "row {row} maps to the wrong class");
+        }
+
+        // And a specific known class from this DEX must be findable by name.
+        let sample = index
+            .class_rows
+            .keys()
+            .find(|name| name.contains("AssetPackManagerFactory"))
+            .expect("the sample class exists in this dex");
+        assert!(index.class_index_of(sample).is_some());
     }
 }

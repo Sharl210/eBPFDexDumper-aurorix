@@ -1566,7 +1566,7 @@ mod imp {
             // saved, never whether the live Application can be identified.
             // A method event is the only place the declaring class of running
             // code is known, so identification is driven from here.
-            self.record_live_application(hdr.pid, hdr.method_index);
+            self.record_live_application(hdr.pid, hdr.begin, hdr.method_index);
             if self
                 .ambiguous_dex
                 .read()
@@ -2872,7 +2872,7 @@ mod imp {
         /// Records an unconfirmed Application-class/method diagnostic candidate.
         /// A method's declaring class does not identify the runtime receiver or
         /// prove that the framework retained this instance.
-        fn record_live_application(&self, pid: u32, method_idx: u32) {
+        fn record_live_application(&self, pid: u32, begin: u64, method_idx: u32) {
             // Answering "which class declares this method" must not read the
             // whole DEX. On a cold start the first method events arrive before
             // any DEX has been saved, and a compiled app DEX is tens of
@@ -2882,6 +2882,7 @@ mod imp {
             // same question from a few hundred bytes.
             let source = crate::remote_dex::ProcessSource {
                 pid,
+                base: begin,
                 read: |pid, address, len| read_remote_mem(pid, address, len).unwrap_or_default(),
             };
             let Some(index) = crate::remote_dex::DexIndex::load(&source) else {
