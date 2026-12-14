@@ -130,8 +130,9 @@ struct receiver_event_data_t {
 // reports exactly like an interpreted one.
 struct jit_method_event_data_t {
     u64 art_method_ptr;
+    u64 dex_begin;       // resolved from the ArtMethod, for the user-side index walk
+    u32 method_index;
     u32 pid;
-    u32 reserved;
 };
 
 // Event for notifying read failures - go should use readRemoteMem

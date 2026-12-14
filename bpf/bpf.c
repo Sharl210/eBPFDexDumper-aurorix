@@ -992,14 +992,22 @@ int uprobe_libart_jitCompile(struct pt_regs *ctx)
     if (bpf_map_update_elem(&jit_seen_map, &art_method_ptr, &one, BPF_ANY) != 0) {
         return 0;
     }
+    struct art_layout_t *layout = get_art_layout();
+    u64 dex_begin = 0;
+    u32 size = 0;
+    u32 method_index = 0;
+    if (!resolve_dex_from_art_method(art_method_ptr, layout, &dex_begin, &size, &method_index)) {
+        return 0;
+    }
     struct jit_method_event_data_t *event =
         bpf_ringbuf_reserve(&jit_events, sizeof(*event), 0);
     if (!event) {
         return 0;
     }
     event->art_method_ptr = art_method_ptr;
+    event->dex_begin = dex_begin;
+    event->method_index = method_index;
     event->pid = pid;
-    event->reserved = 0;
     bpf_ringbuf_submit(event, 0);
     return 0;
 }

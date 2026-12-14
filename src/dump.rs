@@ -2446,6 +2446,25 @@ mod imp {
         /// than a wrong name. Field offsets are probed in a small window and the
         /// first one that validates wins; the validation is the evidence, not a
         /// name comparison.
+        /// Handles one JIT-entry event.
+        ///
+        /// A compiled method never passes the interpreter probes; the identity
+        /// walk here is the same one method events use, so JIT-only execution
+        /// reports identically. The handler feeds the shared
+        /// `record_live_application` path — an Application subclass entering the
+        /// JIT is exactly as interesting as one being interpreted.
+        fn handle_jit_event(&self, data: &[u8]) {
+            let Some(evt) = JitEvent::parse(data) else {
+                return;
+            };
+            self.record_live_application(
+                evt.pid,
+                evt.dex_begin,
+                evt.method_index,
+                self.target_package.as_deref(),
+            );
+        }
+
         fn handle_framework_holder_event(&self, data: &[u8]) {
             let Some(evt) = FrameworkHolderEvent::parse(data) else {
                 return;
@@ -3468,6 +3487,7 @@ mod imp {
         receiver_events: RingBuf<aya::maps::MapData>,
         receiver_watch: AyaHashMap<MapData, u64, u32>,
         framework_holder_events: RingBuf<aya::maps::MapData>,
+        jit_events: RingBuf<aya::maps::MapData>,
         loaded_apk_watch: AyaHashMap<MapData, u64, u32>,
         /// The Application class the manifest declares, filled by the caller
         /// right after construction.
@@ -3649,6 +3669,29 @@ mod imp {
                     attached_art += 1;
                 }
 
+                if let Some(target) = targets.jit_compile {
+                    match attach_probe(
+                        &mut ebpf,
+                        pid,
+                        "uprobe_libart_jitCompile",
+                        &config.libart,
+                        target.addr,
+                        &mut links,
+                    ) {
+                        Ok(()) => {
+                            attached_art += 1;
+                            println!(
+                                "[+] JIT CompileMethod hook enabled (libart offset 0x{:x})",
+                                target.addr
+                            );
+                        }
+                        Err(err) => {
+                            capture_incomplete = true;
+                            eprintln!("[-] failed to attach JIT CompileMethod: {err:#}")
+                        }
+                    }
+                }
+
                 if !targets.nterp_invoke_addrs.is_empty() {
                     capture_incomplete = true;
                     eprintln!("[!] Internal nterp handler candidates have no verified argument ABI; entry-style attachment disabled");
@@ -3818,6 +3861,10 @@ mod imp {
                 ebpf.take_map("framework_holder_events")
                     .context("framework_holder_events map not found")?,
             )?;
+            let jit_events = RingBuf::try_from(
+                ebpf.take_map("jit_events")
+                    .context("jit_events map not found")?,
+            )?;
             let receiver_events = RingBuf::try_from(
                 ebpf.take_map("receiver_events")
                     .context("receiver_events map not found")?,
@@ -3843,6 +3890,7 @@ mod imp {
                 receiver_events,
                 receiver_watch,
                 framework_holder_events,
+                jit_events,
                 loaded_apk_watch,
                 declared_application_class,
             })
@@ -3870,6 +3918,7 @@ mod imp {
             drain!(jni_events, handle_jni_event);
             drain!(receiver_events, handle_receiver_event);
             drain!(framework_holder_events, handle_framework_holder_event);
+            drain!(jit_events, handle_jit_event);
         }
         fn detach(&mut self, state: &DumpState) {
             if let Some(ebpf) = self.ebpf.take() {
@@ -5243,6 +5292,35 @@ mod imp {
             };
             Some(Self {
                 loaded_apk: read_u64(0)?,
+                dex_begin: read_u64(8)?,
+                method_index: read_u32(16)?,
+                pid: read_u32(20)?,
+            })
+        }
+    }
+
+    // JIT entry event: matches `struct jit_method_event_data_t` in bpf.
+    // Layout: art_method_ptr@0, dex_begin@8, method_index@16, pid@20.
+    const JIT_EVENT_SIZE: usize = 24;
+
+    struct JitEvent {
+        dex_begin: u64,
+        method_index: u32,
+        pid: u32,
+    }
+
+    impl JitEvent {
+        fn parse(data: &[u8]) -> Option<Self> {
+            if data.len() < JIT_EVENT_SIZE {
+                return None;
+            }
+            let read_u64 = |off: usize| -> Option<u64> {
+                u64::from_le_bytes(data.get(off..off + 8)?.try_into().ok()?).into()
+            };
+            let read_u32 = |off: usize| -> Option<u32> {
+                u32::from_le_bytes(data.get(off..off + 4)?.try_into().ok()?).into()
+            };
+            Some(Self {
                 dex_begin: read_u64(8)?,
                 method_index: read_u32(16)?,
                 pid: read_u32(20)?,

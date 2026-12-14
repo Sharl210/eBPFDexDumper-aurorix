@@ -110,6 +110,11 @@ pub struct ArtHookTargets {
     pub verify_class: Option<ResolvedTarget>,
     pub dex_file_ctor: Option<ResolvedTarget>,
     pub register_dex_file: Option<ResolvedTarget>,
+    /// JIT compile entry: hot methods are compiled before execution and never
+    /// pass the interpreter probes, so this is the identification path for
+    /// code the interpreter cannot see. Optional — a ROM without the export
+    /// simply runs without JIT-side identification.
+    pub jit_compile: Option<ResolvedTarget>,
     pub nterp_invoke_addrs: Vec<ResolvedTarget>,
 }
 
@@ -198,6 +203,9 @@ fn find_art_offsets_inner(
         }
         if targets.register_dex_file.is_none() && is_art_register_dex_file_symbol(&name) {
             targets.register_dex_file = Some(ResolvedTarget::new(value, TargetSource::Symbol));
+        }
+        if targets.jit_compile.is_none() && is_art_jit_compile_symbol(&name) {
+            targets.jit_compile = Some(ResolvedTarget::new(value, TargetSource::Symbol));
         }
     }
 
@@ -437,6 +445,10 @@ fn is_target_art_symbol(name: &str) -> bool {
         // the interpreter probes, so this is the identification path for hot
         // code. Both the mangled form and the short form match across versions.
         || (name.contains("3art") && name.contains("3jit") && name.contains("14CompileMethod"))
+}
+
+fn is_art_jit_compile_symbol(name: &str) -> bool {
+    name.contains("3jit") && name.contains("14CompileMethod")
 }
 
 fn is_art_register_dex_file_symbol(name: &str) -> bool {
