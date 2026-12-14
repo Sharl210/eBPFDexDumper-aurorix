@@ -458,13 +458,16 @@ class OverlayBallService : Service() {
         countText?.text = when {
             work != null -> "处理 ${work.processed}/${work.total}"
             run.stopping -> run.label.ifBlank { "已请求停止" }
-            else -> "写入 ${state.files} 个"
+            // "写入" counts every output file; "已完整落盘" counts DEXes only, and
+            // a native ELF can make them differ by an honest amount. Naming the
+            // unit on each side keeps the two numbers from reading as a conflict.
+            else -> "已写入 ${state.files} 个文件"
         }
         detailText?.text = when {
             work != null -> "写入 ${work.written} · 失败 ${work.failed}\n跳过重复 ${work.skipped}"
             run.stopping -> listOfNotNull(stopLabel(run.reason), "原始写入 ${state.files} 个").joinToString("\n")
             else -> listOfNotNull(run.discovered?.takeIf { it > 0 }?.let { total ->
-                "已发现 $total 个 DEX" + (run.saved?.let { "\n已完整落盘 ${minOf(it, total)} 个" } ?: "")
+                "已发现 $total 个 DEX" + (run.saved?.let { "\n已完整落盘 ${minOf(it, total)} 个 DEX" } ?: "")
             }, run.rejected?.takeIf { it > 0 }?.let { "非目标 $it 个" },
                 run.pending?.takeIf { it > 0 }?.let { "待拼装 $it 项" },
                 state.outputs.size).joinToString("\n")

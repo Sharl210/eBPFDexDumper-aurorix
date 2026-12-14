@@ -29,6 +29,47 @@ fun stopLabel(reason: String?): String? = when (reason) {
     else -> null
 }
 
+/**
+ * A file-by-file step after the scan has stopped.
+ *
+ * Writing the per-DEX code files and moving half-read files into `partial/` both
+ * cross the same slow output volume, so both report a count instead of leaving
+ * the screen frozen. `done` advances on every entry, including the ones that
+ * were skipped or failed, so the denominator always finishes.
+ */
+data class FileWork(
+    val stage: String,
+    val total: Long,
+    val done: Long,
+    val written: Long,
+    val failed: Long,
+) {
+    val pending: Long get() = (total - done).coerceAtLeast(0)
+    val percent: Int get() = if (total <= 0) 0 else (done * 100 / total).toInt().coerceIn(0, 100)
+
+    val label: String get() {
+        val what = when (stage) {
+            "flush_work" -> "写入代码记录"
+            "partial_work" -> "保留不完整文件"
+            else -> "处理文件"
+        }
+        if (total <= 0) return "$what · 没有需要处理的文件"
+        val tail = if (failed > 0) " · 失败 $failed 个" else ""
+        if (pending == 0L) return "$what · 已完成 $total 个$tail"
+        return "$what $done/$total · 还剩 $pending 个$tail"
+    }
+
+    companion object {
+        fun checked(stage: String?, total: Long?, done: Long?, failed: Long?): FileWork? {
+            if (stage == null || total == null || done == null) return null
+            if (total !in 0L..5_000_000L) return null
+            if (done !in 0L..total) return null
+            val bad = (failed ?: 0).coerceIn(0L, done)
+            return FileWork(stage, total, done, written = done - bad, failed = bad)
+        }
+    }
+}
+
 // Startup and event-stream failures use -1, not an exit code from the process.
 fun runnerExitLabel(code: Int): String = if (code < 0) {
     "无法确认采集程序的退出码"
@@ -53,6 +94,8 @@ data class CaptureProgress(
     val saved: Long? = null,
     val rejected: Long? = null,
     val repair: RepairWork? = null,
+    /** Post-scan file work: code records being written, partial files being kept. */
+    val fileWork: FileWork? = null,
     // Unlike startedAt (current collection/finalization phase), this is the log's time origin.
     val sessionStartedAt: Long = startedAt,
 ) {
@@ -62,6 +105,7 @@ data class CaptureProgress(
     val percent: Int? get() = when {
         stage == "exit" -> 100
         else -> activeWork?.takeIf { it.processed < it.total }?.percent
+            ?: fileWork?.takeIf { it.pending > 0 }?.percent
     }
     val label: String get() {
         val work = activeWork
@@ -70,6 +114,7 @@ data class CaptureProgress(
                 .joinToString(" · ")
             stage == "exit" -> "收尾完成 100%"
             work != null -> "已处理 ${work.processed}/${work.total}" + (percent?.let { "（$it%）" } ?: "")
+            fileWork != null -> fileWork.label + (percent?.let { "（$it%）" } ?: "")
             completed > 0 -> "收尾 $completed/$total"
             else -> ""
         }
@@ -82,7 +127,7 @@ data class CaptureProgress(
     private fun unpackLabel(): List<String> = listOfNotNull(
         discovered?.takeIf { it > 0 }?.let { total ->
             "已发现 $total 个 DEX" +
-                (saved?.let { " · 已完整落盘 ${minOf(it, total)} 个" } ?: "") +
+                (saved?.let { " · 已完整落盘 ${minOf(it, total)} 个 DEX" } ?: "") +
                 (rejected?.takeIf { it > 0 }?.let { " · 非目标 $it 个" } ?: "")
         },
         pending?.takeIf { it > 0 }?.let { "待拼装 $it 项" },
@@ -115,13 +160,22 @@ class CaptureProgressTracker(val startedAt: Long, autoFix: Boolean) {
 
     fun event(stage: String?, now: Long, reason: String? = null, rounds: Long? = null,
         pending: Long? = null, repair: RepairWork? = null,
-        discovered: Long? = null, saved: Long? = null, rejected: Long? = null) {
+        discovered: Long? = null, saved: Long? = null, rejected: Long? = null,
+        fileWork: FileWork? = null) {
         if (stage == null || stage == "exit") return
         if (stage == "repair_work") {
             val previous = finalizing ?: return
             if (previous.stage == "repair" && repair != null && repair.follows(previous.repair)) {
-                finalizing = previous.copy(repair = repair)
+                finalizing = previous.copy(repair = repair, fileWork = null)
             }
+            return
+        }
+        if (stage == "flush_work" || stage == "partial_work") {
+            val previous = finalizing ?: return
+            if (fileWork == null) return
+            // The last count of a step must stay visible: dropping it would blank
+            // the label at exactly the moment the step ended.
+            finalizing = previous.copy(fileWork = fileWork)
             return
         }
         val index = checkpoints.indexOf(stage)
@@ -133,7 +187,9 @@ class CaptureProgressTracker(val startedAt: Long, autoFix: Boolean) {
             if (index >= 0 && index != count) return
             finalizing = CaptureProgress(true, if (index == count) count + 1 else count,
                 checkpoints.size, stage, previous?.startedAt ?: now, previous?.reason ?: reason,
-                repair = previous?.repair, sessionStartedAt = startedAt)
+                // A new checkpoint means the previous step's file list is over.
+                repair = previous?.repair?.takeIf { stage == "repair" },
+                sessionStartedAt = startedAt)
             return
         }
         if (finalizing != null && finalizing?.stage != "request") return

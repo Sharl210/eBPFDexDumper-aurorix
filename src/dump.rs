@@ -2653,47 +2653,85 @@ mod imp {
             // A half-received copy of a file that is not the target's code is not
             // a partial result: it must not be preserved, counted or reported.
             let rejected = self.rejected_dex.read().unwrap().clone();
-            for ((pid, begin), entry) in pending {
-                if rejected.contains_key(&(pid, begin)) {
-                    let _ = fs::remove_file(&entry.path);
-                    continue;
-                }
-                self.incomplete
-                    .store(true, std::sync::atomic::Ordering::Release);
-                let dir = self.output_dir.join("partial");
-                if let Err(error) = fs::create_dir_all(&dir) {
-                    eprintln!("[partial] create {}: {error}", dir.display());
-                    continue;
-                }
-                let path = dir.join(format!("dex_{pid:x}_{begin:x}_{}.partial", entry.total));
-                if let Err(error) = fs::rename(&entry.path, &path) {
-                    eprintln!("[partial] preserve {}: {error}", entry.path.display());
-                    continue;
-                }
-                let manifest = path.with_extension("json");
-                let ranges: Vec<_> = entry
-                    .intervals
-                    .iter()
-                    .map(|(start, end)| [*start, *end])
-                    .collect();
-                if let Err(error) = write_atomically(
-                    &manifest,
-                    &serde_json::to_vec_pretty(&serde_json::json!({
-                        "status":"partial", "pid":pid,"begin":begin,"expected_size":entry.total,
-                        "expected_generation":entry.identity,
-                        "target_elf_class":TARGET_ELF_CLASS, "runner_abi":RUNNER_ABI,
-                        "abi_scope":ABI_SCOPE,
-                        "covered_ranges":ranges,"reason":"capture stopped before all chunks arrived"
-                    }))
-                    .unwrap_or_default(),
-                ) {
-                    eprintln!("[partial] manifest {}: {error}", manifest.display());
-                }
+            // Renaming a partial file crosses the FUSE output volume, which is the
+            // same slow path flush_json writes through, so it is reported the same
+            // way. The denominator is known before the first rename.
+            let total = pending.len() as u64;
+            let mut kept = 0u64;
+            let mut done = 0u64;
+            if total > 0 {
                 super::emit_jsonl_event(
-                    "artifact",
-                    serde_json::json!({"kind":"dex-partial","path":path,"manifest":manifest}),
+                    "progress",
+                    serde_json::json!({
+                        "stage":"partial_work", "total":total, "kept":kept, "done":done
+                    }),
                 );
             }
+            for ((pid, begin), entry) in pending {
+                if self.keep_one_pending(pid, begin, &entry, &rejected) {
+                    kept += 1;
+                }
+                // Every entry advances the count, including the ones dropped as
+                // another app's code or that failed to rename: a denominator that
+                // only moves on success stalls the display at 1/3 forever.
+                done += 1;
+                super::emit_jsonl_event(
+                    "progress",
+                    serde_json::json!({
+                        "stage":"partial_work", "total":total, "kept":kept, "done":done
+                    }),
+                );
+            }
+        }
+
+        /// Preserves one half-received DEX. Returns whether a file was kept.
+        fn keep_one_pending(
+            &self,
+            pid: u32,
+            begin: u64,
+            entry: &DexRecvState,
+            rejected: &HashMap<(u32, u64), String>,
+        ) -> bool {
+            if rejected.contains_key(&(pid, begin)) {
+                let _ = fs::remove_file(&entry.path);
+                return false;
+            }
+            self.incomplete
+                .store(true, std::sync::atomic::Ordering::Release);
+            let dir = self.output_dir.join("partial");
+            if let Err(error) = fs::create_dir_all(&dir) {
+                eprintln!("[partial] create {}: {error}", dir.display());
+                return false;
+            }
+            let path = dir.join(format!("dex_{pid:x}_{begin:x}_{}.partial", entry.total));
+            if let Err(error) = fs::rename(&entry.path, &path) {
+                eprintln!("[partial] preserve {}: {error}", entry.path.display());
+                return false;
+            }
+            let manifest = path.with_extension("json");
+            let ranges: Vec<_> = entry
+                .intervals
+                .iter()
+                .map(|(start, end)| [*start, *end])
+                .collect();
+            if let Err(error) = write_atomically(
+                &manifest,
+                &serde_json::to_vec_pretty(&serde_json::json!({
+                    "status":"partial", "pid":pid,"begin":begin,"expected_size":entry.total,
+                    "expected_generation":entry.identity,
+                    "target_elf_class":TARGET_ELF_CLASS, "runner_abi":RUNNER_ABI,
+                    "abi_scope":ABI_SCOPE,
+                    "covered_ranges":ranges,"reason":"capture stopped before all chunks arrived"
+                }))
+                .unwrap_or_default(),
+            ) {
+                eprintln!("[partial] manifest {}: {error}", manifest.display());
+            }
+            super::emit_jsonl_event(
+                "artifact",
+                serde_json::json!({"kind":"dex-partial","path":path,"manifest":manifest}),
+            );
+            true
         }
 
         /// Records that one more file reached the output directory.
@@ -2856,11 +2894,28 @@ mod imp {
                 std::mem::take(&mut *records)
             };
 
+            // Writing one code file per DEX took 22 seconds on a real run while
+            // the panel showed nothing between "draining" and "flush", which is
+            // the longest stretch a user waits with a frozen screen. Both counts
+            // are known up front, so the wait can be reported rather than endured.
+            let total = records_by_dex.len() as u64;
+            let mut done = 0u64;
+            let mut written = 0u64;
+            let mut missing = 0u64;
+            super::emit_jsonl_event(
+                "progress",
+                serde_json::json!({
+                    "stage":"flush_work", "total":total,
+                    "done":done, "written":written, "missing":missing
+                }),
+            );
             for ((pid, begin), records) in records_by_dex {
                 if self.ambiguous_dex.read().unwrap().contains(&(pid, begin)) {
+                    done += 1;
                     continue;
                 }
                 if records.is_empty() {
+                    done += 1;
                     continue;
                 }
                 let size = self
@@ -2891,6 +2946,15 @@ mod imp {
                             "pid":pid, "begin":begin, "records":records.len()
                         }),
                     );
+                    missing += 1;
+                    done += 1;
+                    super::emit_jsonl_event(
+                        "progress",
+                        serde_json::json!({
+                            "stage":"flush_work", "total":total,
+                            "done":done, "written":written, "missing":missing
+                        }),
+                    );
                     continue;
                 };
                 let file_name = self
@@ -2904,6 +2968,15 @@ mod imp {
                     "Saved code records to {} ({} entries)",
                     file_name.display(),
                     records.len()
+                );
+                written += 1;
+                done += 1;
+                super::emit_jsonl_event(
+                    "progress",
+                    serde_json::json!({
+                        "stage":"flush_work", "total":total,
+                        "done":done, "written":written, "missing":missing
+                    }),
                 );
             }
             Ok(())
@@ -3404,6 +3477,21 @@ mod imp {
         pending: u64,
     }
 
+    /// Everything the panel would redraw when an unpack progress event arrives.
+    ///
+    /// It exists as one value so a field cannot be left out of the comparison
+    /// that decides whether to emit the event. `saved` was missing once and the
+    /// panel showed "已完整落盘 10" while 11 files were already on disk, until
+    /// some unrelated field happened to move.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct UnpackStatus<'a> {
+        reason: &'a str,
+        round: u64,
+        pending: usize,
+        discovered: usize,
+        saved: u64,
+    }
+
     impl DexCaptureSnapshot {
         fn settled(&self) -> bool {
             self.saved > 0 && self.pending == 0
@@ -3874,7 +3962,17 @@ mod imp {
             } else {
                 "waiting"
             };
-            let status = (reason, last_round, pending_count, discovered);
+            // `saved` belongs here: without it a DEX that finished saving did not
+            // change the tuple, so the panel kept showing the previous count until
+            // some unrelated field moved. A real run showed "写入 11" next to
+            // "已完整落盘 10" on the same screen for the rest of the run.
+            let status = UnpackStatus {
+                reason,
+                round: last_round,
+                pending: pending_count,
+                discovered,
+                saved,
+            };
             if last_status != Some(status) {
                 last_status = Some(status);
                 super::emit_jsonl_event(
@@ -5344,6 +5442,39 @@ mod imp {
             assert_eq!(result_status(0, true), "partial");
             assert_eq!(result_status(3, true), "partial");
             assert_eq!(result_status(3, false), "completed");
+        }
+
+        #[test]
+        fn a_finished_dex_alone_invalidates_the_last_unpack_status() {
+            let before = UnpackStatus {
+                reason: "pending",
+                round: 12,
+                pending: 2,
+                discovered: 125,
+                saved: 10,
+            };
+            // One more DEX landed. Nothing else about the run moved: same reason,
+            // same round, same pending items, same discovered set. The old tuple
+            // compared equal here and the panel stayed at 10 for good.
+            let after = UnpackStatus {
+                saved: 11,
+                ..before
+            };
+            assert_ne!(before, after);
+        }
+
+        #[test]
+        fn unpack_status_still_ignores_a_repeat_of_the_same_counters() {
+            let first = UnpackStatus {
+                reason: "waiting",
+                round: 6,
+                pending: 0,
+                discovered: 84,
+                saved: 5,
+            };
+            // The scan polls far faster than anything changes; repeating the same
+            // snapshot must not emit an event every poll.
+            assert_eq!(first, UnpackStatus { ..first });
         }
 
         #[test]

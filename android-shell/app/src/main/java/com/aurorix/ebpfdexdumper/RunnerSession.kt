@@ -40,12 +40,16 @@ data class RunnerEvent(
     val repair: RepairWork?,
     val records: Long?,
     val count: Long?,
+    /** Per-file work after the scan stopped: code records, partial files. */
+    val fileWork: FileWork? = null,
 )
 
 fun RunnerEvent.warningText(): String = when (kind) {
-    "method_records_without_dex_body" -> "缺少文件主体，未写入 ${records ?: "未知数量的"} 条记录"
-    "producer_loss" -> "丢失 ${count ?: "未知数量的"} 条事件"
-    "dex-partial" -> "已保留不完整数据：${path ?: message ?: kind}"
+    "method_records_without_dex_body" ->
+        "${records ?: "未知数量的"} 条方法记录对应的 DEX 没读到，未写入代码文件"
+    "producer_loss" ->
+        "缓冲已满，${count ?: "未知数量的"} 条运行时事件没能记下来（不影响已保存的文件）"
+    "dex-partial" -> "只读到一部分，已保留：${path ?: message ?: kind}"
     else -> listOfNotNull(kind, message, reason, path).filter { it.isNotBlank() }
         .distinct().joinToString(" · ").ifBlank { "未提供详细原因" }
 }
@@ -335,6 +339,10 @@ object RunnerEventParser {
                 repair = if (json.optString("stage") == "repair_work") RepairWork.checked(
                     number("total"), number("written"), number("failed"), number("skipped"),
                 ) else null,
+                fileWork = FileWork.checked(
+                    json.optString("stage").takeIf { it == "flush_work" || it == "partial_work" },
+                    number("total"), number("done"), number("missing"),
+                ),
                 attachedArt = if (json.has("attached_art") && !json.isNull("attached_art")) {
                     json.optLong("attached_art")
                 } else {

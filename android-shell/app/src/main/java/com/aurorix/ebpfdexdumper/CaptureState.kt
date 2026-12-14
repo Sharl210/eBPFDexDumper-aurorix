@@ -32,11 +32,19 @@ data class OutputStats(
         bytes < 1048576 -> String.format(Locale.ROOT, "%.1f KiB", bytes / 1024.0)
         else -> String.format(Locale.ROOT, "%.2f MiB", bytes / 1048576.0)
     }
+    /**
+     * What is missing, in words a person can act on.
+     *
+     * These used to read "不完整提示 N 次 · 缺少主体的记录 N 条 · 丢失事件 N 条",
+     * which a reader took for a malfunction of the app. None of them is a fault:
+     * each names a limit that was hit and what it cost. The wording says that
+     * limit and that cost, and never uses a bare "丢失".
+     */
     val issues: String get() = listOfNotNull(
-        "不完整提示 $partialNotices 次".takeIf { partialNotices > 0 },
-        "缺少主体的记录 $missingRecords 条".takeIf { missingRecords > 0 },
-        "丢失事件 $lostEvents 条".takeIf { lostEvents > 0 },
-    ).joinToString(" · ")
+        "$partialNotices 个文件只保存了一部分，已放进 partial 目录".takeIf { partialNotices > 0 },
+        "$missingRecords 条方法记录没等到对应的 DEX，未写入代码文件".takeIf { missingRecords > 0 },
+        "$lostEvents 条运行时事件超过缓冲上限，没有记下来".takeIf { lostEvents > 0 },
+    ).joinToString("\n")
 }
 
 data class CaptureState(

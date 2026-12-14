@@ -113,7 +113,7 @@
     <string name="stop_retry">停止失败，请重试</string>
     <string name="wait_exit">等待采集程序退出</string>
     <string name="wait_exit_check">暂未找到目标进程；这不等于脱壳完成</string>
-    <string name="wait_pending">仍有待处理数据</string>
+    <string name="wait_pending">还有文件在拼接</string>
     <string name="check_reset">检测到变化</string>
     <string name="check_active">正在检查</string>
     <string name="check_dex_settled">已确认脱壳完成</string>
@@ -127,6 +127,8 @@
     <string name="log_copy_failed">无法复制日志，请重试</string>
     <string name="elapsed_format">已用 %s</string>
     <string name="stage_flush">正在写入文件</string>
+    <string name="stage_flush_work">正在写入代码记录</string>
+    <string name="stage_partial_work">正在保留不完整文件</string>
     <string name="stage_repair">正在修复 DEX</string>
     <string name="stage_report">正在生成报告</string>
     <string name="stage_done">本次收尾完成</string>

@@ -128,6 +128,10 @@ class CaptureService : Service() {
         "request" -> R.string.wait_stop
         "draining" -> R.string.stage_draining
         "flush" -> R.string.stage_flush
+        // Both are file-by-file steps on the slow output volume. Falling through to
+        // "正在采集" left the panel claiming it was still collecting during finish.
+        "flush_work" -> R.string.stage_flush_work
+        "partial_work" -> R.string.stage_partial_work
         "repair" -> R.string.stage_repair
         "report" -> R.string.stage_report
         "done", "run_finished" -> R.string.wait_exit
@@ -152,7 +156,7 @@ class CaptureService : Service() {
         val stage = if (finished) "run_finished" else event.stage.takeIf { event.event == "progress" }
         val now = SystemClock.elapsedRealtime()
         tracker.event(stage, now, event.reason, event.rounds, event.pending, event.repair,
-            event.discovered, event.saved, event.rejected)
+            event.discovered, event.saved, event.rejected, event.fileWork)
         val progress = tracker.current
         val reported = if (finished) old.withResultReport(event.status, event.success) else old
         val next = reported.copy(status = describe(progress), progress = progress, stopping = progress.stopping,
@@ -175,6 +179,8 @@ class CaptureService : Service() {
             stage == "draining" -> "开始收尾 · ${stopLabel(event.reason) ?: event.reason ?: "未知原因"}"
             stage == "capturing" -> "原始累计写入 ${next.files} 个"
             stage == "repair_work" -> event.repair?.summary ?: "修复计数不可用"
+            stage == "flush_work" || stage == "partial_work" ->
+                event.fileWork?.label ?: "文件处理计数不可用"
             event.event == "warning" -> event.warningText()
             else -> event.message ?: event.stage ?: event.path ?: event.kind ?: event.status ?: event.event
         }
