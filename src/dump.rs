@@ -783,7 +783,6 @@ mod imp {
     use sha1::{Digest, Sha1};
     use std::collections::{HashMap, HashSet};
     use std::fs;
-    use std::os::fd::AsRawFd;
     use std::path::PathBuf;
     use std::sync::{Arc, RwLock};
     use std::thread;
@@ -1949,44 +1948,22 @@ mod imp {
             temp: &std::path::Path,
         ) -> Result<()> {
             use sha2::{Digest as _, Sha256};
-            let file = fs::File::open(temp)?;
-            anyhow::ensure!(
-                file.metadata()?.len() == size as u64,
-                "chunk file size mismatch"
-            );
-            let mapped = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    size as usize,
-                    libc::PROT_READ,
-                    libc::MAP_PRIVATE,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            anyhow::ensure!(
-                mapped != libc::MAP_FAILED,
-                "map received DEX: {}",
-                std::io::Error::last_os_error()
-            );
-            struct Mapping(*mut libc::c_void, usize);
-            impl Drop for Mapping {
-                fn drop(&mut self) {
-                    unsafe {
-                        libc::munmap(self.0, self.1);
-                    }
-                }
-            }
-            let mapping = Mapping(mapped, size as usize);
-            let bytes = unsafe { std::slice::from_raw_parts(mapping.0.cast::<u8>(), mapping.1) };
-            let parser = DexParser::new(bytes).context("assembled chunks are not a valid DEX")?;
-            let generation = le64(bytes, 8).unwrap_or(0);
+            // Read the finished file instead of mapping it. The output directory
+            // lives on /storage/emulated, a FUSE mount, and a mapped region past
+            // the last written page faulted with SEGV_MAPERR on the device even
+            // though the length and the file contents checked out. Reading is
+            // bounded by the size check below and never depends on page state.
+            let bytes = fs::read(temp)?;
+            anyhow::ensure!(bytes.len() == size as usize, "chunk file size mismatch");
+            let data = bytes.as_slice();
+            let parser = DexParser::new(data).context("assembled chunks are not a valid DEX")?;
+            let generation = le64(data, 8).unwrap_or(0);
             anyhow::ensure!(
                 expected_identity == u64::MAX || generation == expected_identity,
                 "chunk header generation disagrees with assembled DEX header"
             );
             let mut hasher = Sha256::new();
-            hasher.update(bytes);
+            hasher.update(data);
             let digest = hex::encode(hasher.finalize());
             // Chunk assembly is fed by the runtime's own registration events, so
             // this normally is the app; the same ownership rule applies anyway so
@@ -1998,8 +1975,6 @@ mod imp {
             // segfault, which killed the whole run right after attach.
             let mapped = self.mapped_path(pid, begin);
             let foreign = self.foreign_dex_reason(&parser, &mapped);
-            drop(mapping);
-            drop(file);
             if let Some(reason) = foreign {
                 fs::remove_file(temp)?;
                 self.reject_dex_with_temp(pid, begin, size, &reason, Some(temp));
@@ -2252,7 +2227,6 @@ mod imp {
         ) -> Result<()> {
             use sha2::{Digest as _, Sha256};
             use std::io::{Read, Write};
-            use std::os::fd::AsRawFd;
             if let Some(reason) = self.should_skip_system(identity.pid, begin, size) {
                 self.reject_dex(
                     identity.pid,
@@ -2347,41 +2321,18 @@ mod imp {
                 );
                 return Ok(());
             }
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    size as usize,
-                    libc::PROT_READ,
-                    libc::MAP_PRIVATE,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            anyhow::ensure!(
-                ptr != libc::MAP_FAILED,
-                "map streamed DEX: {}",
-                std::io::Error::last_os_error()
-            );
-            struct Mapping(*mut libc::c_void, usize);
-            impl Drop for Mapping {
-                fn drop(&mut self) {
-                    unsafe {
-                        libc::munmap(self.0, self.1);
-                    }
-                }
-            }
-            let mapping = Mapping(ptr, size as usize);
-            let bytes = unsafe { std::slice::from_raw_parts(mapping.0.cast::<u8>(), mapping.1) };
+            // Same reason as the chunk path: read the finished file rather than
+            // mapping it. This file also sits on the FUSE output volume, where a
+            // mapped read past the last written page faulted with SEGV_MAPERR.
+            let stored = fs::read(&temp)?;
+            anyhow::ensure!(stored.len() == size as usize, "streamed DEX size mismatch");
+            let bytes = stored.as_slice();
             let parsed = DexParser::new(bytes);
             let valid = parsed.is_ok();
             let generation = le64(bytes, 8).or(generation).unwrap_or(0);
             // The map scan reads every DEX header it can find in the target, so
-            // this path is where a mapped framework jar would otherwise become a
-            // file in the result. Ownership is decided by the class table, and it
-            // must be decided while `mapping` is still alive: the parser borrows
-            // those bytes, so classifying after `drop(mapping)` reads unmapped
-            // memory. That is a segfault on a 10 MB jar, and it killed a run
-            // right after attach.
+            // this path is where a framework jar would otherwise become a file in
+            // the result. Ownership is decided by the class table.
             let foreign = match &parsed {
                 Ok(parser) => {
                     let path = self.mapped_path(identity.pid, begin);
@@ -2389,7 +2340,6 @@ mod imp {
                 }
                 Err(_) => None,
             };
-            drop(mapping);
             if let Some(reason) = foreign {
                 let _ = fs::remove_file(&temp);
                 self.reject_dex(identity.pid, begin, size, &reason);
