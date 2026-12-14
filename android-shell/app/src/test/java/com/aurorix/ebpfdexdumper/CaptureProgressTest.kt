@@ -313,6 +313,9 @@ class CaptureProgressTest {
         assertFalse(text.contains("运行时事件"))
         assertTrue(text.contains("没跟上"))
         assertTrue(text.contains("已保存的文件不受影响"))
+        // The magnitude has to survive the rewording: without it a reader cannot
+        // tell a rounding miss from one that cost whole files.
+        assertTrue(text.contains("4096"))
     }
 
     @Test fun perFileWorkShowsWhatIsLeftRatherThanAFrozenScreen() {
@@ -364,6 +367,8 @@ class CaptureProgressTest {
         assertTrue(text.contains("5009011"))
         assertTrue(text.contains("方法调用记录"))
         assertTrue(text.contains("调试诊断"))
+        assertFalse(text.contains("缓冲"))
+        assertFalse(text.contains("运行时事件"))
     }
 
     @Test fun everyLossSlotHasAReadableName() {

@@ -61,8 +61,10 @@ fun RunnerEvent.warningText(): String = when (kind) {
         // "缓冲已满 / 运行时事件" told the reader nothing about what actually
         // happened and read like a fault. What happened is that the target
         // produced data faster than it could be read, and it is worth saying so
-        // plainly, together with what it did and did not cost.
-        "程序读得没目标产生得快，这一小段没跟上$detail；已保存的文件不受影响"
+        // plainly, together with how much and what it did not cost. The count
+        // stays: a magnitude is what tells a large miss from a rounding error.
+        val amount = count?.let { "有 $it 处" } ?: ""
+        "程序读得没目标产生得快，这一小段${amount}没跟上$detail；已保存的文件不受影响"
     }
     "dex-partial" -> "只读到一部分，已保留：${path ?: message ?: kind}"
     else -> listOfNotNull(kind, message, reason, path).filter { it.isNotBlank() }
