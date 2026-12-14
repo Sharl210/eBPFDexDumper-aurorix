@@ -1,5 +1,6 @@
 pub mod application;
 pub mod art;
+pub mod axml;
 pub mod bytecode;
 pub mod compatibility;
 pub mod dex;
@@ -7,6 +8,7 @@ pub mod dump;
 pub mod fix;
 pub mod frame;
 pub mod platform;
+pub mod remote_dex;
 pub mod shutdown;
 pub mod so;
 pub mod so_fix;

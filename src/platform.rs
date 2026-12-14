@@ -122,6 +122,28 @@ pub fn lookup_uid_by_package_name(pkg: &str) -> Result<u32> {
     anyhow::bail!("failed to resolve uid for package {pkg:?}")
 }
 
+/// Reads one entry out of a zip archive as raw bytes.
+///
+/// The runner is already privileged and the platform ships `unzip`, which is far
+/// cheaper than linking an inflater into this binary: reading a manifest is a
+/// one-off step, not a hot path. A path is passed as its own argv element so a
+/// filename can never be split into extra arguments.
+pub fn read_apk_entry(apk: &str, entry: &str) -> Option<Vec<u8>> {
+    // Only a plain name is accepted; a path would let a caller read an arbitrary
+    // file through the archive helper.
+    if entry.is_empty() || entry.contains('/') || entry.contains('\\') || entry.starts_with('-') {
+        return None;
+    }
+    let output = Command::new("unzip")
+        .args(["-p", apk, entry])
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    Some(output.stdout)
+}
+
 fn run_command(program: &str, args: &[&str]) -> Result<String> {
     let output = Command::new(program)
         .args(args)

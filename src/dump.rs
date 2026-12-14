@@ -1564,7 +1564,9 @@ mod imp {
             // Application detection runs before the ambiguous-DEX guard on
             // purpose: whether a DEX is ambiguous only affects which files get
             // saved, never whether the live Application can be identified.
-            self.record_live_application(hdr.pid, hdr.begin, hdr.size, hdr.method_index);
+            // A method event is the only place the declaring class of running
+            // code is known, so identification is driven from here.
+            self.record_live_application(hdr.pid, hdr.method_index);
             if self
                 .ambiguous_dex
                 .read()
@@ -2870,77 +2872,78 @@ mod imp {
         /// Records an unconfirmed Application-class/method diagnostic candidate.
         /// A method's declaring class does not identify the runtime receiver or
         /// prove that the framework retained this instance.
-        fn record_live_application(&self, pid: u32, begin: u64, size: u32, method_idx: u32) {
-            // The cached copy only exists after a DEX has been saved, and the
-            // Application constructor runs before that in a cold start. Reading
-            // the file straight out of the target process covers that window, so
-            // identification does not depend on which event arrived first.
-            let cached = self
-                .dex_cache
-                .read()
-                .unwrap()
-                .get(&(pid, begin))
-                .and_then(|path| fs::read(path).ok());
-            let bytes = match cached {
-                Some(bytes) => bytes,
-                None => match read_remote_mem(pid, begin, size) {
-                    Ok(bytes) if bytes.len() == size as usize => bytes,
-                    _ => return,
-                },
+        fn record_live_application(&self, pid: u32, method_idx: u32) {
+            // Answering "which class declares this method" must not read the
+            // whole DEX. On a cold start the first method events arrive before
+            // any DEX has been saved, and a compiled app DEX is tens of
+            // megabytes: one `process_vm_readv` of that size comes back short,
+            // and a short read cannot be told apart from "no answer". A real run
+            // therefore reported no clues at all. The index tables answer the
+            // same question from a few hundred bytes.
+            let source = crate::remote_dex::ProcessSource {
+                pid,
+                read: |pid, address, len| read_remote_mem(pid, address, len).unwrap_or_default(),
             };
-            let Ok(parser) = DexParser::new(&bytes) else {
+            let Some(index) = crate::remote_dex::DexIndex::load(&source) else {
                 return;
             };
-            let Ok(info) = parser.get_method_info(method_idx) else {
+            let Some(descriptor) = index.method_declaring_class(&source, method_idx) else {
                 return;
             };
-            let hierarchy: std::collections::BTreeMap<String, String> =
-                parser.class_hierarchy().into_iter().collect();
-            // This is the declaring DEX class for an observed method; neither
-            // constructor entry nor lifecycle method identifies its receiver.
+            let Some(method_name) = index.method_name(&source, method_idx) else {
+                return;
+            };
+            // Only a constructor or a lifecycle callback says anything about the
+            // Application's lifetime; any other method would add noise.
             let is_lifecycle = matches!(
-                info.method_name.as_str(),
+                method_name.as_str(),
                 "attachBaseContext" | "onCreate" | "onConfigurationChanged" | "onLowMemory"
             );
-            if info.method_name != "<init>" && !is_lifecycle {
+            if method_name != "<init>" && !is_lifecycle {
                 return;
             }
-            // A constructor event proves only that code declared by this class
-            // ran; it does not prove the factory was configured or retained.
-            let is_factory = crate::application::inherits(
-                &info.class_name,
-                "Landroid/app/AppComponentFactory;",
-                &hierarchy,
-            );
+
+            // A factory is identified by inheriting the framework class. The
+            // walk reports "unknown" when the chain leaves this DEX, and an
+            // unknown chain must not be recorded as a match.
+            let is_factory =
+                index.inherits(&source, &descriptor, "Landroid/app/AppComponentFactory;")
+                    == Some(true);
             if is_factory {
-                let name = crate::application::descriptor_to_class(&info.class_name);
+                let name = crate::application::descriptor_to_class(&descriptor);
                 let mut list = self.factories.write().unwrap();
                 if !list.iter().any(|f| f.class_name == name) {
                     list.push(crate::application::LiveComponentFactory { class_name: name });
                 }
             }
-            let descriptor = info.class_name.clone();
-            let chain = crate::application::chain_for(&descriptor, &hierarchy);
-            if chain.is_empty()
-                || chain.last().map(String::as_str) != Some("android.app.Application")
-            {
+
+            let chain = index.superclass_chain(&source, &descriptor);
+            let reaches_application =
+                index.inherits(&source, &descriptor, "Landroid/app/Application;");
+            if reaches_application != Some(true) {
                 return;
             }
-            let class_name = chain.first().cloned().unwrap_or_else(|| descriptor.clone());
+            let class_name = crate::application::descriptor_to_class(&descriptor);
             let wraps = chain
                 .iter()
+                .skip(1)
                 .filter(|link| {
-                    link.as_str() != "android.app.Application" && link.ends_with("Application")
+                    link.as_str() != "Landroid/app/Application;"
+                        && crate::application::descriptor_to_class(link).ends_with("Application")
                 })
                 .count()
                 > 0;
+            let chain_classes: Vec<String> = chain
+                .iter()
+                .map(|link| crate::application::descriptor_to_class(link))
+                .collect();
 
             let mut list = self.live_applications.write().unwrap();
             if let Some(existing) = list.iter_mut().find(|row| row.class_name == class_name) {
                 // Same class seen again: record the lifecycle call if it is new
                 // rather than adding a duplicate row.
-                if is_lifecycle && !existing.lifecycle.iter().any(|m| m == &info.method_name) {
-                    existing.lifecycle.push(info.method_name.clone());
+                if is_lifecycle && !existing.lifecycle.iter().any(|m| m == &method_name) {
+                    existing.lifecycle.push(method_name.clone());
                 }
                 return;
             }
@@ -2948,10 +2951,10 @@ mod imp {
             list.push(crate::application::LiveApplication {
                 order,
                 class_name,
-                chain,
+                chain: chain_classes,
                 wraps_application: wraps,
                 lifecycle: if is_lifecycle {
-                    vec![info.method_name.clone()]
+                    vec![method_name]
                 } else {
                     Vec::new()
                 },
@@ -4191,12 +4194,20 @@ mod imp {
             }
         }
         super::emit_jsonl_event("progress", serde_json::json!({"stage":"report"}));
+        // Read the declaration at report time, not at start: the target may have
+        // been reinstalled between the two, and the manifest that matters is the
+        // one whose code was just observed.
+        let declared = config
+            .package_name
+            .as_deref()
+            .and_then(read_declared_application);
         if let Err(error) = write_application_report(
             &config.out,
             config.package_name.as_deref(),
             state.live_applications_snapshot(),
             state.factories_snapshot(),
             state.registered_dex_count(),
+            declared,
         ) {
             state
                 .incomplete
@@ -5345,12 +5356,14 @@ mod imp {
         live: Vec<crate::application::LiveApplication>,
         factories: Vec<crate::application::LiveComponentFactory>,
         dexes_seen: u64,
+        declared: Option<crate::application::Declared>,
     ) -> Result<()> {
         let report = crate::application::render_report(
             &live,
             &factories,
             package.unwrap_or("(unknown)"),
             dexes_seen,
+            declared.as_ref(),
         );
         let path = dir.join("real_application.txt");
         std::fs::write(&path, report).with_context(|| format!("write {}", path.display()))?;
@@ -5358,14 +5371,44 @@ mod imp {
             "artifact",
             serde_json::json!({
                 "path":path.display().to_string(), "kind":"application-report",
-                "validation":"unconfirmed class/method diagnostics; runtime instance not observed"
+                "validation":"manifest declaration plus observed executions; the framework-held object itself is not read"
             }),
         );
         println!(
-            "[+] real_application.txt: {} 个未确认的类/方法线索",
+            "[+] real_application.txt: 清单声明 {} · 运行期观测到 {} 个类",
+            declared
+                .as_ref()
+                .map(|d| {
+                    if d.application_class.is_some() || d.component_factory.is_some() {
+                        "已读到"
+                    } else {
+                        "未声明"
+                    }
+                })
+                .unwrap_or("未读到"),
             live.len()
         );
         Ok(())
+    }
+
+    /// Reads the target's own manifest and returns what it declares.
+    ///
+    /// Only the base APK is opened: split APKs carry no `<application>`, and the
+    /// class names live in the base manifest. Any failure yields `None`, which
+    /// the report states instead of guessing.
+    fn read_declared_application(package: &str) -> Option<crate::application::Declared> {
+        let apk = crate::platform::apk_path_for_package(package)?;
+        // Extracting one entry needs an inflater this binary does not carry, and
+        // the runner already has the platform's own `unzip`. Only the base APK is
+        // read: a split carries no `<application>`.
+        let bytes = crate::platform::read_apk_entry(&apk, "AndroidManifest.xml")?;
+        let facts = crate::axml::parse_manifest(&bytes)?;
+        // A manifest with neither attribute is a real answer — the platform then
+        // uses its defaults — and is different from failing to read the file.
+        Some(crate::application::Declared {
+            application_class: facts.application_class,
+            component_factory: facts.component_factory,
+        })
     }
 
     /// Walks the readable maps of one process looking for DEX headers.

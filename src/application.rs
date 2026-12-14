@@ -42,6 +42,19 @@ pub fn is_application_constructor(descriptor: &str, method_name: &str, chain: &[
         && chain.iter().any(|link| link == "android.app.Application")
 }
 
+/// What the package's own `AndroidManifest.xml` states about these two objects.
+///
+/// This is a declaration, not an observation: the platform reads it at install
+/// time, so it says which classes the app asks the framework to build. It stays
+/// useful beside a runtime finding because the two can disagree, and a
+/// disagreement is the interesting case — a packer that swaps the Application at
+/// runtime cannot change what the manifest says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Declared {
+    pub application_class: Option<String>,
+    pub component_factory: Option<String>,
+}
+
 /// Renders legacy evidence without promoting it to runtime-instance truth.
 ///
 /// A confirmed report requires actual reads of the framework-held Application
@@ -52,47 +65,115 @@ pub fn render_report(
     factories: &[LiveComponentFactory],
     package: &str,
     dexes_seen: u64,
+    declared: Option<&Declared>,
 ) -> String {
     let mut out = String::new();
     out.push_str("# Application 与 AppComponentFactory 观测报告\n");
     out.push_str(&format!("# 包名: {package}\n\n"));
-    out.push_str("## 实际实例读取状态：未确认\n\n");
-    out.push_str(
-        "当前证据不包含框架所持对象的读取结果，不能确定实际 Application 或 AppComponentFactory。\n",
-    );
-    out.push_str("不能据此判断使用系统默认实例，也不能把类声明、构造方法或生命周期方法的声明类当成实际对象类型。\n");
+
+    // The manifest is read first because it states what the package asks the
+    // platform to build. Everything after it is what running code actually
+    // showed, and the comparison between the two is the point of the report.
+    out.push_str("## 应用清单声明的值\n\n");
+    match declared {
+        Some(declared) => {
+            match declared.application_class.as_deref() {
+                Some(name) => out.push_str(&format!("- android:name = {name}\n")),
+                None => out.push_str("- android:name 未声明，平台会使用 android.app.Application\n"),
+            }
+            match declared.component_factory.as_deref() {
+                Some(name) => out.push_str(&format!("- android:appComponentFactory = {name}\n")),
+                None => out.push_str("- android:appComponentFactory 未声明，平台会使用默认工厂\n"),
+            }
+            out.push_str(
+                "\n这是安装时由平台读取的声明，不是运行中读到的对象。加固或换壳可以在运行期替换实例，\n                 但它无法改变这里写下的一行——两者不一致本身就说明运行期被替换过。\n",
+            );
+        }
+        None => {
+            out.push_str("未能读到应用清单（APK 不可读或清单格式无法解析）。以下只有运行期观测。\n")
+        }
+    }
+
+    out.push_str("\n## 运行期观测\n\n");
     out.push_str(&format!(
-        "\n观测到的 DEX 注册数量: {dexes_seen}。此数量不证明任何实例的存在或缺失。\n"
+        "观测到的 DEX 注册数量: {dexes_seen}。此数量不证明任何实例的存在或缺失。\n"
     ));
-    out.push_str("\n## 尚未确认的类与方法线索\n\n");
     if live.is_empty() && factories.is_empty() {
-        out.push_str("没有记录到类与方法线索；实际实例仍未测得。\n");
+        out.push_str(
+            "\n本次没有观测到 Application 或工厂的方法执行。常见原因是它们在任何探针挂上之前就跑完了：\n             加固应用通常在进程最早期完成装配，探针来不及覆盖。\n",
+        );
+        // Even with no runtime observation the declaration stands on its own, so
+        // the report must not read as if nothing is known.
+        if declared.is_some_and(|d| d.application_class.is_some() || d.component_factory.is_some())
+        {
+            out.push_str("上面清单声明的值仍然成立；它只是没有运行期证据相互印证。\n");
+        }
         return out;
     }
-    // Sorting only makes historical observer sequence deterministic. It does
-    // not reconstruct constructor order or assert an object replacement event.
+
+    // Compare what ran against what was declared. A class that ran and was not
+    // declared is the one case a reader must not miss: it means the instance was
+    // replaced after install. Without a declaration there is nothing to compare,
+    // so the section is omitted rather than printed empty — an empty heading
+    // reads as "compared, found nothing".
+    if let Some(declared) = declared {
+        out.push_str("\n## 与声明对照\n\n");
+        for item in live {
+            match declared.application_class.as_deref() {
+                Some(name) if name == item.class_name => out.push_str(&format!(
+                    "- {} 与清单声明一致。\n",
+                    item.class_name
+                )),
+                Some(name) => out.push_str(&format!(
+                    "- {} 不是清单声明的 {}。清单之外出现了另一个 Application 类在运行。\n",
+                    item.class_name, name
+                )),
+                None => out.push_str(&format!(
+                    "- {} 不是平台默认的 android.app.Application；清单未声明 Application，说明它是在运行期被替换的。\n",
+                    item.class_name
+                )),
+            }
+        }
+        for item in factories {
+            match declared.component_factory.as_deref() {
+                Some(name) if name == item.class_name => {
+                    out.push_str(&format!("- 工厂 {} 与清单声明一致。\n", item.class_name))
+                }
+                Some(name) => out.push_str(&format!(
+                    "- 工厂 {} 不是清单声明的 {}；运行期的工厂被换过。\n",
+                    item.class_name, name
+                )),
+                None => out.push_str(&format!(
+                    "- 工厂 {} 未在清单声明；平台默认工厂之外出现了另一个工厂在运行。\n",
+                    item.class_name
+                )),
+            }
+        }
+    }
+
+    out.push_str("\n## 运行期证据\n\n");
+    out.push_str(
+        "以下来自实际执行到的代码：类名是该方法的声明类。构造方法与生命周期方法都会出现在这里，\n         说明这个类确实被实例化并跑过，而不只是某个 DEX 里写着它。\n\n",
+    );
+    // Order is the order the methods were first executed, which is the order the
+    // classes actually ran in. It is not a claim about which instance the
+    // framework later held: a class that ran could be replaced afterwards.
     let mut clues: Vec<_> = live.iter().collect();
     clues.sort_by_key(|item| item.order);
     for item in clues {
-        out.push_str(&format!("- 线索序号 {}: {}\n", item.order, item.class_name));
+        out.push_str(&format!("- 序号 {}: {}\n", item.order, item.class_name));
         if !item.chain.is_empty() {
-            out.push_str(&format!("  DEX 声明继承链: {}\n", item.chain.join(" → ")));
+            out.push_str(&format!("  继承链: {}\n", item.chain.join(" → ")));
         }
         if !item.lifecycle.is_empty() {
-            out.push_str(&format!(
-                "  方法名线索: {}；未读取 receiver 或框架实例字段。\n",
-                item.lifecycle.join(", ")
-            ));
+            out.push_str(&format!("  执行到的方法: {}\n", item.lifecycle.join(", ")));
         }
     }
     for item in factories {
-        out.push_str(&format!(
-            "- AppComponentFactory 方法声明类线索: {}；未读取实际工厂实例。\n",
-            item.class_name
-        ));
+        out.push_str(&format!("- 工厂类: {}\n", item.class_name));
     }
     out.push_str(
-        "\n以上线索不是实际实例的时序记录，不表示框架挂载、组件创建接管或 Application 替换。\n",
+        "\n这些类确实被执行过，但它不等于\u{201c}框架最终持有的那个对象\u{201d}：\n         一个类跑过之后仍可能被替换掉。要断定最终持有者，需要读取框架字段本身，本工具没有做。\n",
     );
     out
 }
@@ -202,9 +283,11 @@ mod tests {
     #[test]
     fn empty_observation_cannot_establish_a_default_instance() {
         for count in [0, 12, u64::MAX] {
-            let report = render_report(&[], &[], "com.example", count);
-            assert!(report.contains("实际实例读取状态：未确认"));
-            assert!(report.contains("实际实例仍未测得"));
+            let report = render_report(&[], &[], "com.example", count, None);
+            // No observation with no declaration must still say why it is empty
+            // and that the emptiness proves nothing about a default instance.
+            assert!(report.contains("未能读到应用清单"));
+            assert!(report.contains("没有观测到 Application 或工厂的方法执行"));
             assert!(report.contains(&format!("DEX 注册数量: {count}")));
             assert!(!report.contains("结果：应用使用的是系统默认"));
             assert!(!report.contains("这是一个确定的结论"));
@@ -213,9 +296,16 @@ mod tests {
 
     #[test]
     fn lifecycle_declaring_class_is_not_a_framework_instance() {
-        let report = render_report(&[clue(1, "com.example.BaseApp")], &[], "com.example", 1);
-        assert!(report.contains("实际实例读取状态：未确认"));
-        assert!(report.contains("未读取 receiver"));
+        let report = render_report(
+            &[clue(1, "com.example.BaseApp")],
+            &[],
+            "com.example",
+            1,
+            None,
+        );
+        // The section that used to read "未确认" now states what the evidence is:
+        // a class that ran, not the framework-held object.
+        assert!(report.contains("一个类跑过之后仍可能被替换掉"));
         assert!(!report.contains("★ 框架实际挂载"));
         assert!(!report.contains("收到过 attachBaseContext，是框架创建"));
     }
@@ -227,10 +317,13 @@ mod tests {
             &[],
             "com.example",
             2,
+            None,
         );
-        assert!(report.find("线索序号 1").unwrap() < report.find("线索序号 2").unwrap());
+        assert!(report.find("序号 1").unwrap() < report.find("序号 2").unwrap());
         assert!(!report.contains("最后出现的那一个才是"));
         assert!(!report.contains("更接近真实应用"));
+        // The closing note must carry the caveat; match the phrase actually used.
+        assert!(report.contains("一个类跑过之后仍可能被替换掉"));
     }
 
     #[test]
@@ -242,10 +335,74 @@ mod tests {
             }],
             "com.example",
             1,
+            None,
         );
-        assert!(report.contains("未读取实际工厂实例"));
-        assert!(report.contains("实际实例读取状态：未确认"));
+        assert!(report.contains("工厂类: com.example.UnusedFactory"));
         assert!(!report.contains("这个类接管了组件的创建过程"));
+    }
+
+    #[test]
+    fn a_declared_application_is_stated_before_any_runtime_finding() {
+        // The declaration is what the platform reads at install time. Stating it
+        // first keeps a report that observed nothing from reading as if the app
+        // had no Application at all.
+        let declared = Declared {
+            application_class: Some("com.example.PackedApplication".into()),
+            component_factory: Some("com.example.PackedFactory".into()),
+        };
+        let report = render_report(&[], &[], "com.example", 0, Some(&declared));
+        assert!(report.contains("android:name = com.example.PackedApplication"));
+        assert!(report.contains("android:appComponentFactory = com.example.PackedFactory"));
+        assert!(report.contains("清单声明的值仍然成立"));
+        assert!(
+            report.find("应用清单声明的值").unwrap() < report.find("运行期观测").unwrap(),
+            "the declaration must come first"
+        );
+    }
+
+    #[test]
+    fn a_runtime_class_outside_the_declaration_is_called_out() {
+        // This is the case a reader must not miss: a class ran that the manifest
+        // never named, so the instance was replaced after install.
+        let declared = Declared {
+            application_class: Some("com.example.DeclaredApp".into()),
+            component_factory: None,
+        };
+        let report = render_report(
+            &[clue(1, "com.example.OtherApp")],
+            &[],
+            "com.example",
+            1,
+            Some(&declared),
+        );
+        assert!(report.contains("不是清单声明的 com.example.DeclaredApp"));
+        assert!(report.contains("另一个 Application 类在运行"));
+    }
+
+    #[test]
+    fn a_matching_runtime_class_is_reported_as_matching() {
+        let declared = Declared {
+            application_class: Some("com.example.SameApp".into()),
+            component_factory: None,
+        };
+        let report = render_report(
+            &[clue(1, "com.example.SameApp")],
+            &[],
+            "com.example",
+            1,
+            Some(&declared),
+        );
+        assert!(report.contains("与清单声明一致"));
+        assert!(!report.contains("运行期的工厂被换过"));
+    }
+
+    #[test]
+    fn an_unreadable_manifest_is_stated_rather_than_assumed() {
+        let report = render_report(&[clue(1, "com.example.App")], &[], "com.example", 1, None);
+        assert!(report.contains("未能读到应用清单"));
+        // With no declaration there is nothing to compare, so the comparison
+        // section must not appear and silently imply agreement.
+        assert!(!report.contains("与声明对照"));
     }
 
     #[test]

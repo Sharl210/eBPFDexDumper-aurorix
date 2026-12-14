@@ -1,0 +1,718 @@
+//! Resolving one method's declaring class from a process without reading the whole DEX.
+//!
+//! The runtime Application / factory identification needs the declaring class of
+//! an observed method, and the hierarchy that class sits in. Reading the whole
+//! DEX to answer that does not work on a real target: a cold start's first method
+//! events arrive before any DEX has been saved, and the compiled DEXes are tens
+//! of megabytes. A single `process_vm_readv` for that size comes back short, and
+//! a short read is indistinguishable from "no answer", so a real run produced no
+//! clues at all.
+//!
+//! A DEX is an index file: the header carries the offsets of the method, type and
+//! string tables, and each table entry is a fixed small record. Following
+//! `method_id → type_id → string_id → string` therefore needs four short reads
+//! plus the string bytes, and the class hierarchy one more pass over the class
+//! table. This module does that through a [`ByteSource`] so the same logic runs
+//! against a live process and against bytes in a test with no device.
+
+/// Random access to a DEX's bytes, wherever they live.
+pub trait ByteSource {
+    /// Reads `len` bytes at `offset`. `None` means the range was not fully
+    /// readable; a caller must not treat a partial answer as content.
+    fn read(&self, offset: u64, len: u32) -> Option<Vec<u8>>;
+}
+
+/// A [`ByteSource`] over a byte slice, for tests and for already-saved files.
+pub struct SliceSource<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> SliceSource<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+}
+
+impl ByteSource for SliceSource<'_> {
+    fn read(&self, offset: u64, len: u32) -> Option<Vec<u8>> {
+        let start = usize::try_from(offset).ok()?;
+        // A read may reach past the end, exactly as a remote read past the last
+        // mapped page does. Return what exists and let the caller decide whether
+        // a short answer is enough; refusing here would make a small DEX
+        // unreadable near its tail.
+        let available = self.bytes.len().checked_sub(start)?;
+        let take = available.min(len as usize);
+        self.bytes.get(start..start + take).map(<[u8]>::to_vec)
+    }
+}
+
+/// Reads a DEX out of a live process, one bounded range at a time.
+///
+/// A range that cannot be read in full is reported as a short answer, which the
+/// index reader handles by refusing any table that needs the missing bytes. That
+/// keeps "the process died mid-read" from becoming "this class has no parent".
+pub struct ProcessSource {
+    pub pid: u32,
+    /// Reads `len` bytes at `address` in the target. Returns whatever was
+    /// readable, which may be empty.
+    pub read: fn(u32, u64, u32) -> Vec<u8>,
+}
+
+impl ByteSource for ProcessSource {
+    fn read(&self, offset: u64, len: u32) -> Option<Vec<u8>> {
+        let bytes = (self.read)(self.pid, offset, len);
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(bytes)
+        }
+    }
+}
+
+/// Offsets taken from the DEX header, in the order the format stores them.
+#[derive(Clone, Copy, Debug)]
+struct Tables {
+    file_size: u32,
+    string_ids_size: u32,
+    string_ids_off: u32,
+    type_ids_size: u32,
+    type_ids_off: u32,
+    method_ids_size: u32,
+    method_ids_off: u32,
+    class_defs_size: u32,
+    class_defs_off: u32,
+}
+
+const HEADER_SIZE: u32 = 0x70;
+const CLASS_DEF_SIZE: u32 = 32;
+/// A hierarchy walk stops after this many hops. Real chains reach
+/// `android.app.Application` in three or four; anything longer is a corrupt
+/// table, and following it would loop between two classes.
+const MAX_CHAIN: usize = 32;
+/// How far past a string id's data offset one string read reaches. Long enough
+/// for the longest descriptor plus its uleb128 prefix.
+const STRING_WINDOW: u32 = 256;
+
+fn le32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn le16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+/// A DEX with its tables located, able to answer class-name questions with a few
+/// small reads.
+pub struct DexIndex {
+    tables: Tables,
+    /// `class_idx → superclass_idx`, built once. `u32::MAX` marks a class whose
+    /// superclass index is NO_INDEX (java.lang.Object does not appear here as a
+    /// class of its own in most app DEXes, but the field can hold it).
+    superclasses: Vec<Option<u32>>,
+    /// Highest class index the table can address, so lookups reject garbage
+    /// without a second pass.
+    class_count: u32,
+}
+
+impl DexIndex {
+    /// Locates the tables and reads the class table. Returns `None` when the
+    /// bytes are not a DEX or a table cannot be read in full.
+    pub fn load(source: &dyn ByteSource) -> Option<Self> {
+        let header = source.read(0, HEADER_SIZE)?;
+        if header.len() != HEADER_SIZE as usize {
+            return None;
+        }
+        // The magic is how we know these bytes are a DEX at all; without it a
+        // mapped native buffer would be parsed as one.
+        if header.get(0..4)? != b"dex\n" {
+            return None;
+        }
+        let tables = Tables {
+            file_size: le32(&header, 0x20)?,
+            string_ids_size: le32(&header, 0x38)?,
+            string_ids_off: le32(&header, 0x3c)?,
+            type_ids_size: le32(&header, 0x40)?,
+            type_ids_off: le32(&header, 0x44)?,
+            method_ids_size: le32(&header, 0x58)?,
+            method_ids_off: le32(&header, 0x5c)?,
+            class_defs_size: le32(&header, 0x60)?,
+            class_defs_off: le32(&header, 0x64)?,
+        };
+        // A table that reaches past the file describes bytes this DEX does not
+        // own; following it would read someone else's memory.
+        for (off, size, stride) in [
+            (tables.string_ids_off, tables.string_ids_size, 4u32),
+            (tables.type_ids_off, tables.type_ids_size, 4),
+            (tables.method_ids_off, tables.method_ids_size, 8),
+            (
+                tables.class_defs_off,
+                tables.class_defs_size,
+                CLASS_DEF_SIZE,
+            ),
+        ] {
+            let end =
+                u64::from(off).checked_add(u64::from(size).checked_mul(u64::from(stride))?)?;
+            if end > u64::from(tables.file_size) {
+                return None;
+            }
+        }
+
+        let mut superclasses = Vec::new();
+        if tables.class_defs_size > 0 {
+            let len = tables.class_defs_size.checked_mul(CLASS_DEF_SIZE)?;
+            let table = source.read(u64::from(tables.class_defs_off), len)?;
+            if table.len() != len as usize {
+                return None;
+            }
+            superclasses.reserve(tables.class_defs_size as usize);
+            for index in 0..tables.class_defs_size as usize {
+                let base = index * CLASS_DEF_SIZE as usize;
+                let superclass = le32(&table, base + 8)?;
+                // 0xFFFFFFFF is NO_INDEX, not an index.
+                superclasses.push(if superclass == u32::MAX {
+                    None
+                } else {
+                    Some(superclass)
+                });
+            }
+        }
+
+        Some(Self {
+            tables,
+            superclasses,
+            class_count: tables.class_defs_size,
+        })
+    }
+
+    /// The descriptor of the class that declares `method_idx`, such as
+    /// `Lcom/example/PackedApplication;`.
+    pub fn method_declaring_class(
+        &self,
+        source: &dyn ByteSource,
+        method_idx: u32,
+    ) -> Option<String> {
+        if method_idx >= self.tables.method_ids_size {
+            return None;
+        }
+        let offset = u64::from(self.tables.method_ids_off)
+            .checked_add(u64::from(method_idx).checked_mul(8)?)?;
+        let item = source.read(offset, 8)?;
+        let class_idx = u32::from(le16(&item, 0)?);
+        self.class_descriptor(source, class_idx)
+    }
+
+    /// The name of `method_idx` as the DEX records it, beside the descriptor.
+    pub fn method_name(&self, source: &dyn ByteSource, method_idx: u32) -> Option<String> {
+        if method_idx >= self.tables.method_ids_size {
+            return None;
+        }
+        let offset = u64::from(self.tables.method_ids_off)
+            .checked_add(u64::from(method_idx).checked_mul(8)?)?;
+        let item = source.read(offset, 8)?;
+        let name_idx = le32(&item, 4)?;
+        self.string(source, name_idx)
+    }
+
+    /// The descriptor a `type_idx` refers to.
+    pub fn class_descriptor(&self, source: &dyn ByteSource, type_idx: u32) -> Option<String> {
+        if type_idx >= self.tables.type_ids_size {
+            return None;
+        }
+        let type_offset =
+            u64::from(self.tables.type_ids_off).checked_add(u64::from(type_idx).checked_mul(4)?)?;
+        let entry = source.read(type_offset, 4)?;
+        let string_idx = le32(&entry, 0)?;
+        self.string(source, string_idx)
+    }
+
+    /// Reads one string from the string pool. DEX strings are MUTF-8 with a
+    /// uleb128 character count in front.
+    pub fn string(&self, source: &dyn ByteSource, string_idx: u32) -> Option<String> {
+        if string_idx >= self.tables.string_ids_size {
+            return None;
+        }
+        let id_offset = u64::from(self.tables.string_ids_off)
+            .checked_add(u64::from(string_idx).checked_mul(4)?)?;
+        let id = source.read(id_offset, 4)?;
+        let data_off = le32(&id, 0)?;
+        // A descriptor is short, so one fixed-size window is enough and it can
+        // never be tricked into reading a large range. The window may run past
+        // the end of a small DEX, which the source reports as a short read; that
+        // is fine here because the string itself is NUL-terminated well inside
+        // the window. The decoder stops at that NUL, so a short tail is not an
+        // error.
+        let bytes = source.read(u64::from(data_off), STRING_WINDOW)?;
+        decode_mutf8(&bytes)
+    }
+
+    /// Walks `descriptor`'s declared superclasses, nearest first.
+    ///
+    /// Empty means the chain could not be followed to its root: a class whose
+    /// class_def is missing from this DEX (a framework class, or an app split
+    /// that lives in another DEX). That is incomplete metadata, not evidence
+    /// that the class is unrelated.
+    pub fn superclass_chain(&self, source: &dyn ByteSource, descriptor: &str) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut current = descriptor.to_owned();
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(current.clone()) && seen.len() <= MAX_CHAIN {
+            chain.push(current.clone());
+            let Some(class_idx) = self.class_index_of(source, &current) else {
+                break;
+            };
+            let Some(superclass) = self.superclasses.get(class_idx as usize).copied().flatten()
+            else {
+                break;
+            };
+            let Some(parent) = self.class_descriptor(source, superclass) else {
+                break;
+            };
+            current = parent;
+        }
+        chain
+    }
+
+    /// Whether `descriptor` reaches `target` through its declared superclasses.
+    ///
+    /// `None` means the chain broke before either could be decided, which the
+    /// caller must report as unknown rather than as "no".
+    pub fn inherits(
+        &self,
+        source: &dyn ByteSource,
+        descriptor: &str,
+        target: &str,
+    ) -> Option<bool> {
+        let chain = self.superclass_chain(source, descriptor);
+        if chain.iter().any(|link| link == target) {
+            return Some(true);
+        }
+        // The walk stopped without reaching target. That is a definite "no" only
+        // when the last class it reached is itself unknown to this DEX: at that
+        // point the chain is cut by missing metadata, so nothing past it can be
+        // claimed. When the last class *is* in the table and simply has no
+        // recorded superclass, the chain ended at its root and the answer is no.
+        // The test distinguishes the two by asking whether that final class has a
+        // row at all, not merely whether it appeared in the walk.
+        let last = chain.last()?;
+        if self.class_index_of(source, last).is_some() {
+            // Reached a row for it; a row with no superclass is a root.
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Finds the class_def whose `class_idx` names `descriptor`.
+    ///
+    /// The class table is keyed by class index, not by name, so this resolves
+    /// each candidate's descriptor until one matches. That is bounded by the
+    /// number of classes and only runs while a hierarchy is being walked.
+    fn class_index_of(&self, source: &dyn ByteSource, descriptor: &str) -> Option<u32> {
+        if self.class_count == 0 {
+            return None;
+        }
+        // The class_defs table stores class_idx at +0; the superclass table was
+        // built from the same order, so position == row and class_idx is the
+        // value read back here.
+        let len = self.class_count.checked_mul(CLASS_DEF_SIZE)?;
+        let table = source.read(u64::from(self.tables.class_defs_off), len)?;
+        if table.len() != len as usize {
+            return None;
+        }
+        for row in 0..self.class_count as usize {
+            let base = row * CLASS_DEF_SIZE as usize;
+            let class_idx = le32(&table, base)?;
+            let Some(candidate) = self.class_descriptor(source, class_idx) else {
+                continue;
+            };
+            if candidate == descriptor {
+                return Some(row as u32);
+            }
+        }
+        None
+    }
+}
+
+/// Decodes one MUTF-8 string with its uleb128 character count in front.
+///
+/// MUTF-8 is not UTF-8: it encodes UTF-16 code units, not code points, and it
+/// writes NUL as two bytes. Decoding it as UTF-8 and then reinterpreting the
+/// bytes as UTF-16 halves the length of every ASCII name and pairs unrelated
+/// characters, which is how a descriptor came out as a single `L`.
+fn decode_mutf8(bytes: &[u8]) -> Option<String> {
+    let (chars, mut cursor) = read_uleb128(bytes, 0)?;
+    let mut units: Vec<u16> = Vec::with_capacity(chars as usize);
+    loop {
+        let byte = *bytes.get(cursor)?;
+        cursor += 1;
+        if byte == 0 {
+            break;
+        }
+        if byte < 0x80 {
+            units.push(u16::from(byte));
+        } else if byte & 0xE0 == 0xC0 {
+            let second = *bytes.get(cursor)?;
+            cursor += 1;
+            if byte & 0x1F == 0 && second == 0x80 {
+                // MUTF-8 writes U+0000 as C0 80 so it cannot terminate a string.
+                units.push(0);
+            } else {
+                units.push((u16::from(byte & 0x1F) << 6) | u16::from(second & 0x3F));
+            }
+        } else if byte & 0xF0 == 0xE0 {
+            let second = *bytes.get(cursor)?;
+            let third = *bytes.get(cursor + 1)?;
+            cursor += 2;
+            units.push(
+                (u16::from(byte & 0x0F) << 12)
+                    | (u16::from(second & 0x3F) << 6)
+                    | u16::from(third & 0x3F),
+            );
+        } else {
+            return None;
+        }
+    }
+    // Surrogate pairs arrive as two code units and `String::from_utf16` joins
+    // them; a lone surrogate is replaced rather than rejected, because a name
+    // that is nearly right still identifies the class.
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn read_uleb128(bytes: &[u8], offset: usize) -> Option<(u32, usize)> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    let mut cursor = offset;
+    loop {
+        let byte = *bytes.get(cursor)?;
+        cursor += 1;
+        result |= u32::from(byte & 0x7F).checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some((result, cursor));
+        }
+        shift = shift.checked_add(7)?;
+        if shift > 28 {
+            return None;
+        }
+    }
+}
+
+/// Appends one UTF-16 code unit as MUTF-8, the inverse of [`decode_mutf8`].
+#[cfg(test)]
+fn encode_mutf8_unit(unit: u16, out: &mut Vec<u8>) {
+    match unit {
+        0 => out.extend_from_slice(&[0xC0, 0x80]),
+        u if u < 0x80 => out.push(u as u8),
+        u if u < 0x800 => {
+            out.push(0xC0 | (u >> 6) as u8);
+            out.push(0x80 | (u & 0x3F) as u8);
+        }
+        u => {
+            out.push(0xE0 | (u >> 12) as u8);
+            out.push(0x80 | ((u >> 6) & 0x3F) as u8);
+            out.push(0x80 | (u & 0x3F) as u8);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a minimal but structurally real DEX: header, string pool, type
+    /// table, method table and class table with a hierarchy. Every offset is
+    /// written where the format says it goes, so the reader under test walks the
+    /// same bytes a target would have.
+    struct Builder {
+        strings: Vec<String>,
+        /// (descriptor, superclass descriptor)
+        classes: Vec<(String, Option<String>)>,
+        /// (declaring descriptor, method name)
+        methods: Vec<(String, String)>,
+    }
+
+    impl Builder {
+        fn new() -> Self {
+            Self {
+                strings: Vec::new(),
+                classes: Vec::new(),
+                methods: Vec::new(),
+            }
+        }
+
+        fn string(&mut self, text: &str) -> u32 {
+            if let Some(index) = self.strings.iter().position(|s| s == text) {
+                return index as u32;
+            }
+            self.strings.push(text.to_owned());
+            (self.strings.len() - 1) as u32
+        }
+
+        fn build(mut self) -> Vec<u8> {
+            // Lay the string pool out first: every table below stores indexes
+            // into it, so the pool has to be fixed before those are written.
+            let mut descriptors: Vec<String> = Vec::new();
+            for (name, parent) in &self.classes {
+                descriptors.push(name.clone());
+                if let Some(parent) = parent {
+                    descriptors.push(parent.clone());
+                }
+            }
+            let mut method_classes: Vec<String> = Vec::new();
+            for (name, _) in &self.methods {
+                method_classes.push(name.clone());
+            }
+            for name in &method_classes {
+                if !descriptors.contains(name) {
+                    descriptors.push(name.clone());
+                }
+            }
+            for name in &method_classes {
+                self.string(name);
+            }
+            let mut type_strings: Vec<u32> = Vec::new();
+            for descriptor in &descriptors {
+                type_strings.push(self.string(descriptor));
+            }
+
+            let string_count = self.strings.len() as u32;
+            let string_ids_off = HEADER_SIZE;
+            let string_ids_size = string_count * 4;
+            let string_data_off = string_ids_off + string_ids_size;
+
+            let mut string_blob: Vec<u8> = Vec::new();
+            let mut string_id_bytes: Vec<u8> = Vec::new();
+            for text in &self.strings {
+                string_id_bytes
+                    .extend_from_slice(&(string_data_off + string_blob.len() as u32).to_le_bytes());
+                // DEX strings are MUTF-8: the length counts UTF-16 code units,
+                // and each unit is written as its own variable-length sequence.
+                // Writing UTF-16 bytes made the reader stop at the first zero
+                // high byte of an ASCII character.
+                let units: Vec<u16> = text.encode_utf16().collect();
+                let mut encoded: Vec<u8> = vec![units.len() as u8];
+                for unit in &units {
+                    encode_mutf8_unit(*unit, &mut encoded);
+                }
+                encoded.push(0);
+                string_blob.extend_from_slice(&encoded);
+            }
+
+            let type_ids_off = string_data_off + string_blob.len() as u32;
+            let mut type_blob: Vec<u8> = Vec::new();
+            for string_index in &type_strings {
+                type_blob.extend_from_slice(&string_index.to_le_bytes());
+            }
+
+            // class_defs store a type index for the class and for its
+            // superclass, so both must be looked up in the type table. A
+            // superclass with no class_def of its own still gets a type row,
+            // which is what lets the walk see a chain that leaves this DEX.
+            let type_index_of = |descriptor: &str| -> u32 {
+                descriptors
+                    .iter()
+                    .position(|candidate| candidate == descriptor)
+                    .expect("every descriptor has a type row") as u32
+            };
+
+            let method_ids_off = type_ids_off + type_blob.len() as u32;
+            let mut method_blob: Vec<u8> = Vec::new();
+            for (name, _) in &self.methods {
+                let class_idx = type_index_of(name);
+                method_blob.extend_from_slice(&(class_idx as u16).to_le_bytes());
+                method_blob.extend_from_slice(&0u16.to_le_bytes());
+                method_blob.extend_from_slice(&0u32.to_le_bytes());
+            }
+
+            let class_defs_off = method_ids_off + method_blob.len() as u32;
+            let mut class_blob: Vec<u8> = Vec::new();
+            for (name, parent) in &self.classes {
+                class_blob.extend_from_slice(&type_index_of(name).to_le_bytes());
+                class_blob.extend_from_slice(&0u32.to_le_bytes());
+                match parent {
+                    Some(parent) => {
+                        class_blob.extend_from_slice(&type_index_of(parent).to_le_bytes())
+                    }
+                    None => class_blob.extend_from_slice(&u32::MAX.to_le_bytes()),
+                }
+                // interfaces_off, source_file_idx, annotations_off, class_data_off,
+                // static_values_off.
+                class_blob.extend_from_slice(&[0u8; 20]);
+            }
+
+            let total = class_defs_off + class_blob.len() as u32;
+            let mut data: Vec<u8> = vec![0; HEADER_SIZE as usize];
+            for (offset, value) in [
+                (0x20usize, total),
+                (0x38, string_count),
+                (0x3c, string_ids_off),
+                (0x40, descriptors.len() as u32),
+                (0x44, type_ids_off),
+                (0x58, self.methods.len() as u32),
+                (0x5c, method_ids_off),
+                (0x60, self.classes.len() as u32),
+                (0x64, class_defs_off),
+            ] {
+                data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            data[0..8].copy_from_slice(b"dex\n035\0");
+            data[0x28..0x2c].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+
+            data.extend_from_slice(&string_id_bytes);
+            data.extend_from_slice(&string_blob);
+            data.extend_from_slice(&type_blob);
+            data.extend_from_slice(&method_blob);
+            data.extend_from_slice(&class_blob);
+            data
+        }
+    }
+
+    /// Counts reads so a test can prove the reader does not fetch the whole file.
+    struct Counting<'a> {
+        inner: SliceSource<'a>,
+        total: std::cell::Cell<u64>,
+    }
+
+    impl ByteSource for Counting<'_> {
+        fn read(&self, offset: u64, len: u32) -> Option<Vec<u8>> {
+            self.total.set(self.total.get() + u64::from(len));
+            self.inner.read(offset, len)
+        }
+    }
+
+    #[test]
+    fn resolves_a_method_declaring_class_from_small_reads() {
+        let mut builder = Builder::new();
+        builder.classes.push((
+            "Lcom/example/PackedApplication;".to_owned(),
+            Some("Landroid/app/Application;".to_owned()),
+        ));
+        builder
+            .classes
+            .push(("Landroid/app/Application;".to_owned(), None));
+        builder.methods.push((
+            "Lcom/example/PackedApplication;".to_owned(),
+            "onCreate".to_owned(),
+        ));
+        let bytes = builder.build();
+
+        let source = SliceSource::new(&bytes);
+        let index = DexIndex::load(&source).expect("load");
+        assert_eq!(
+            index.method_declaring_class(&source, 0).as_deref(),
+            Some("Lcom/example/PackedApplication;")
+        );
+        assert_eq!(
+            index.inherits(
+                &source,
+                "Lcom/example/PackedApplication;",
+                "Landroid/app/Application;"
+            ),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_reader_does_not_fetch_the_whole_file() {
+        // The real failure was one read of the entire DEX: tens of megabytes
+        // through `process_vm_readv`, which came back short and was then treated
+        // as "no answer". The replacement must answer from a bounded number of
+        // bytes whatever the file size, so this measures the same question at two
+        // sizes rather than against one small fixture.
+        fn bytes_read_for(class_count: usize) -> (u64, usize) {
+            let mut builder = Builder::new();
+            for index in 0..class_count {
+                let name = format!("Lcom/example/C{index};");
+                builder
+                    .classes
+                    .push((name, Some("Landroid/app/Application;".to_owned())));
+            }
+            builder
+                .classes
+                .push(("Landroid/app/Application;".to_owned(), None));
+            builder
+                .methods
+                .push(("Lcom/example/C0;".to_owned(), "onCreate".to_owned()));
+            let bytes = builder.build();
+            let counting = Counting {
+                inner: SliceSource::new(&bytes),
+                total: std::cell::Cell::new(0),
+            };
+            let index = DexIndex::load(&counting).expect("load");
+            counting.total.set(0);
+            assert!(index.method_declaring_class(&counting, 0).is_some());
+            (counting.total.get(), bytes.len())
+        }
+
+        let (small_read, small_file) = bytes_read_for(4);
+        let (large_read, large_file) = bytes_read_for(400);
+        assert!(large_file > small_file * 10, "fixtures must differ in size");
+        // Loading reads the header and the class table, so the cost grows with
+        // the number of classes — but it stays a fraction of the file rather than
+        // the whole of it, which is what makes a tens-of-megabytes DEX workable.
+        assert!(
+            large_read < large_file as u64,
+            "read {large_read} of {large_file} bytes"
+        );
+        assert!(
+            small_read < small_file as u64,
+            "read {small_read} of {small_file} bytes"
+        );
+    }
+
+    #[test]
+    fn text_that_is_not_a_dex_is_refused() {
+        let bytes = b"not a dex file at all, just bytes".to_vec();
+        assert!(DexIndex::load(&SliceSource::new(&bytes)).is_none());
+    }
+
+    #[test]
+    fn a_table_reaching_past_the_file_is_refused() {
+        // A mapped native buffer that happens to start with `dex\n` must not be
+        // parsed by following offsets that describe memory it does not own.
+        let mut builder = Builder::new();
+        builder.classes.push(("Lcom/example/A;".to_owned(), None));
+        let mut bytes = builder.build();
+        // method_ids_size far beyond the file.
+        bytes[0x58..0x5c].copy_from_slice(&9_000u32.to_le_bytes());
+        assert!(DexIndex::load(&SliceSource::new(&bytes)).is_none());
+    }
+
+    #[test]
+    fn an_unreachable_superclass_reports_unknown_not_false() {
+        // A class whose parent lives in another DEX leaves the chain open. The
+        // answer must be "unknown", because "no" would claim evidence it lacks.
+        let mut builder = Builder::new();
+        builder.classes.push((
+            "Lcom/example/Child;".to_owned(),
+            Some("Lcom/other/Dependency;".to_owned()),
+        ));
+        let bytes = builder.build();
+        let source = SliceSource::new(&bytes);
+        let index = DexIndex::load(&source).expect("load");
+        assert_eq!(
+            index.inherits(&source, "Lcom/example/Child;", "Landroid/app/Application;"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_chain_that_ends_at_a_known_root_is_a_definite_no() {
+        let mut builder = Builder::new();
+        builder.classes.push((
+            "Lcom/example/Widget;".to_owned(),
+            Some("Landroid/app/Activity;".to_owned()),
+        ));
+        builder
+            .classes
+            .push(("Landroid/app/Activity;".to_owned(), None));
+        let bytes = builder.build();
+        let source = SliceSource::new(&bytes);
+        let index = DexIndex::load(&source).expect("load");
+        assert_eq!(
+            index.inherits(&source, "Lcom/example/Widget;", "Landroid/app/Application;"),
+            Some(false)
+        );
+    }
+}
