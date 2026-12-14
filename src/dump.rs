@@ -897,6 +897,15 @@ mod imp {
         /// The Application class the manifest declares, read once at startup.
         /// DEX registrations not yet armed on the receiver watch list.
         pending_watch_dexes: RwLock<Vec<(u32, u64)>>,
+        /// Process-wide class hierarchy, merged from every registered DEX.
+        ///
+        /// `record_live_application` must decide inheritance per method event,
+        /// but an app's chain is split across DEXes: `DJIApplication`'s parent
+        /// lives in a different DEX from the class, and judging on one DEX
+        /// reports unknown for exactly the class this report exists to find.
+        /// Each registration absorbs its tables once; events then probe the
+        /// merged map at no per-event read cost.
+        hierarchy: std::sync::Mutex<crate::remote_dex::Hierarchy>,
         /// LoadedApk objects seen by the framework-holder probe, per pid.
         framework_holder_candidates: RwLock<HashMap<u32, Vec<u64>>>,
         /// Pids whose target process was confirmed gone this run.
@@ -1095,6 +1104,7 @@ mod imp {
                 dex_generations: RwLock::new(HashMap::new()),
                 process_identities: RwLock::new(HashMap::new()),
                 pending_watch_dexes: RwLock::new(Vec::new()),
+                hierarchy: std::sync::Mutex::new(crate::remote_dex::Hierarchy::default()),
                 framework_holder_candidates: RwLock::new(HashMap::new()),
                 gone_pids: RwLock::new(HashSet::new()),
                 announced_read_skips: RwLock::new(HashSet::new()),
@@ -1345,6 +1355,21 @@ mod imp {
                 .write()
                 .unwrap()
                 .push((evt.pid, evt.begin));
+            // Absorb this DEX's hierarchy rows once, at registration. Later
+            // method events then judge inheritance against the merged map
+            // without re-reading any table.
+            if let Ok(mut hierarchy) = self.hierarchy.lock() {
+                let source = crate::remote_dex::ProcessSource {
+                    pid: evt.pid,
+                    base: evt.begin,
+                    read: |pid, address, len| {
+                        read_remote_mem(pid, address, len).unwrap_or_default()
+                    },
+                };
+                if let Some(index) = crate::remote_dex::DexIndex::load(&source) {
+                    hierarchy.absorb(&index, &source);
+                }
+            }
         }
 
         fn handle_dex_chunk(&self, data: &[u8]) {
@@ -3074,12 +3099,15 @@ mod imp {
                 return;
             }
 
-            // A factory is identified by inheriting the framework class. The
-            // walk reports "unknown" when the chain leaves this DEX, and an
-            // unknown chain must not be recorded as a match.
+            // Inheritance is judged against the merged process hierarchy: an
+            // app's chain is split across DEXes, and judging on the DEX that
+            // declares the class reports unknown for exactly the class this
+            // report exists to find.
+            let Ok(hierarchy) = self.hierarchy.lock() else {
+                return;
+            };
             let is_factory =
-                index.inherits(&source, &descriptor, "Landroid/app/AppComponentFactory;")
-                    == Some(true);
+                hierarchy.inherits(&descriptor, "Landroid/app/AppComponentFactory;") == Some(true);
             if is_factory {
                 let name = crate::application::descriptor_to_class(&descriptor);
                 let mut list = self.factories.write().unwrap();
@@ -3088,12 +3116,10 @@ mod imp {
                 }
             }
 
-            let chain = index.superclass_chain(&source, &descriptor);
-            let reaches_application =
-                index.inherits(&source, &descriptor, "Landroid/app/Application;");
-            if reaches_application != Some(true) {
+            if hierarchy.inherits(&descriptor, "Landroid/app/Application;") != Some(true) {
                 return;
             }
+            let chain = hierarchy.chain(&descriptor);
             let class_name = crate::application::descriptor_to_class(&descriptor);
             let wraps = chain
                 .iter()

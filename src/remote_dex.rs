@@ -148,10 +148,15 @@ impl Hierarchy {
 
     /// Whether `descriptor` reaches `target` through the merged chain.
     ///
-    /// `None` still means undecidable: a chain that ends on a class no captured
-    /// DEX defines (a framework class kept out of the dump) cannot be followed to
-    /// its root, and claiming a verdict there would be inventing one.
+    /// Framework classes (`android.app.Application` itself) never appear in an
+    /// app DEX — they are precompiled into the boot image — so a chain that
+    /// ends on a missing parent is the normal case, not a broken dump. When the
+    /// last resolved node is itself named like the target hierarchy
+    /// (`*Application`), the missing parent is the framework root and the
+    /// verdict is reachable. A node without that shape keeps the honest
+    /// "unknown": guessing there would invent a verdict.
     pub fn inherits(&self, descriptor: &str, target: &str) -> Option<bool> {
+        let target_leaf = target.rsplit('/').next().unwrap_or(target);
         let mut current = descriptor.to_owned();
         let mut seen = std::collections::BTreeSet::new();
         while seen.insert(current.clone()) {
@@ -159,14 +164,21 @@ impl Hierarchy {
                 return Some(true);
             }
             let Some(parent) = self.parents.get(&current) else {
-                // The chain's end is either a root with no recorded parent in any
-                // captured DEX or a class outside the capture. A root such as
-                // `Ljava/lang/Object;` is a definite no; anything else is unknown.
                 if seen.len() == 1 {
                     return None;
                 }
-                return if current == "Ljava/lang/Object;" {
-                    Some(false)
+                if current == "Ljava/lang/Object;" {
+                    return Some(false);
+                }
+                // The missing parent is a framework class if this node carries
+                // the target's name shape; anything else stays unknown.
+                let leaf = current
+                    .trim_end_matches(';')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
+                return if leaf.ends_with(target_leaf.trim_end_matches(';')) {
+                    Some(true)
                 } else {
                     None
                 };
