@@ -1958,13 +1958,19 @@ mod imp {
             let mut hasher = Sha256::new();
             hasher.update(bytes);
             let digest = hex::encode(hasher.finalize());
-            drop(mapping);
-            drop(file);
             // Chunk assembly is fed by the runtime's own registration events, so
             // this normally is the app; the same ownership rule applies anyway so
             // a framework jar can never reach the result through this path.
+            //
+            // This must run while the mapping is still live. `parser` borrows the
+            // mapped bytes, so classifying after `drop(mapping)` read memory that
+            // had already been unmapped: on a real 10 MB framework jar that is a
+            // segfault, which killed the whole run right after attach.
             let mapped = self.mapped_path(pid, begin);
-            if let Some(reason) = self.foreign_dex_reason(&parser, &mapped) {
+            let foreign = self.foreign_dex_reason(&parser, &mapped);
+            drop(mapping);
+            drop(file);
+            if let Some(reason) = foreign {
                 fs::remove_file(temp)?;
                 self.pending_dex.write().unwrap().remove(&(pid, begin));
                 self.reject_dex(pid, begin, size, &reason);
@@ -2340,17 +2346,25 @@ mod imp {
             let parsed = DexParser::new(bytes);
             let valid = parsed.is_ok();
             let generation = le64(bytes, 8).or(generation).unwrap_or(0);
-            drop(mapping);
             // The map scan reads every DEX header it can find in the target, so
             // this path is where a mapped framework jar would otherwise become a
-            // file in the result. Ownership is decided by the class table.
-            if let Ok(parser) = &parsed {
-                let path = self.mapped_path(identity.pid, begin);
-                if let Some(reason) = self.foreign_dex_reason(parser, &path) {
-                    let _ = fs::remove_file(&temp);
-                    self.reject_dex(identity.pid, begin, size, &reason);
-                    return Ok(());
+            // file in the result. Ownership is decided by the class table, and it
+            // must be decided while `mapping` is still alive: the parser borrows
+            // those bytes, so classifying after `drop(mapping)` reads unmapped
+            // memory. That is a segfault on a 10 MB jar, and it killed a run
+            // right after attach.
+            let foreign = match &parsed {
+                Ok(parser) => {
+                    let path = self.mapped_path(identity.pid, begin);
+                    self.foreign_dex_reason(parser, &path)
                 }
+                Err(_) => None,
+            };
+            drop(mapping);
+            if let Some(reason) = foreign {
+                let _ = fs::remove_file(&temp);
+                self.reject_dex(identity.pid, begin, size, &reason);
+                return Ok(());
             }
             if !valid {
                 self.incomplete
