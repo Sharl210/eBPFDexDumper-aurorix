@@ -890,6 +890,20 @@ mod imp {
         dex_sizes: RwLock<HashMap<(u32, u64), u32>>,
         dex_generations: RwLock<HashMap<(u32, u64), u64>>,
         process_identities: RwLock<HashMap<u32, ProcessIdentity>>,
+        /// Pids whose target process was confirmed gone this run.
+        ///
+        /// The kernel keeps queueing read-failure events for addresses the dead
+        /// process used to own, so the reader would otherwise resolve
+        /// `/proc/<pid>` and print a line once per queued event. A real run
+        /// produced thousands of identical `process identity changed` lines for
+        /// a single dead pid and buried the capture progress under them. Once a
+        /// pid is settled as gone, further events for it are dropped without the
+        /// /proc read and without another line. A pid can be reused by a later
+        /// process, so a verified new identity clears the entry.
+        gone_pids: RwLock<HashSet<u32>>,
+        /// One line per (pid, reason) for reader-side skips, so a burst of
+        /// identical events cannot flood the log on its first occurrence either.
+        announced_read_skips: RwLock<HashSet<(u32, &'static str)>>,
         pending_dex: RwLock<HashMap<(u32, u64), DexRecvState>>,
         method_records: RwLock<HashMap<(u32, u64), Vec<MethodCodeRecord>>>,
         method_sig_cache: RwLock<HashMap<(u32, u64, u32), String>>,
@@ -1071,6 +1085,8 @@ mod imp {
                 dex_sizes: RwLock::new(HashMap::new()),
                 dex_generations: RwLock::new(HashMap::new()),
                 process_identities: RwLock::new(HashMap::new()),
+                gone_pids: RwLock::new(HashSet::new()),
+                announced_read_skips: RwLock::new(HashSet::new()),
                 pending_dex: RwLock::new(HashMap::new()),
                 method_records: RwLock::new(HashMap::new()),
                 method_sig_cache: RwLock::new(HashMap::new()),
@@ -1622,6 +1638,14 @@ mod imp {
                     evt.failed_offset, evt.pid
                 );
             }
+            // A pid already proven gone stays gone for the rest of this run's
+            // queue: the kernel had queued read failures before the process
+            // exited and keeps delivering them. Resolving `/proc` and printing
+            // for each one turned a single dead process into thousands of
+            // identical lines in a real run.
+            if self.gone_pids.read().unwrap().contains(&evt.pid) {
+                return;
+            }
             // process_vm_readv needs the process TGID (the BPF side already
             // emits it); also clear any TBI/PAC top-byte tag on the address.
             let begin = evt.begin & 0x00ff_ffff_ffff_ffff;
@@ -1651,15 +1675,28 @@ mod imp {
             let Some(identity) = identity else {
                 self.incomplete
                     .store(true, std::sync::atomic::Ordering::Release);
-                eprintln!("[dex-fallback] no verified process birth identity for pid={}; refusing unscoped read", evt.pid);
+                // No birth identity was ever verified for this pid, which means
+                // the process was gone before its identity was recorded. Mark it
+                // so the rest of the queued events do not repeat this work.
+                self.settle_gone_process(evt.pid);
+                self.announce_read_skip(
+                    evt.pid,
+                    "unverified_identity",
+                    &format!("[dex-fallback] no verified process birth identity for pid={}; refusing unscoped read", evt.pid),
+                );
                 return;
             };
             if process_identity(evt.pid, identity.uid).as_ref() != Some(&identity) {
                 self.incomplete
                     .store(true, std::sync::atomic::Ordering::Release);
-                eprintln!(
-                    "[dex-fallback] process identity changed before fallback read for pid={}",
-                    evt.pid
+                self.settle_gone_process(evt.pid);
+                self.announce_read_skip(
+                    evt.pid,
+                    "identity_changed",
+                    &format!(
+                        "[dex-fallback] process identity changed before fallback read for pid={}",
+                        evt.pid
+                    ),
                 );
                 return;
             }
@@ -2023,10 +2060,41 @@ mod imp {
         }
 
         fn set_process_identity(&self, identity: ProcessIdentity) {
+            // A pid can be reused. A freshly verified birth identity means the
+            // "gone" verdict belonged to a previous process at the same pid, so
+            // it must not suppress this one's events.
+            self.gone_pids.write().unwrap().remove(&identity.pid);
             self.process_identities
                 .write()
                 .unwrap()
                 .insert(identity.pid, identity);
+        }
+
+        /// Record that this pid's process is gone, and drop the per-address
+        /// bookkeeping that only made sense while it was alive.
+        ///
+        /// Called from the reader-side skips so one dead process cannot make the
+        /// rest of its queued events repeat the same `/proc` resolve and log line.
+        fn settle_gone_process(&self, pid: u32) {
+            if !self.gone_pids.write().unwrap().insert(pid) {
+                return;
+            }
+            self.maps_cache.write().unwrap().remove(&pid);
+        }
+
+        /// Print a reader-side skip once per (pid, reason).
+        ///
+        /// The queue can hold thousands of events for one dead pid. The first
+        /// line states the fact; the rest would only repeat it.
+        fn announce_read_skip(&self, pid: u32, reason: &'static str, message: &str) {
+            if self
+                .announced_read_skips
+                .write()
+                .unwrap()
+                .insert((pid, reason))
+            {
+                eprintln!("{message}");
+            }
         }
 
         fn remove_process_identity(&self, pid: u32) {
@@ -2665,6 +2733,13 @@ mod imp {
                 .retain(|(p, _), _| *p != pid);
             self.remove_process_identity(pid);
             self.maps_cache.write().unwrap().remove(&pid);
+            // A pid that is reused must not inherit the previous process's
+            // "gone" verdict or its already-announced skip lines.
+            self.gone_pids.write().unwrap().remove(&pid);
+            self.announced_read_skips
+                .write()
+                .unwrap()
+                .retain(|(p, _)| *p != pid);
             self.method_sig_cache
                 .write()
                 .unwrap()
@@ -6079,6 +6154,84 @@ mod imp {
             assert!(
                 state.method_records.read().unwrap().is_empty(),
                 "a rejected DEX must not accumulate method records"
+            );
+        }
+
+        #[test]
+        fn a_pid_confirmed_gone_is_not_resolved_again() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
+            state.set_process_identity(ProcessIdentity {
+                pid: 4242,
+                uid: 10046,
+                start_time: 1,
+                parent: 1,
+                name: "dji.mimo".into(),
+            });
+            assert!(
+                !state.gone_pids.read().unwrap().contains(&4242),
+                "a verified identity must not start out settled as gone"
+            );
+
+            // The target exits, and the kernel keeps delivering the read
+            // failures it queued while the process was alive. One real run
+            // printed thousands of identical lines for a single dead pid.
+            state.settle_gone_process(4242);
+            assert!(state.gone_pids.read().unwrap().contains(&4242));
+            state.settle_gone_process(4242);
+            assert_eq!(
+                state.gone_pids.read().unwrap().len(),
+                1,
+                "settling twice must stay idempotent"
+            );
+
+            // A pid can be reused. A freshly verified birth identity at the same
+            // pid belongs to a different process, so it must receive its events.
+            state.set_process_identity(ProcessIdentity {
+                pid: 4242,
+                uid: 10046,
+                start_time: 2,
+                parent: 1,
+                name: "dji.mimo".into(),
+            });
+            assert!(
+                !state.gone_pids.read().unwrap().contains(&4242),
+                "a new process at a reused pid must not inherit the gone verdict"
+            );
+        }
+
+        #[test]
+        fn a_reader_side_skip_is_announced_once_per_pid_and_reason() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
+            assert!(state
+                .announced_read_skips
+                .write()
+                .unwrap()
+                .insert((7, "identity_changed")));
+            assert!(
+                !state
+                    .announced_read_skips
+                    .write()
+                    .unwrap()
+                    .insert((7, "identity_changed")),
+                "the same pid and reason must not announce twice"
+            );
+            assert!(
+                state
+                    .announced_read_skips
+                    .write()
+                    .unwrap()
+                    .insert((7, "unverified_identity")),
+                "a different reason for the same pid is its own line"
+            );
+            assert!(
+                state
+                    .announced_read_skips
+                    .write()
+                    .unwrap()
+                    .insert((8, "identity_changed")),
+                "a different pid is its own line"
             );
         }
 
