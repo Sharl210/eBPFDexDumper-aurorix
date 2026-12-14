@@ -840,6 +840,10 @@ mod imp {
         code_item_fallback: u32,
         debug_layout: u32,
         native_buffer_scan: u32,
+        // Where the first vreg sits in a ShadowFrame: the receiver of an
+        // instance method lives there, and reading it is what turns a table
+        // scan into live-object evidence.
+        shadow_frame_vreg_offset: u32,
         reserved: u32,
     }
 
@@ -890,6 +894,9 @@ mod imp {
         dex_sizes: RwLock<HashMap<(u32, u64), u32>>,
         dex_generations: RwLock<HashMap<(u32, u64), u64>>,
         process_identities: RwLock<HashMap<u32, ProcessIdentity>>,
+        /// The Application class the manifest declares, read once at startup.
+        /// DEX registrations not yet armed on the receiver watch list.
+        pending_watch_dexes: RwLock<Vec<(u32, u64)>>,
         /// Pids whose target process was confirmed gone this run.
         ///
         /// The kernel keeps queueing read-failure events for addresses the dead
@@ -1085,6 +1092,7 @@ mod imp {
                 dex_sizes: RwLock::new(HashMap::new()),
                 dex_generations: RwLock::new(HashMap::new()),
                 process_identities: RwLock::new(HashMap::new()),
+                pending_watch_dexes: RwLock::new(Vec::new()),
                 gone_pids: RwLock::new(HashSet::new()),
                 announced_read_skips: RwLock::new(HashSet::new()),
                 pending_dex: RwLock::new(HashMap::new()),
@@ -1330,6 +1338,10 @@ mod imp {
                 .write()
                 .unwrap()
                 .insert((evt.pid, evt.begin));
+            self.pending_watch_dexes
+                .write()
+                .unwrap()
+                .push((evt.pid, evt.begin));
         }
 
         fn handle_dex_chunk(&self, data: &[u8]) {
@@ -1566,7 +1578,12 @@ mod imp {
             // saved, never whether the live Application can be identified.
             // A method event is the only place the declaring class of running
             // code is known, so identification is driven from here.
-            self.record_live_application(hdr.pid, hdr.begin, hdr.method_index);
+            self.record_live_application(
+                hdr.pid,
+                hdr.begin,
+                hdr.method_index,
+                self.target_package.as_deref(),
+            );
             if self
                 .ambiguous_dex
                 .read()
@@ -2390,6 +2407,61 @@ mod imp {
             sha1.finalize().into()
         }
 
+        /// Handles one live-receiver event.
+        ///
+        /// The object's runtime class names itself: the descriptor is read from
+        /// the class object the same way ART would print it, so this works even
+        /// for classes whose DEX was never captured. The event is only emitted
+        /// for methods on the watch list, which user space filled from the
+        /// Application and factory candidates, so volume stays low.
+        fn handle_receiver_event(&self, data: &[u8]) {
+            let Some(evt) = ReceiverEvent::parse(data) else {
+                return;
+            };
+            // The class name comes from the DEX the ArtMethod points into: the
+            // same index walk the method events use, so it needs no stable
+            // layout inside `java.lang.Class` (whose descriptor field moves
+            // between ART releases). The runtime class pointer is recorded as
+            // evidence that a live object of that class existed.
+            let descriptor =
+                match self.resolve_method_descriptor(evt.pid, evt.dex_begin, evt.method_index) {
+                    Some(name) => name,
+                    None => return,
+                };
+            let class_name = crate::application::descriptor_to_class(&descriptor);
+            let mut list = self.live_applications.write().unwrap();
+            if list.iter().any(|row| row.class_name == class_name) {
+                return;
+            }
+            let order = list.len() as u64 + 1;
+            list.push(crate::application::LiveApplication {
+                order,
+                class_name: class_name.clone(),
+                chain: Vec::new(),
+                wraps_application: false,
+                lifecycle: Vec::new(),
+                belongs_to_shell: false,
+            });
+        }
+
+        /// Resolves which class declares one method of one captured DEX.
+        fn resolve_method_descriptor(
+            &self,
+            pid: u32,
+            begin: u64,
+            method_index: u32,
+        ) -> Option<String> {
+            if begin == 0 {
+                return None;
+            }
+            let source = crate::remote_dex::ProcessSource {
+                pid,
+                base: begin,
+                read: |pid, address, len| read_remote_mem(pid, address, len).unwrap_or_default(),
+            };
+            let index = crate::remote_dex::DexIndex::load(&source)?;
+            index.method_declaring_class(&source, method_index)
+        }
         fn handle_jni_event(&self, data: &[u8]) {
             let Some(evt) = JniMethodEvent::parse(data) else {
                 return;
@@ -2872,7 +2944,27 @@ mod imp {
         /// Records an unconfirmed Application-class/method diagnostic candidate.
         /// A method's declaring class does not identify the runtime receiver or
         /// prove that the framework retained this instance.
-        fn record_live_application(&self, pid: u32, begin: u64, method_idx: u32) {
+        /// Whether a class name belongs to the target's own code.
+        ///
+        /// The manifest package (`dji.mimo`) and the Java package
+        /// (`com.dji.mimo`) differ by a `com.` prefix, and application code lives
+        /// under the Java one. Matching only the manifest form would classify the
+        /// application's main class as the shell's — the exact mistake this
+        /// report must not make.
+        fn owns_package(&self, class_name: &str, descriptor: &str, package: &str) -> bool {
+            class_name.starts_with(package)
+                || class_name.starts_with(&format!("com.{package}"))
+                || descriptor.starts_with(&format!("L{package}/"))
+                || descriptor.starts_with(&format!("Lcom/{package}/"))
+        }
+
+        fn record_live_application(
+            &self,
+            pid: u32,
+            begin: u64,
+            method_idx: u32,
+            package: Option<&str>,
+        ) {
             // Answering "which class declares this method" must not read the
             // whole DEX. On a cold start the first method events arrive before
             // any DEX has been saved, and a compiled app DEX is tens of
@@ -2949,6 +3041,17 @@ mod imp {
                 return;
             }
             let order = list.len() as u64 + 1;
+            let own = package
+                .map(|pkg| {
+                    self.owns_package(
+                        &class_name,
+                        &crate::application::class_to_descriptor(&class_name),
+                        pkg,
+                    ) || chain_classes.iter().any(|link| {
+                        self.owns_package(link, &crate::application::class_to_descriptor(link), pkg)
+                    })
+                })
+                .unwrap_or(true);
             list.push(crate::application::LiveApplication {
                 order,
                 class_name,
@@ -2959,6 +3062,7 @@ mod imp {
                 } else {
                     Vec::new()
                 },
+                belongs_to_shell: !own,
             });
         }
 
@@ -3007,28 +3111,45 @@ mod imp {
         /// at the end of the run for every class that inherits Application or
         /// AppComponentFactory. This cannot say which instance the framework
         /// kept; it says which candidates the running process carried.
-        fn scan_captured_dexes_for_application(&self) {
+        fn scan_captured_dexes_for_application(&self, package: Option<&str>) {
             let paths: Vec<std::path::PathBuf> =
                 self.dex_cache.read().unwrap().values().cloned().collect();
             let mut order = self.live_applications.read().unwrap().len() as u64;
-            for path in paths {
-                let Ok(bytes) = fs::read(&path) else {
-                    continue;
-                };
+            // The class tables are split across DEXes, so inheritance is judged
+            // over the merge of every captured one: `DJIApplication`'s parent
+            // lives in a different DEX from the class itself, and deciding on one
+            // DEX alone reports unknown for exactly the class this scan exists to
+            // find.
+            let mut hierarchy = crate::remote_dex::Hierarchy::default();
+            let mut loaded: Vec<(crate::remote_dex::DexIndex, Vec<u8>)> = Vec::new();
+            for path in &paths {
+                if let Ok(bytes) = fs::read(path) {
+                    let source = crate::remote_dex::SliceSource::new(&bytes);
+                    if let Some(index) = crate::remote_dex::DexIndex::load(&source) {
+                        hierarchy.absorb(&index, &source);
+                        loaded.push((index, bytes));
+                    }
+                }
+            }
+            for (index, bytes) in loaded {
                 let source = crate::remote_dex::SliceSource::new(&bytes);
-                let Some(index) = crate::remote_dex::DexIndex::load(&source) else {
-                    continue;
-                };
                 for (descriptor, _) in index.application_candidates(&source) {
                     let class_name = crate::application::descriptor_to_class(&descriptor);
-                    let is_app = index.inherits(&source, &descriptor, "Landroid/app/Application;")
+                    let is_app =
+                        hierarchy.inherits(&descriptor, "Landroid/app/Application;") == Some(true);
+                    let is_factory = hierarchy
+                        .inherits(&descriptor, "Landroid/app/AppComponentFactory;")
                         == Some(true);
-                    let is_factory =
-                        index.inherits(&source, &descriptor, "Landroid/app/AppComponentFactory;")
-                            == Some(true);
                     if !is_app && !is_factory {
                         continue;
                     }
+                    // The shell's stand-in carries the shell's own package. A
+                    // class under the target's package is the application's own
+                    // and is what this report exists to name; the rest is the
+                    // packer's, which is real evidence about the shell but not
+                    // the answer.
+                    let own =
+                        package.is_none_or(|pkg| self.owns_package(&class_name, &descriptor, pkg));
                     if is_factory {
                         let mut list = self.factories.write().unwrap();
                         if !list.iter().any(|f| f.class_name == class_name) {
@@ -3046,15 +3167,19 @@ mod imp {
                         list.push(crate::application::LiveApplication {
                             order,
                             class_name,
-                            // The chain comes from the same walk; recording it
-                            // costs one lookup and makes the report readable.
-                            chain: index
-                                .superclass_chain(&source, &descriptor)
+                            // The merged hierarchy follows the chain across
+                            // DEXes, which is what makes the chain readable
+                            // instead of stopping at this DEX's edge.
+                            chain: hierarchy
+                                .chain(&descriptor)
                                 .iter()
                                 .map(|link| crate::application::descriptor_to_class(link))
                                 .collect(),
                             wraps_application: false,
                             lifecycle: Vec::new(),
+                            // Kept beside the app's own classes rather than
+                            // dropped: the stand-in is what the packer used.
+                            belongs_to_shell: !own,
                         });
                     }
                 }
@@ -3200,9 +3325,59 @@ mod imp {
         layout_debug_events: RingBuf<aya::maps::MapData>,
         native_buffer_events: RingBuf<aya::maps::MapData>,
         jni_events: RingBuf<aya::maps::MapData>,
+        receiver_events: RingBuf<aya::maps::MapData>,
+        receiver_watch: AyaHashMap<MapData, u64, u32>,
+        /// The Application class the manifest declares, filled by the caller
+        /// right after construction.
+        pub declared_application_class: Option<String>,
     }
 
     impl BpfCapture {
+        /// Arms the watch list for every DEX registered since the last drain.
+        fn arm_pending_watch(&mut self, state: &DumpState) {
+            let pending: Vec<(u32, u64)> =
+                std::mem::take(&mut *state.pending_watch_dexes.write().unwrap());
+            for (pid, begin) in pending {
+                self.arm_receiver_watch(pid, begin);
+            }
+        }
+
+        /// Fills the watch list for one registered DEX.
+        ///
+        /// The classes to watch come from the manifest declaration, read once at
+        /// startup: the platform builds exactly those, so their methods are where
+        /// a live Application object first exists. The method indexes come from
+        /// the DEX the runtime just registered — same file, same table — and a
+        /// later event only has to match `(begin, index)` to hand user space a
+        /// live receiver. A DEX that does not define the declared class costs
+        /// nothing beyond its index tables.
+        fn arm_receiver_watch(&mut self, pid: u32, begin: u64) {
+            let Some(declared) = self.declared_application_class.clone() else {
+                return;
+            };
+            let source = crate::remote_dex::ProcessSource {
+                pid,
+                base: begin,
+                read: |pid, address, len| read_remote_mem(pid, address, len).unwrap_or_default(),
+            };
+            let Some(index) = crate::remote_dex::DexIndex::load(&source) else {
+                return;
+            };
+            let descriptor = format!("L{};", declared.replace('.', "/"));
+            let Some(row) = index.class_index_of(&descriptor) else {
+                return;
+            };
+            // The row number positions the class table; the type index stored in
+            // that row is what method_ids entries compare against.
+            let Some(type_idx) = index.class_index_of_row(&source, row) else {
+                return;
+            };
+            for method_index in index.method_indexes_of_class(&source, type_idx) {
+                let key = (begin << 32) | u64::from(method_index);
+                let _ = self.receiver_watch.insert(key, 1u32, 0);
+            }
+        }
+
         fn attach(config: &DumpConfig, pid: u32) -> Result<Self> {
             anyhow::ensure!(pid > 0 && pid <= i32::MAX as u32, "invalid target PID");
             let targets =
@@ -3263,10 +3438,15 @@ mod imp {
                     code_item_fallback: u32::from(config.code_item_fallback),
                     debug_layout: u32::from(config.debug_layout),
                     native_buffer_scan: u32::from(native_probe_events_enabled),
+                    // Android 13+ ARM64: method_ at +0x08, followed by the
+                    // linker tag and the vregs. The exact value is layout
+                    // sourced so a ROM that moves it can override it.
+                    shadow_frame_vreg_offset: runtime_layout.shadow_frame_method_offset + 0x18,
                     reserved: 0,
                 },
                 0,
             )?;
+
             let mut layout_map: AyaHashMap<&mut MapData, u32, art::ArtRuntimeLayout> =
                 AyaHashMap::try_from(
                     ebpf.map_mut("art_layout_map")
@@ -3473,7 +3653,20 @@ mod imp {
                 ebpf.take_map("jni_events")
                     .context("jni_events map not found")?,
             )?;
+            let receiver_watch = AyaHashMap::try_from(
+                ebpf.take_map("receiver_watch_map")
+                    .context("receiver_watch_map not found")?,
+            )?;
+            let receiver_events = RingBuf::try_from(
+                ebpf.take_map("receiver_events")
+                    .context("receiver_events map not found")?,
+            )?;
 
+            let declared_application_class = config
+                .package_name
+                .as_deref()
+                .and_then(read_declared_application)
+                .and_then(|declared| declared.application_class);
             Ok(Self {
                 ebpf: Some(ebpf),
                 links,
@@ -3486,6 +3679,9 @@ mod imp {
                 layout_debug_events,
                 native_buffer_events,
                 jni_events,
+                receiver_events,
+                receiver_watch,
+                declared_application_class,
             })
         }
         fn drain(&mut self, state: &DumpState, final_pass: bool) {
@@ -3499,12 +3695,17 @@ mod imp {
                 };
             }
             drain!(events, handle_dex_event);
+            // Arming must happen after the events were drained into `state`,
+            // because arming consumes the pending list and touches the watch
+            // map the probes read from.
+            self.arm_pending_watch(state);
             drain!(method_events, handle_method_event);
             drain!(dex_chunks, handle_dex_chunk);
             drain!(read_failures, handle_read_failure);
             drain!(layout_debug_events, handle_layout_debug_event);
             drain!(native_buffer_events, handle_native_buffer_event);
             drain!(jni_events, handle_jni_event);
+            drain!(receiver_events, handle_receiver_event);
         }
         fn detach(&mut self, state: &DumpState) {
             if let Some(ebpf) = self.ebpf.take() {
@@ -4224,7 +4425,7 @@ mod imp {
         // The scan runs before the report is written so its findings land in the
         // same file, and before the code records are flushed so a method record
         // for an Application class is not the only thing that survives.
-        state.scan_captured_dexes_for_application();
+        state.scan_captured_dexes_for_application(config.package_name.as_deref());
         state.flush_json()?;
         if config.auto_fix {
             let has_output = state.produced_count() > 0;
@@ -4760,6 +4961,36 @@ mod imp {
                 size: le32(data, 28)?,
                 reason: le32(data, 32)?,
                 source: le32(data, 36)?,
+            })
+        }
+    }
+
+    // Live receiver event: matches `struct receiver_event_data_t` in bpf.
+    // Layout: art_method_ptr@0, receiver@8, object_class@16, dex_begin@24,
+    // method_index@32, pid@36.
+    const RECEIVER_EVENT_SIZE: usize = 40;
+
+    struct ReceiverEvent {
+        dex_begin: u64,
+        method_index: u32,
+        pid: u32,
+    }
+
+    impl ReceiverEvent {
+        fn parse(data: &[u8]) -> Option<Self> {
+            if data.len() < RECEIVER_EVENT_SIZE {
+                return None;
+            }
+            let read_u64 = |off: usize| -> Option<u64> {
+                u64::from_le_bytes(data.get(off..off + 8)?.try_into().ok()?).into()
+            };
+            let read_u32 = |off: usize| -> Option<u32> {
+                u32::from_le_bytes(data.get(off..off + 4)?.try_into().ok()?).into()
+            };
+            Some(Self {
+                dex_begin: read_u64(24)?,
+                method_index: read_u32(32)?,
+                pid: read_u32(36)?,
             })
         }
     }

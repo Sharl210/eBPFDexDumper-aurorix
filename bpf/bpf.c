@@ -706,7 +706,84 @@ static __always_inline void submit_dex_chunks_partial(u64 begin, u32 pid, u32 si
     if (bpf_map_update_elem(&dexProgress_map, &key, &next_off, BPF_ANY) != 0) note_capture_loss(LOSS_MAP_UPDATE);
 }
 
+// Emits one receiver event when the executing ArtMethod is on the watch list.
+//
+// The watch list is user space's decision ("methods of Application and factory
+// classes"), so the kernel only answers "is this ArtMethod interesting" with one
+// hash lookup. The receiver itself is read from the frame's first vreg, and the
+// runtime class from the object header: evidence about the live object, not
+// about any table.
+static __always_inline void maybe_submit_receiver_event(
+    struct config_t *conf,
+    u32 pid,
+    const unsigned char *shadow_frame_ptr,
+    u32 vreg_offset,
+    u64 dex_begin,
+    u32 method_index)
+{
+    if (shadow_frame_ptr == 0 || dex_begin == 0) {
+        return;
+    }
+    u64 key = (dex_begin << 32) | (u64)method_index;
+    if (bpf_map_lookup_elem(&receiver_watch_map, &key) == NULL) {
+        return;
+    }
+
+    u64 receiver = 0;
+    if (bpf_probe_read_user(
+            &receiver, sizeof(receiver), shadow_frame_ptr + vreg_offset) != 0) {
+        return;
+    }
+    receiver = (u64)untag((void *)receiver);
+    if (receiver < 0x1000) {
+        return;
+    }
+
+    // Object header on 64-bit: the class pointer is the first word. Heap
+    // pointers in ART carry a low tag bit on some builds; strip it the same way
+    // every other pointer here does.
+    u64 object_class = 0;
+    if (bpf_probe_read_user(
+            &object_class, sizeof(object_class), (void *)untag((void *)receiver)) != 0) {
+        return;
+    }
+    object_class = (u64)untag((void *)object_class);
+    if (object_class < 0x1000) {
+        return;
+    }
+
+    struct receiver_event_data_t *event =
+        bpf_ringbuf_reserve(&receiver_events, sizeof(*event), 0);
+    if (!event) {
+        return;
+    }
+    event->art_method_ptr = 0;
+    event->receiver = receiver;
+    event->object_class = object_class;
+    event->dex_begin = dex_begin;
+    event->method_index = method_index;
+    event->pid = pid;
+    bpf_ringbuf_submit(event, 0);
+}
+
+static __always_inline int handle_art_method_with_frame(
+    struct config_t *conf,
+    u32 pid,
+    u64 art_method_ptr,
+    const unsigned char *shadow_frame_ptr,
+    u32 vreg_offset);
+
 static __always_inline int handle_art_method(struct config_t *conf, u32 pid, u64 art_method_ptr)
+{
+    return handle_art_method_with_frame(conf, pid, art_method_ptr, 0, 0);
+}
+
+static __always_inline int handle_art_method_with_frame(
+    struct config_t *conf,
+    u32 pid,
+    u64 art_method_ptr,
+    const unsigned char *shadow_frame_ptr,
+    u32 vreg_offset)
 {
     if (is_compressed_ref(art_method_ptr)) {
         return 0;
@@ -745,6 +822,7 @@ static __always_inline int handle_art_method(struct config_t *conf, u32 pid, u64
     if (begin == 0 || size == 0) {
         return 0;
     }
+    maybe_submit_receiver_event(conf, pid, shadow_frame_ptr, vreg_offset, begin, dex_method_index);
     u8 ch = 0;
     bpf_probe_read_user(&ch, sizeof(u8), (void *)untag((void *)begin));
     if (ch != 0x64) {
@@ -805,7 +883,7 @@ int uprobe_libart_execute(struct pt_regs *ctx)
         &art_method_ptr,
         sizeof(u64),
         shadow_frame_ptr + layout->shadow_frame_method_offset);
-    return handle_art_method(conf, pid, art_method_ptr);
+    return handle_art_method_with_frame(conf, pid, art_method_ptr, shadow_frame_ptr, conf->shadow_frame_vreg_offset);
 }
 
 SEC("uprobe/libart_executeNterpImpl")

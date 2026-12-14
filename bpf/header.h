@@ -55,6 +55,7 @@ struct config_t{
 	u32 code_item_fallback;
 	u32 debug_layout;
 	u32 native_buffer_scan;
+	u32 shadow_frame_vreg_offset;  // where the first vreg sits in a ShadowFrame
 	u32 reserved;
 };
 
@@ -102,6 +103,23 @@ struct method_event_data_t {
     u32 capture_flags;
     u64 code_begin;
     u64 dex_identity; // capture_key_t identity: signature/checksum prefix
+};
+
+// One event per method execution whose receiver was read from the live frame.
+//
+// This is the runtime evidence for "which object is actually an Application":
+// the receiver pointer comes from the frame's first vreg (`this` for instance
+// methods), and the descriptor string is read from the object's runtime class —
+// not from any table, so a class the dump never captured still reports by its
+// real name. Sent only when the receiver looks like an Application or factory,
+// so ordinary method traffic stays untouched.
+struct receiver_event_data_t {
+    u64 art_method_ptr;  // the executing method, for correlating with method events
+    u64 receiver;        // the live object (`this`)
+    u64 object_class;    // the runtime class pointer from the object header
+    u64 dex_begin;       // resolved from the ArtMethod, for the user-side index walk
+    u32 method_index;    // same resolution
+    u32 pid;
 };
 
 // Event for notifying read failures - go should use readRemoteMem
@@ -180,6 +198,28 @@ struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 1 << 20);
 } jni_events SEC(".maps");
+
+// Live receiver events for Application/factory identification
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 1 << 18);
+} receiver_events SEC(".maps");
+
+// (dex_begin, method_index) pairs user space wants live receivers for.
+//
+// User space fills this from the captured class tables and from the manifest:
+// "methods declared by classes that inherit Application or
+// AppComponentFactory". The key packs both values, because a DEX does not live
+// at address zero and a method index alone is ambiguous across files. The probe
+// does one hash lookup per method execution and only reserves ring space on a
+// hit, so uninstrumented code pays nothing and the identification works on live
+// objects rather than on tables.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, u64);    // (dex_begin << 32) | method_index
+    __type(value, u32);  // presence flag
+} receiver_watch_map SEC(".maps");
 
 // Producer delivery failures remain observable even when the rings are full.
 // Slot 0 is the running total; slots 1.. are one per loss source, so a large

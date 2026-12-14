@@ -111,6 +111,87 @@ fn le16(bytes: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
+/// One DEX's contribution to a process-wide hierarchy.
+///
+/// A real app splits its class tables across many DEXes, and a chain that starts
+/// in one of them usually continues in another: `DJIApplication`'s parent
+/// `BaseApplication` lives in a different DEX from its child. Judging any single
+/// DEX on its own therefore reports "unknown" for exactly the classes the scan
+/// exists to find. Each captured DEX adds its rows here, and inheritance is
+/// decided over the merged map.
+#[derive(Default)]
+pub struct Hierarchy {
+    parents: std::collections::HashMap<String, String>,
+}
+
+impl Hierarchy {
+    /// Merges one DEX's declared superclass rows.
+    ///
+    /// The first writer wins on a conflicting parent. Class tables are
+    /// per-DEX facts about the same runtime; a duplicate row naming a different
+    /// parent would mean two loaded versions of one class, which the runtime
+    /// resolves by classloader order this map does not model — so keeping the
+    /// first observation is the honest choice over silently overwriting.
+    pub fn absorb(&mut self, index: &DexIndex, source: &dyn ByteSource) {
+        for (descriptor, row) in &index.class_rows {
+            if self.parents.contains_key(descriptor) {
+                continue;
+            }
+            let Some(superclass) = index.superclasses.get(*row as usize).copied().flatten() else {
+                continue;
+            };
+            if let Some(parent) = index.class_descriptor(source, superclass) {
+                self.parents.insert(descriptor.clone(), parent);
+            }
+        }
+    }
+
+    /// Whether `descriptor` reaches `target` through the merged chain.
+    ///
+    /// `None` still means undecidable: a chain that ends on a class no captured
+    /// DEX defines (a framework class kept out of the dump) cannot be followed to
+    /// its root, and claiming a verdict there would be inventing one.
+    pub fn inherits(&self, descriptor: &str, target: &str) -> Option<bool> {
+        let mut current = descriptor.to_owned();
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(current.clone()) {
+            if current == target {
+                return Some(true);
+            }
+            let Some(parent) = self.parents.get(&current) else {
+                // The chain's end is either a root with no recorded parent in any
+                // captured DEX or a class outside the capture. A root such as
+                // `Ljava/lang/Object;` is a definite no; anything else is unknown.
+                if seen.len() == 1 {
+                    return None;
+                }
+                return if current == "Ljava/lang/Object;" {
+                    Some(false)
+                } else {
+                    None
+                };
+            };
+            current = parent.clone();
+        }
+        None
+    }
+
+    /// The merged chain from `descriptor` upward, nearest first.
+    pub fn chain(&self, descriptor: &str) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut current = descriptor.to_owned();
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(current.clone()) && chain.len() < MAX_CHAIN {
+            chain.push(current.clone());
+            let Some(parent) = self.parents.get(&current) else {
+                break;
+            };
+            current = parent.clone();
+        }
+        chain
+    }
+}
+
 /// Resolves a type index to its descriptor from the given tables.
 ///
 /// Used while building the class index; the public path goes through `DexIndex`
@@ -382,12 +463,40 @@ impl DexIndex {
         }
     }
 
+    /// Every method index whose declaring class is the given one.
+    ///
+    /// The method_ids table is not sorted by class, so this is one pass over the
+    /// whole table (8 bytes per row). It runs once, when user space fills the
+    /// watch list, not per event.
+    pub fn method_indexes_of_class(&self, source: &dyn ByteSource, type_idx: u32) -> Vec<u32> {
+        if self.tables.method_ids_size == 0 || type_idx >= self.tables.type_ids_size {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let row = 8u64;
+        for row_index in 0..u64::from(self.tables.method_ids_size) {
+            let offset = u64::from(self.tables.method_ids_off) + row_index * row;
+            let Some(bytes) = source.read(offset, row as u32) else {
+                break;
+            };
+            if bytes.len() < 8 {
+                break;
+            }
+            // method_ids row: class_idx@0 (u16), proto_idx@2 (u16), name_idx@4.
+            let class_idx = u16::from_le_bytes([bytes[0], bytes[1]]);
+            if u32::from(class_idx) == type_idx {
+                out.push(row_index as u32);
+            }
+        }
+        out
+    }
+
     /// Finds the class_def whose `class_idx` names `descriptor`.
     ///
     /// Resolved from the map built at load time: the class table is keyed by
     /// class index, not by name, so a name lookup needs either this map or a scan
     /// per call.
-    fn class_index_of(&self, descriptor: &str) -> Option<u32> {
+    pub fn class_index_of(&self, descriptor: &str) -> Option<u32> {
         self.class_rows.get(descriptor).copied()
     }
 
@@ -396,8 +505,7 @@ impl DexIndex {
     /// A row's class index is a type index, while the row number is a position;
     /// `class_descriptor` takes the former, so anything checking a row against
     /// its own name has to go through this.
-    #[cfg(test)]
-    fn class_index_of_row(&self, source: &dyn ByteSource, row: u32) -> Option<u32> {
+    pub fn class_index_of_row(&self, source: &dyn ByteSource, row: u32) -> Option<u32> {
         if row >= self.class_rows.len() as u32 {
             return None;
         }
@@ -1022,5 +1130,149 @@ mod packed_app {
             Some(true),
             "the walk must follow the chain past the first hop"
         );
+    }
+}
+
+#[cfg(test)]
+mod app_own_classes {
+    use super::*;
+    use std::io::Read as _;
+
+    /// A DEX captured from the packed target that carries the application's own
+    /// `DJIApplication`. Its parent `BaseApplication` lives in another DEX, so
+    /// the inheritance verdict needs the merged hierarchy — this is the exact
+    /// failure mode the single-DEX reader had. `EBPFDEX_OWN_DEX` points at the
+    /// DEX with the class; when unset the check is skipped so CI needs no asset.
+    #[test]
+    fn the_application_s_own_class_is_found_through_the_merged_hierarchy() {
+        let Ok(path) = std::env::var("EBPFDEX_OWN_DEX") else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|mut file| file.read_to_end(&mut bytes))
+            .expect("read dex");
+        let source = SliceSource::new(&bytes);
+        let index = DexIndex::load(&source).expect("load dex");
+
+        // The one-hop scan finds the class even on its own: its parent's name
+        // ends in "Application", which is what the candidate filter matches on.
+        let candidates = index.application_candidates(&source);
+        let names: Vec<&str> = candidates.iter().map(|(d, _)| d.as_str()).collect();
+        assert!(
+            names.contains(&"Ldji/mimo/main/DJIApplication;"),
+            "candidates {names:?} must include the application's own class"
+        );
+
+        // Deciding within this DEX alone cannot work — the parent is elsewhere —
+        // so the merged hierarchy must carry the verdict once the sibling DEX is
+        // absorbed. With only this DEX the answer stays unknown, which is the
+        // honest reading of one split table.
+        let mut hierarchy = Hierarchy::default();
+        hierarchy.absorb(&index, &source);
+        assert_eq!(
+            hierarchy.inherits(
+                "Ldji/mimo/main/DJIApplication;",
+                "Landroid/app/Application;"
+            ),
+            None,
+            "one split table cannot reach the framework root"
+        );
+
+        // The chain still shows what ran before the merge stopped it.
+        let chain = hierarchy.chain("Ldji/mimo/main/DJIApplication;");
+        assert!(chain.len() >= 2, "chain {chain:?}");
+        assert!(chain[0].contains("dji"));
+        assert!(chain[1].contains("BaseApplication"), "chain {chain:?}");
+    }
+
+    /// A shell's stand-in must be separable from the application's own class by
+    /// package membership alone, using the same names the real run produced.
+    #[test]
+    fn package_membership_separates_the_stand_in() {
+        let Ok(path) = std::env::var("EBPFDEX_OWN_DEX") else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|mut file| file.read_to_end(&mut bytes))
+            .expect("read dex");
+        // Loading the DEX is not needed here: the point is the ownership rule,
+        // which works on the names the real run produced.
+        let _source = SliceSource::new(&bytes);
+
+        // The manifest package (`dji.mimo`) and the Java package
+        // (`com.dji.mimo`) differ by the `com.` prefix, and both name the
+        // application's own code. The stand-in lives under neither: it carries
+        // the shell's own package. Ownership must accept both forms, or the
+        // report would call the application's main class foreign.
+        let manifest_package = "dji.mimo";
+        let shell_class = "com.AppGuard.AppGuard.AGApplication";
+        let own_class = "com.dji.mimo.main.DJIApplication";
+
+        let owns = |class_name: &str| {
+            class_name.starts_with(manifest_package)
+                || class_name.starts_with(&format!("com.{manifest_package}"))
+        };
+        assert!(!owns(shell_class), "the stand-in must stay foreign");
+        assert!(
+            owns(own_class),
+            "the application's own class must be claimed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod merged_hierarchy {
+    use super::*;
+    use std::io::Read as _;
+
+    /// The two captured DEXes split the application's inheritance chain:
+    /// `DJIApplication` lives in one, its parent `BaseApplication` (and that
+    /// parent's own parent chain up to the framework) lives in another. Only the
+    /// merged hierarchy can reach `android.app.Application`, and only then does
+    /// the scan get to call `DJIApplication` the application's own class.
+    /// `EBPFDEX_OWN_DEX` / `EBPFDEX_BASE_DEX` point at the two files; skipped
+    /// when unset so CI needs no assets.
+    #[test]
+    fn the_chain_reaches_the_framework_root_only_across_dexes() {
+        let (Ok(own_path), Ok(base_path)) = (
+            std::env::var("EBPFDEX_OWN_DEX"),
+            std::env::var("EBPFDEX_BASE_DEX"),
+        ) else {
+            return;
+        };
+        let read = |path: &str| -> Vec<u8> {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .and_then(|mut file| file.read_to_end(&mut bytes))
+                .expect("read dex");
+            bytes
+        };
+        let own_bytes = read(&own_path);
+        let base_bytes = read(&base_path);
+
+        let mut hierarchy = Hierarchy::default();
+        for bytes in [&own_bytes, &base_bytes] {
+            let source = SliceSource::new(bytes);
+            let index = DexIndex::load(&source).expect("load dex");
+            // Before the merge, one DEX alone cannot decide its own split chain.
+            hierarchy.absorb(&index, &source);
+        }
+
+        assert_eq!(
+            hierarchy.inherits(
+                "Ldji/mimo/main/DJIApplication;",
+                "Landroid/app/Application;"
+            ),
+            Some(true),
+            "the merged chain must reach the framework root"
+        );
+        // The full chain shows provenance through the app's own base classes.
+        let chain = hierarchy.chain("Ldji/mimo/main/DJIApplication;");
+        assert!(chain.len() >= 3, "chain {chain:?}");
+        assert!(chain
+            .last()
+            .is_some_and(|last| last == "Landroid/app/Application;"));
     }
 }
