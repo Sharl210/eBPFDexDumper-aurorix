@@ -677,6 +677,12 @@ pub struct DumpConfig {
     pub maps_scan: bool,
     pub native_buffer_scan: bool,
     pub native_elf_scan: bool,
+    /// Probes on the libart inode before the target exists. Off by default:
+    /// inode-level uprobes cost a kernel trap on every process in the system
+    /// that executes the library, and the resulting timing disturbance trips
+    /// hardened shells' self-checks — a real run crashed the target on every
+    /// capture with this on, and never without it. Kept for diagnosis only.
+    pub early_attach: bool,
     /// End the run automatically once unpacking is complete: every DEX the
     /// target still maps is fully saved and the set stops growing.
     pub auto_stop: bool,
@@ -4369,7 +4375,7 @@ mod imp {
         // the filter tightens, but the coverage never has a gap for user space to
         // race with.
         let mut early_capture: Option<BpfCapture> = None;
-        if config.probe_mode.uses_bpf() {
+        if config.probe_mode.uses_bpf() && config.early_attach {
             match BpfCapture::attach(&config, 0) {
                 Ok(capture) => {
                     super::append_run_log(&format!(
@@ -4388,7 +4394,7 @@ mod imp {
             "progress",
             serde_json::json!({
                 "stage":"armed", "launch_ready":true,
-                "message":"ready for normal target launch; probes cover the target from its first instruction"
+                "message":"ready for normal target launch"
             }),
         );
         let mut stop_reason = "requested";

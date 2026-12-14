@@ -138,6 +138,10 @@ struct DumpArgs {
     /// Experimental: dump anonymous executable ARM64 ELF candidates from native loader behavior.
     #[arg(long)]
     native_elf_scan: bool,
+    /// inode-level probes before the target exists. Diagnostic only: the
+    /// system-wide timing disturbance trips hardened shells' self-checks.
+    #[arg(long, default_value_t = false)]
+    early_attach: bool,
 
     /// Probe set to attach: full, lifecycle, or maps-only.
     #[arg(long, value_enum, default_value_t = ProbeModeArg::Full)]
@@ -645,6 +649,7 @@ fn dispatch(cli: Cli) -> Result<Option<dump::RunOutcome>> {
                 maps_scan: !args.no_maps_scan,
                 native_buffer_scan: args.native_buffer_scan,
                 native_elf_scan: args.native_elf_scan,
+                early_attach: args.early_attach,
                 auto_stop: args.auto_stop && !args.no_auto_stop,
                 wait_for_target: args.wait_for_target,
                 control_file: args.control_file,
