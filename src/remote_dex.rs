@@ -241,6 +241,12 @@ impl Hierarchy {
     /// Used to tell "no custom Application exists" (the framework default is in
     /// force) from "one exists but was not observed": the two look identical in
     /// the execution record and must not share a verdict.
+    pub fn defines_target(&self, target: &str) -> bool {
+        self.parents
+            .keys()
+            .any(|d| self.inherits(d, target) == Some(true))
+    }
+
     /// How many classes this merged hierarchy knows about.
     ///
     /// An empty map means nothing was read, which is different from reading
@@ -248,12 +254,6 @@ impl Hierarchy {
     /// need this to be non-zero first.
     pub fn known_classes(&self) -> usize {
         self.parents.len()
-    }
-
-    pub fn defines_target(&self, target: &str) -> bool {
-        self.parents
-            .keys()
-            .any(|d| self.inherits(d, target) == Some(true))
     }
 
     /// The merged chain from `descriptor` upward, nearest first.

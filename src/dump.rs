@@ -3287,12 +3287,33 @@ mod imp {
             let Some(method_name) = index.method_name(&source, method_idx) else {
                 return;
             };
-            // The startup record is written here, before the lifecycle filter,
-            // because that filter drops exactly what the record exists to show:
-            // a factory's `instantiateApplication` is neither a constructor nor
-            // a lifecycle callback, so recording after the filter would have
+            // Inheritance is judged against the merged process hierarchy: an
+            // app's chain is split across DEXes, and judging on the DEX that
+            // declares the class reports unknown for exactly the class this
+            // report exists to find.
+            let Ok(hierarchy) = self.hierarchy.lock() else {
+                return;
+            };
+            let is_factory = hierarchy.inherits_with_closure(
+                &descriptor,
+                "Landroid/app/AppComponentFactory;",
+                &source,
+                Some(&index),
+            ) == Some(true);
+            let is_application =
+                hierarchy.inherits(&descriptor, "Landroid/app/Application;") == Some(true);
+            // The startup record is written before the lifecycle filter, because
+            // that filter drops exactly what the record exists to show: a
+            // factory's `instantiateApplication` is neither a constructor nor a
+            // lifecycle callback, so recording after the filter would have
             // omitted every step that answers the factory question.
-            if timestamp_ns != 0 {
+            //
+            // It is still limited to the two hierarchies the report is about.
+            // Recording every class's every method produced a 171 KB line with
+            // 2641 steps — gson, jiguang, bugly — and each new step was compared
+            // against all earlier ones on every method event, so the growth made
+            // the capture slower the longer it ran.
+            if timestamp_ns != 0 && (is_factory || is_application) {
                 let label = format!(
                     "{}.{}",
                     crate::application::descriptor_to_class(&descriptor),
@@ -3308,25 +3329,12 @@ mod imp {
                     entry.push((timestamp_ns, label));
                 }
             }
-            // Inheritance is judged against the merged process hierarchy: an
-            // app's chain is split across DEXes, and judging on the DEX that
-            // declares the class reports unknown for exactly the class this
-            // report exists to find.
-            let Ok(hierarchy) = self.hierarchy.lock() else {
-                return;
-            };
             // The factory is recorded before any method-name filter. A factory's
             // work is `instantiateApplication`, `instantiateClassLoader`,
             // `instantiateProvider` and friends — none of them a constructor or
             // a lifecycle callback. Registering it only for those methods meant a
             // factory that the framework really did call could still read as
             // "not observed", from a filter that had nothing to do with it.
-            let is_factory = hierarchy.inherits_with_closure(
-                &descriptor,
-                "Landroid/app/AppComponentFactory;",
-                &source,
-                Some(&index),
-            ) == Some(true);
             if is_factory {
                 let name = crate::application::descriptor_to_class(&descriptor);
                 let belongs_to_shell = self
@@ -3355,7 +3363,7 @@ mod imp {
                 return;
             }
 
-            if hierarchy.inherits(&descriptor, "Landroid/app/Application;") != Some(true) {
+            if !is_application {
                 return;
             }
             let chain = hierarchy.chain(&descriptor);
@@ -4697,12 +4705,15 @@ mod imp {
         );
         let mut stop_reason = "requested";
         // The wait for the target to appear is the largest single piece of the
-        // window between launch and the first covered instruction — measured at
-        // about 326ms, against 27ms for all seven probe attachments together.
-        // Each poll reads the process table, so the interval cannot be shortened
-        // on a hunch: the scan cost is logged and the pacing stays as measured
-        // until a run shows the scan is cheap.
+        // window between launch and the first covered instruction: a run measured
+        // 363ms from armed to found, of which 300ms was three 100ms sleeps and
+        // about 15ms per poll was the process-table scan. The search therefore
+        // runs at 20ms while the wait is young and backs off to 100ms once it is
+        // a second old. A second at that rate is about 40% of one core's scanning,
+        // so the fast phase has to end; it covers the launch that follows the
+        // button.
         let mut discovery_polls = 0u32;
+        let wait_started = std::time::Instant::now();
         let initial = loop {
             if control_requested(&config) || !keep_running() {
                 break Vec::new();
@@ -4725,7 +4736,12 @@ mod imp {
             if !config.wait_for_target {
                 anyhow::bail!("target UID/package/PID identity is not running");
             }
-            thread::sleep(Duration::from_millis(100));
+            let interval_ms = if wait_started.elapsed() < std::time::Duration::from_secs(1) {
+                20
+            } else {
+                100
+            };
+            thread::sleep(Duration::from_millis(interval_ms));
         };
         let mut captures: HashMap<ProcessIdentity, BpfCapture> = HashMap::new();
         let mut attached_art_total = 0u64;
@@ -5212,10 +5228,16 @@ mod imp {
             .program_mut(program_name)
             .with_context(|| format!("{program_name} not found"))?
             .try_into()?;
+        // Loading a program runs the verifier, and it happens per program, so
+        // seven of these sit inside the attach but outside the `cost` measured
+        // below. A run with load=34ms, probes summing to 53ms and art_done at
+        // 266ms left about 180ms unexplained; this is where it has to be.
+        let load_started = std::time::Instant::now();
         match program.load() {
             Ok(()) | Err(ProgramError::AlreadyLoaded) => {}
             Err(err) => return Err(err.into()),
         }
+        let load_cost = load_started.elapsed();
         // pid == 0 means "attach to the inode, every process". The kernel-side
         // UID filter keeps the run correct, and events start from the first
         // instruction of any process that maps this library — including the
@@ -5224,7 +5246,9 @@ mod imp {
         let pid_scoped = pid > 0;
         anyhow::ensure!(pid <= i32::MAX as u32, "invalid target PID");
         let bytes = probe_image(target)?;
+        let offset_started = std::time::Instant::now();
         let file_offset = executable_file_offset(&bytes, offset)?;
+        let offset_cost = offset_started.elapsed();
         let started = std::time::Instant::now();
         let link_id = if pid_scoped {
             program.attach(None, file_offset, target, Some(pid as i32))?
@@ -5233,7 +5257,7 @@ mod imp {
         };
         links.push(program.take_link(link_id)?);
         super::append_run_log(&format!(
-            "probe\tattached\tpid={pid}\tprogram={program_name}\tcost={:?}",
+            "probe\tattached\tpid={pid}\tprogram={program_name}\tload={load_cost:?}\toffset={offset_cost:?}\tcost={:?}",
             started.elapsed()
         ));
         Ok(())
