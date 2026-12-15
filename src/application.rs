@@ -34,6 +34,14 @@ pub struct LiveApplication {
     /// Observer-provided sequence. Historical producers deduplicated by class,
     /// so this cannot be used as the order of instance replacement.
     pub order: u64,
+    /// The process this was observed in.
+    ///
+    /// A multi-process app runs an Application in each process that opts into
+    /// it, so rows from different processes describe different objects. Merging
+    /// them into one list is how a report ends up asking which of two live
+    /// Applications is "the" one when the answer is "both, in different
+    /// processes".
+    pub pid: u32,
     /// Method declaring class or DEX declaration, not the receiver's runtime type.
     pub class_name: String,
     /// DEX-declared inheritance, which may be incomplete across multiple DEXes.
@@ -339,6 +347,7 @@ mod tests {
     fn clue(order: u64, name: &str) -> LiveApplication {
         LiveApplication {
             order,
+            pid: 1,
             class_name: name.into(),
             chain: vec![name.into(), "android.app.Application".into()],
             wraps_application: false,
@@ -464,6 +473,7 @@ mod tests {
         // two must appear in different sections with different wording.
         let noticed = LiveApplication {
             order: 1,
+            pid: 1,
             class_name: "com.shell.AppComponentFactory".into(),
             chain: vec!["com.shell.AppComponentFactory".into()],
             wraps_application: false,

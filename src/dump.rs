@@ -2566,14 +2566,16 @@ mod imp {
                 match wanted {
                     HolderField::Application => {
                         let mut list = self.live_applications.write().unwrap();
-                        if let Some(existing) =
-                            list.iter_mut().find(|row| row.class_name == class_name)
+                        if let Some(existing) = list
+                            .iter_mut()
+                            .find(|row| row.class_name == class_name && row.pid == pid)
                         {
                             existing.provenance = crate::application::Provenance::FrameworkField;
                         } else {
                             let order = list.len() as u64 + 1;
                             list.push(crate::application::LiveApplication {
                                 order,
+                                pid,
                                 class_name,
                                 chain: Vec::new(),
                                 wraps_application: false,
@@ -2662,7 +2664,10 @@ mod imp {
                 .get(&evt.pid)
                 .is_some_and(|list| list.contains(&evt.receiver));
             let mut list = self.live_applications.write().unwrap();
-            if let Some(existing) = list.iter_mut().find(|row| row.class_name == class_name) {
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|row| row.class_name == class_name && row.pid == evt.pid)
+            {
                 if held {
                     existing.provenance = crate::application::Provenance::FrameworkField;
                 }
@@ -2671,6 +2676,7 @@ mod imp {
             let order = list.len() as u64 + 1;
             list.push(crate::application::LiveApplication {
                 order,
+                pid: evt.pid,
                 class_name: class_name.clone(),
                 chain: Vec::new(),
                 wraps_application: false,
@@ -3369,9 +3375,12 @@ mod imp {
                 .collect();
 
             let mut list = self.live_applications.write().unwrap();
-            if let Some(existing) = list.iter_mut().find(|row| row.class_name == class_name) {
-                // Same class seen again: record the lifecycle call if it is new
-                // rather than adding a duplicate row.
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|row| row.class_name == class_name && row.pid == pid)
+            {
+                // Same class seen again in the same process: record the lifecycle
+                // call if it is new rather than adding a duplicate row.
                 if is_lifecycle && !existing.lifecycle.iter().any(|m| m == &method_name) {
                     existing.lifecycle.push(method_name.clone());
                 }
@@ -3397,6 +3406,7 @@ mod imp {
                 .unwrap_or(true);
             list.push(crate::application::LiveApplication {
                 order,
+                pid,
                 class_name,
                 chain: chain_classes,
                 wraps_application: wraps,
@@ -3544,6 +3554,9 @@ mod imp {
                         order += 1;
                         list.push(crate::application::LiveApplication {
                             order,
+                            // A class table has no process: this row describes a
+                            // declaration, not an instance.
+                            pid: 0,
                             class_name,
                             // The merged hierarchy follows the chain across
                             // DEXes, which is what makes the chain readable
@@ -5080,6 +5093,25 @@ mod imp {
         // The snapshots must outlive the call, so they are built first: passing
         // them inline would borrow temporaries that the struct holds.
         let live_snapshot = state.live_applications_snapshot();
+        // Which processes ran an Application at all. A multi-process app runs one
+        // per process that opts in, so this count is what decides whether the
+        // verdict can be a single class or has to name several.
+        {
+            let mut seen: Vec<(u32, &str)> = live_snapshot
+                .iter()
+                .filter(|row| row.pid != 0)
+                .map(|row| (row.pid, row.class_name.as_str()))
+                .collect();
+            seen.sort_unstable();
+            seen.dedup();
+            if !seen.is_empty() {
+                let joined: Vec<String> = seen
+                    .iter()
+                    .map(|(pid, name)| format!("{pid}:{name}"))
+                    .collect();
+                super::append_run_log(&format!("applications\t{}", joined.join(",")));
+            }
+        }
         let factory_snapshot = state.factories_snapshot();
         let table_factories = state.declared_factories_snapshot();
         let table_applications = state.declared_applications_snapshot();
