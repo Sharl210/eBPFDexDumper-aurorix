@@ -121,9 +121,20 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
     let mut best_per_pid: std::collections::BTreeMap<u32, &LiveApplication> =
         std::collections::BTreeMap::new();
     for item in live.iter().filter(|i| i.provenance != Provenance::Ran) {
+        // Stronger evidence wins, then the earlier sighting. `Provenance` derives
+        // Ord as Ran < Unpacked < FrameworkField, so comparing with `<` selected
+        // the *weaker* of two promotions — a class proven by the framework's own
+        // field lost to one merely unpacked from memory.
+        let rank = |p: Provenance| match p {
+            Provenance::Ran => 0,
+            Provenance::Unpacked => 1,
+            Provenance::FrameworkField => 2,
+        };
         let better = match best_per_pid.get(&item.pid) {
             None => true,
-            Some(current) => (item.provenance, item.order) < (current.provenance, current.order),
+            Some(current) => {
+                (rank(item.provenance), item.order) > (rank(current.provenance), current.order)
+            }
         };
         if better {
             best_per_pid.insert(item.pid, item);
@@ -675,6 +686,31 @@ mod tests {
         // The shell's class appears only as execution evidence, never claimed.
         let verdict_pos = report.find("**com.also.obfuscated.RealApp**").unwrap();
         assert!(verdict_pos < report.find("执行过的类").unwrap());
+    }
+
+    #[test]
+    fn the_framework_field_proof_outranks_the_unpacked_one() {
+        // Both rows describe the same process and the same class. `Provenance`
+        // derives Ord as Ran < Unpacked < FrameworkField, so picking a minimum
+        // preferred the unpacked row and the report lost the stronger evidence.
+        let mut unpacked = clue(1, "com.example.SameApp");
+        unpacked.pid = 100;
+        unpacked.provenance = Provenance::Unpacked;
+        let mut field = clue(2, "com.example.SameApp");
+        field.pid = 100;
+        field.provenance = Provenance::FrameworkField;
+        let rows = [unpacked, field];
+        let report = render_report(ReportInputs {
+            live: &rows,
+            factories: &[],
+            package: "com.example",
+            dexes_seen: 2,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
+        assert!(report.contains("（框架字段实测）"), "{report}");
+        assert!(!report.contains("（解密证据）"), "{report}");
     }
 
     #[test]
