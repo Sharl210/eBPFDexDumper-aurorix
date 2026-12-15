@@ -444,11 +444,19 @@ fn is_target_art_symbol(name: &str) -> bool {
         // JIT compile entry: methods the runtime compiles never pass through
         // the interpreter probes, so this is the identification path for hot
         // code. Both the mangled form and the short form match across versions.
-        || (name.contains("3art") && name.contains("3jit") && name.contains("14CompileMethod"))
+        // `Jit::CompileMethod(ArtMethod*, Thread*, CompilationKind, bool, bool)`:
+        // the mangled length prefix is 13 for "CompileMethod", which a
+        // hand-counted 14 silently missed — the probe then never attached while
+        // the code believed it had.
+        || (name.contains("3jit") && name.contains("CompileMethod"))
 }
 
 fn is_art_jit_compile_symbol(name: &str) -> bool {
-    name.contains("3jit") && name.contains("14CompileMethod")
+    // The exported entry is `_ZN3art3jit3Jit13CompileMethodE...`: "CompileMethod"
+    // is 13 characters, so the mangled prefix is 13, not 14. JitCompiler's own
+    // overload is local/hidden and takes a different argument order, so the
+    // `3jit3Jit` form is what pins the ArtMethod-first ABI the probe assumes.
+    name.contains("3art3jit3Jit") && name.contains("CompileMethod")
 }
 
 fn is_art_register_dex_file_symbol(name: &str) -> bool {
@@ -1010,6 +1018,24 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn read_inst(data: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(data[off..off + 4].try_into().expect("instruction slice"))
+}
+
+#[cfg(test)]
+mod jit_symbol_tests {
+    use super::is_art_jit_compile_symbol;
+
+    #[test]
+    fn the_exported_jit_entry_matches_and_hidden_overloads_do_not() {
+        // Real symbol from a device's libart.so: "CompileMethod" is 13 chars.
+        assert!(is_art_jit_compile_symbol(
+            "_ZN3art3jit3Jit13CompileMethodEPNS_9ArtMethodEPNS_6ThreadENS_15CompilationKindEbb"
+        ));
+        // JitCompiler's own overload is LOCAL/HIDDEN and takes Thread first.
+        assert!(!is_art_jit_compile_symbol(
+            "_ZN3art3jit11JitCompiler13CompileMethodEPNS_6ThreadEPNS0_15JitMemoryRegionEPNS_9ArtMethodENS_15CompilationKindEb"
+        ));
+        assert!(!is_art_jit_compile_symbol("_ZN3art11interpreter11Execute"));
+    }
 }
 
 #[cfg(test)]

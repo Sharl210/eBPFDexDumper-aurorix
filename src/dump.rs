@@ -955,6 +955,11 @@ mod imp {
         activity: std::sync::atomic::AtomicU64,
         /// Component factories whose constructor was observed running.
         factories: RwLock<Vec<crate::application::LiveComponentFactory>>,
+        /// Classes read out of captured DEX tables. Declared, not observed:
+        /// the report keeps them apart from runtime evidence so a table entry
+        /// is never read as an instantiated one.
+        declared_factories: RwLock<Vec<crate::application::LiveComponentFactory>>,
+        declared_applications: RwLock<Vec<crate::application::LiveApplication>>,
         /// Distinct DEX addresses ART registered, used to state how much of the
         /// runtime was actually observed when reporting the Application.
         registered_dexes: RwLock<HashSet<(u32, u64)>>,
@@ -1137,6 +1142,8 @@ mod imp {
                 produced: std::sync::atomic::AtomicU64::new(0),
                 activity: std::sync::atomic::AtomicU64::new(0),
                 factories: RwLock::new(Vec::new()),
+                declared_factories: RwLock::new(Vec::new()),
+                declared_applications: RwLock::new(Vec::new()),
                 registered_dexes: RwLock::new(HashSet::new()),
                 rejected_dex: RwLock::new(HashMap::new()),
                 announced_rejections: RwLock::new(HashSet::new()),
@@ -3040,6 +3047,14 @@ mod imp {
         }
 
         /// Snapshot of component factories seen being constructed.
+        fn declared_factories_snapshot(&self) -> Vec<crate::application::LiveComponentFactory> {
+            self.declared_factories.read().unwrap().clone()
+        }
+
+        fn declared_applications_snapshot(&self) -> Vec<crate::application::LiveApplication> {
+            self.declared_applications.read().unwrap().clone()
+        }
+
         fn factories_snapshot(&self) -> Vec<crate::application::LiveComponentFactory> {
             self.factories.read().unwrap().clone()
         }
@@ -3320,16 +3335,22 @@ mod imp {
                     // the answer.
                     let own =
                         package.is_none_or(|pkg| self.owns_package(&class_name, &descriptor, pkg));
+                    // A class read out of a DEX table has not run. Filing it
+                    // with the runtime evidence would turn "this DEX declares
+                    // one" into "the app uses this one" — the same static claim
+                    // the manifest path was removed for. It goes to its own
+                    // list, which the report labels by what it actually is.
                     if is_factory {
-                        let mut list = self.factories.write().unwrap();
+                        let mut list = self.declared_factories.write().unwrap();
                         if !list.iter().any(|f| f.class_name == class_name) {
                             list.push(crate::application::LiveComponentFactory {
                                 class_name: class_name.clone(),
                             });
                         }
+                        continue;
                     }
                     if is_app {
-                        let mut list = self.live_applications.write().unwrap();
+                        let mut list = self.declared_applications.write().unwrap();
                         if list.iter().any(|row| row.class_name == class_name) {
                             continue;
                         }
@@ -4800,14 +4821,24 @@ mod imp {
             .package_name
             .as_deref()
             .and_then(read_declared_application);
+        // The snapshots must outlive the call, so they are built first: passing
+        // them inline would borrow temporaries that the struct holds.
+        let live_snapshot = state.live_applications_snapshot();
+        let factory_snapshot = state.factories_snapshot();
+        let table_factories = state.declared_factories_snapshot();
+        let table_applications = state.declared_applications_snapshot();
         if let Err(error) = write_application_report(
             &config.out,
-            config.package_name.as_deref(),
-            state.live_applications_snapshot(),
-            state.factories_snapshot(),
-            state.registered_dex_count(),
-            declared,
-            state.no_custom_application(),
+            crate::application::ReportInputs {
+                live: &live_snapshot,
+                factories: &factory_snapshot,
+                package: config.package_name.as_deref().unwrap_or("(unknown)"),
+                dexes_seen: state.registered_dex_count(),
+                declared: declared.as_ref(),
+                no_custom_application: state.no_custom_application(),
+                table_factories: &table_factories,
+                table_applications: &table_applications,
+            },
         ) {
             state
                 .incomplete
@@ -6058,21 +6089,15 @@ mod imp {
 
     fn write_application_report(
         dir: &std::path::Path,
-        package: Option<&str>,
-        live: Vec<crate::application::LiveApplication>,
-        factories: Vec<crate::application::LiveComponentFactory>,
-        dexes_seen: u64,
-        declared: Option<crate::application::Declared>,
-        no_custom_application: bool,
+        inputs: crate::application::ReportInputs<'_>,
     ) -> Result<()> {
-        let report = crate::application::render_report(
-            &live,
-            &factories,
-            package.unwrap_or("(unknown)"),
-            dexes_seen,
-            declared.as_ref(),
-            no_custom_application,
-        );
+        let live_count = inputs.live.len();
+        let declared_state = match inputs.declared {
+            Some(d) if d.application_class.is_some() || d.component_factory.is_some() => "已读到",
+            Some(_) => "未声明",
+            None => "未读到",
+        };
+        let report = crate::application::render_report(inputs);
         let path = dir.join("real_application.txt");
         std::fs::write(&path, report).with_context(|| format!("write {}", path.display()))?;
         super::emit_jsonl_event(
@@ -6083,18 +6108,7 @@ mod imp {
             }),
         );
         println!(
-            "[+] real_application.txt: 清单声明 {} · 运行期观测到 {} 个类",
-            declared
-                .as_ref()
-                .map(|d| {
-                    if d.application_class.is_some() || d.component_factory.is_some() {
-                        "已读到"
-                    } else {
-                        "未声明"
-                    }
-                })
-                .unwrap_or("未读到"),
-            live.len()
+            "[+] real_application.txt: 运行期观测到 {live_count} 个类 · 声明 {declared_state}"
         );
         Ok(())
     }

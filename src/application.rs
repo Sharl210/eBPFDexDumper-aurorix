@@ -87,14 +87,33 @@ pub struct Declared {
 /// A confirmed report requires actual reads of the framework-held Application
 /// and AppComponentFactory objects, including object identity and observation
 /// time. None of this function's inputs contains such evidence.
-pub fn render_report(
-    live: &[LiveApplication],
-    factories: &[LiveComponentFactory],
-    package: &str,
-    dexes_seen: u64,
-    declared: Option<&Declared>,
-    no_custom_application: bool,
-) -> String {
+/// Everything the report renders from.
+///
+/// Grouped rather than passed positionally: the runtime evidence, the table
+/// evidence, and the absence verdicts are different kinds of claim, and a
+/// caller that mixes them up should have to name the field.
+pub struct ReportInputs<'a> {
+    pub live: &'a [LiveApplication],
+    pub factories: &'a [LiveComponentFactory],
+    pub package: &'a str,
+    pub dexes_seen: u64,
+    pub declared: Option<&'a Declared>,
+    pub no_custom_application: bool,
+    pub table_factories: &'a [LiveComponentFactory],
+    pub table_applications: &'a [LiveApplication],
+}
+
+pub fn render_report(inputs: ReportInputs<'_>) -> String {
+    let ReportInputs {
+        live,
+        factories,
+        package,
+        dexes_seen,
+        declared,
+        no_custom_application,
+        table_factories,
+        table_applications,
+    } = inputs;
     let mut out = String::new();
     out.push_str("# Application 观测\n");
     out.push_str(&format!("# 包名: {package}\n\n"));
@@ -170,6 +189,7 @@ pub fn render_report(
         out.push_str(
             "\n本次没有观测到 Application 或工厂的方法执行。常见原因是它们在任何探针挂上之前就跑完了：\n             加固应用通常在进程最早期完成装配，探针来不及覆盖。\n",
         );
+        push_table_section(&mut out, table_factories, table_applications);
         // Even with no runtime observation the declaration stands on its own, so
         // the report must not read as if nothing is known.
         if declared.is_some_and(|d| d.application_class.is_some() || d.component_factory.is_some())
@@ -218,7 +238,34 @@ pub fn render_report(
     for item in factories {
         out.push_str(&format!("- 工厂 {}\n", item.class_name));
     }
+
+    push_table_section(&mut out, table_factories, table_applications);
     out
+}
+
+/// What the captured DEX tables declare, kept apart from what ran.
+///
+/// A table entry proves the class exists in code the process has in memory; it
+/// does not prove the framework built one. Mixing the two is how a scan gets
+/// read as a capture.
+fn push_table_section(
+    out: &mut String,
+    table_factories: &[LiveComponentFactory],
+    table_applications: &[LiveApplication],
+) {
+    if table_factories.is_empty() && table_applications.is_empty() {
+        return;
+    }
+    out.push_str("\n## DEX 表声明\n\n");
+    out.push_str(
+        "以下类来自捕获到的 DEX 类表：它们确实存在于进程内存里的代码中，\n         但本次没有观测到它们的执行，不能据此断言框架实例化了它们。\n\n",
+    );
+    for item in table_applications {
+        out.push_str(&format!("- {}\n", item.class_name));
+    }
+    for item in table_factories {
+        out.push_str(&format!("- 工厂 {}\n", item.class_name));
+    }
 }
 
 /// Walks a DEX-declared hierarchy up to android.app.Application.
@@ -330,28 +377,32 @@ mod tests {
         // No unpacked-mapping execution, no framework-held pointer: the report
         // must say the evidence is insufficient rather than promote a class
         // that merely ran.
-        let report = render_report(
-            &[clue(1, "com.example.RanOnly")],
-            &[],
-            "com.example",
-            1,
-            None,
-            false,
-        );
+        let report = render_report(ReportInputs {
+            live: &[clue(1, "com.example.RanOnly")],
+            factories: &[],
+            package: "com.example",
+            dexes_seen: 1,
+            declared: None,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
         assert!(report.contains("运行数据不足以唯一确定"));
         assert!(!report.contains("**com.example.RanOnly**"));
     }
 
     #[test]
     fn lifecycle_declaring_class_is_not_a_framework_instance() {
-        let report = render_report(
-            &[clue(1, "com.example.BaseApp")],
-            &[],
-            "com.example",
-            1,
-            None,
-            false,
-        );
+        let report = render_report(ReportInputs {
+            live: &[clue(1, "com.example.BaseApp")],
+            factories: &[],
+            package: "com.example",
+            dexes_seen: 1,
+            declared: None,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
         // The section that used to read "未确认" now states what the evidence is:
         // a class that ran, not the framework-held object.
         assert!(report.contains("执行过不代表框架最终持有它"));
@@ -361,14 +412,16 @@ mod tests {
 
     #[test]
     fn multiple_classes_do_not_prove_replacement_or_last_instance() {
-        let report = render_report(
-            &[clue(2, "com.example.Second"), clue(1, "com.example.First")],
-            &[],
-            "com.example",
-            2,
-            None,
-            false,
-        );
+        let report = render_report(ReportInputs {
+            live: &[clue(2, "com.example.Second"), clue(1, "com.example.First")],
+            factories: &[],
+            package: "com.example",
+            dexes_seen: 2,
+            declared: None,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
         let first_pos = report.find("com.example.First").unwrap();
         let second_pos = report.find("com.example.Second").unwrap();
         assert!(first_pos < second_pos, "execution order must be kept");
@@ -379,17 +432,53 @@ mod tests {
     }
 
     #[test]
+    fn a_table_entry_is_reported_as_declared_not_observed() {
+        // The scan reads classes out of DEX tables. That proves the class exists
+        // in code the process holds; it does not prove the framework built one.
+        // The user rejected static declaration as evidence once already, so the
+        // two must appear in different sections with different wording.
+        let noticed = LiveApplication {
+            order: 1,
+            class_name: "com.shell.AppComponentFactory".into(),
+            chain: vec!["com.shell.AppComponentFactory".into()],
+            wraps_application: false,
+            lifecycle: Vec::new(),
+            belongs_to_shell: true,
+            provenance: Provenance::Ran,
+        };
+        let factory = LiveComponentFactory {
+            class_name: "com.shell.AppComponentFactory".into(),
+        };
+        let report = render_report(ReportInputs {
+            live: &[],
+            factories: &[],
+            package: "com.example",
+            dexes_seen: 1,
+            declared: None,
+            no_custom_application: false,
+            table_factories: &[factory],
+            table_applications: &[noticed],
+        });
+        let table_at = report.find("## DEX 表声明").expect("table section");
+        assert!(report[table_at..].contains("不能据此断言框架实例化了它们"));
+        // And nothing before that divider claims it ran.
+        assert!(!report[..table_at].contains("工厂 com.shell.AppComponentFactory"));
+    }
+
+    #[test]
     fn factory_constructor_does_not_prove_installed_factory() {
-        let report = render_report(
-            &[],
-            &[LiveComponentFactory {
+        let report = render_report(ReportInputs {
+            live: &[],
+            factories: &[LiveComponentFactory {
                 class_name: "com.example.UnusedFactory".into(),
             }],
-            "com.example",
-            1,
-            None,
-            false,
-        );
+            package: "com.example",
+            dexes_seen: 1,
+            declared: None,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
         assert!(report.contains("工厂 com.example.UnusedFactory"));
         assert!(!report.contains("这个类接管了组件的创建过程"));
     }
@@ -402,7 +491,16 @@ mod tests {
         let mut real = clue(1, "com.also.obfuscated.RealApp");
         real.provenance = Provenance::Unpacked;
         let ran = clue(2, "com.obfuscated.ShellApp");
-        let report = render_report(&[ran, real], &[], "com.example", 2, None, false);
+        let report = render_report(ReportInputs {
+            live: &[ran, real],
+            factories: &[],
+            package: "com.example",
+            dexes_seen: 2,
+            declared: None,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
         assert!(report.contains("**com.also.obfuscated.RealApp**"));
         assert!(report.contains("（解密证据）"));
         assert!(!report.contains("（执行证据）"));
@@ -418,7 +516,16 @@ mod tests {
         // verdict must be the framework default, not "insufficient data" —
         // that verdict is for packages that DO define an entry but whose
         // execution escaped observation, and the two must not be confused.
-        let report = render_report(&[], &[], "com.example.boost", 4, None, true);
+        let report = render_report(ReportInputs {
+            live: &[],
+            factories: &[],
+            package: "com.example.boost",
+            dexes_seen: 4,
+            declared: None,
+            no_custom_application: true,
+            table_factories: &[],
+            table_applications: &[],
+        });
         assert!(report.contains("**android.app.Application**（系统默认）"));
         assert!(report.contains("没有自定义 Application"));
         assert!(!report.contains("运行数据不足以唯一确定"));
@@ -429,14 +536,16 @@ mod tests {
         // The distinguishing case: class tables show a custom Application
         // exists, no unpacked-lifecycle execution was seen. Claiming the
         // default here would be wrong; the honest verdict is insufficient.
-        let report = render_report(
-            &[clue(1, "com.example.SomeApp")],
-            &[],
-            "com.example",
-            4,
-            None,
-            false,
-        );
+        let report = render_report(ReportInputs {
+            live: &[clue(1, "com.example.SomeApp")],
+            factories: &[],
+            package: "com.example",
+            dexes_seen: 4,
+            declared: None,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
         assert!(report.contains("运行数据不足以唯一确定"));
         assert!(!report.contains("android.app.Application**"));
     }
@@ -452,7 +561,16 @@ mod tests {
         };
         let mut ran = clue(1, "com.obfuscated.ShellApp");
         ran.belongs_to_shell = false;
-        let report = render_report(&[ran], &[], "com.example", 1, Some(&declared), false);
+        let report = render_report(ReportInputs {
+            live: &[ran],
+            factories: &[],
+            package: "com.example",
+            dexes_seen: 1,
+            declared: Some(&declared),
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
         assert!(
             !report.contains("壳的替身"),
             "no evidence, no label\n{report}"
