@@ -4279,6 +4279,11 @@ mod imp {
 
     fn process_identity(pid: u32, uid: u32) -> Option<ProcessIdentity> {
         let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        identity_from_status(pid, uid, &status)
+    }
+
+    /// Builds an identity from status text the caller already read.
+    fn identity_from_status(pid: u32, uid: u32, status: &str) -> Option<ProcessIdentity> {
         if !status.lines().any(|line| uid_line_matches(line, uid)) {
             return None;
         }
@@ -4324,9 +4329,9 @@ mod imp {
     }
 
     fn target_processes(config: &DumpConfig) -> Result<Vec<ProcessIdentity>> {
-        let all: Vec<_> = pids_for_uid(config.uid)?
+        let all: Vec<_> = processes_for_uid(config.uid)?
             .into_iter()
-            .filter_map(|pid| process_identity(pid, config.uid))
+            .filter_map(|(pid, status)| identity_from_status(pid, config.uid, &status))
             .collect();
         let mut selected: Vec<_> = all
             .iter()
@@ -6516,8 +6521,14 @@ mod imp {
             == Some(uid)
     }
 
-    fn pids_for_uid(uid: u32) -> Result<Vec<u32>> {
-        let mut pids = Vec::new();
+    /// Every process of `uid`, with the status text already read.
+    ///
+    /// The text is returned rather than the PID alone because the caller used to
+    /// read the same file a second time to re-check the same UID. This runs on
+    /// each discovery poll, so that was two passes over the process table per
+    /// poll — the scan that makes the wait for a target measurable.
+    fn processes_for_uid(uid: u32) -> Result<Vec<(u32, String)>> {
+        let mut found = Vec::new();
         for entry in fs::read_dir("/proc").context("read /proc")? {
             let entry = entry?;
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -6528,10 +6539,10 @@ mod imp {
             };
             let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
             if status.lines().any(|line| uid_line_matches(line, uid)) {
-                pids.push(pid);
+                found.push((pid, status));
             }
         }
-        Ok(pids)
+        Ok(found)
     }
 
     fn write_application_report(
