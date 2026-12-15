@@ -3280,6 +3280,27 @@ mod imp {
             let Some(method_name) = index.method_name(&source, method_idx) else {
                 return;
             };
+            // The startup record is written here, before the lifecycle filter,
+            // because that filter drops exactly what the record exists to show:
+            // a factory's `instantiateApplication` is neither a constructor nor
+            // a lifecycle callback, so recording after the filter would have
+            // omitted every step that answers the factory question.
+            if timestamp_ns != 0 {
+                let label = format!(
+                    "{}.{}",
+                    crate::application::descriptor_to_class(&descriptor),
+                    method_name
+                );
+                let mut order = self.startup_order.write().unwrap();
+                let entry = order.entry(pid).or_default();
+                // One line per distinct call. A busy process can execute the same
+                // constructor thousands of times; the question this table answers
+                // is whether a call happened at all, and a deduplicated record
+                // keeps the log readable while losing nothing it was asked for.
+                if !entry.iter().any(|(_, seen)| *seen == label) {
+                    entry.push((timestamp_ns, label));
+                }
+            }
             // Only a constructor or a lifecycle callback says anything about the
             // Application's lifetime; any other method would add noise.
             let is_lifecycle = matches!(
@@ -3303,21 +3324,6 @@ mod imp {
                 &source,
                 Some(&index),
             ) == Some(true);
-            // Every execution of a class in either hierarchy is a step of the
-            // startup order, factory included — that is the evidence a missing
-            // factory step needs to be judged against.
-            let in_either = is_factory
-                || hierarchy.inherits(&descriptor, "Landroid/app/Application;") == Some(true);
-            if in_either && timestamp_ns != 0 {
-                let label = format!(
-                    "{}.{}",
-                    crate::application::descriptor_to_class(&descriptor),
-                    index.method_name(&source, method_idx).unwrap_or_default()
-                );
-                let mut order = self.startup_order.write().unwrap();
-                let entry = order.entry(pid).or_default();
-                entry.push((timestamp_ns, label));
-            }
             if is_factory {
                 let name = crate::application::descriptor_to_class(&descriptor);
                 let belongs_to_shell = self
@@ -7123,6 +7129,32 @@ mod imp {
             // one must stop matching rather than silently keep the old verdict.
             header[12] ^= 0xff;
             assert!(!header_matches_saved_signature(&header, &saved));
+        }
+
+        #[test]
+        fn the_startup_record_sorts_by_probe_time_not_delivery_order() {
+            // Events arrive through a ring buffer, so they can be recorded out of
+            // order. A sequence that reflected delivery order would describe the
+            // collector rather than the framework.
+            let dir = tempfile::tempdir().unwrap();
+            let state = DumpState::new(dir.path().into(), None, false, false, false);
+            {
+                let mut order = state.startup_order.write().unwrap();
+                let entry = order.entry(7).or_default();
+                entry.push((300, "com.example.App.onCreate".to_owned()));
+                entry.push((100, "com.example.App.attachBaseContext".to_owned()));
+                entry.push((200, "com.example.Factory.instantiateApplication".to_owned()));
+            }
+            let snapshot = state.startup_order_snapshot();
+            let labels: Vec<&str> = snapshot[0].1.iter().map(|(_, l)| l.as_str()).collect();
+            assert_eq!(
+                labels,
+                vec![
+                    "com.example.App.attachBaseContext",
+                    "com.example.Factory.instantiateApplication",
+                    "com.example.App.onCreate",
+                ]
+            );
         }
 
         #[test]
