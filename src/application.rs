@@ -5,6 +5,31 @@
 //! The legacy observations below therefore remain unconfirmed diagnostic clues.
 //! In particular, an empty list cannot establish that a default instance is used.
 
+/// The factory the framework is actually holding, read out of its own field.
+///
+/// Every other factory clue is about method execution: a constructor that ran, an
+/// `instantiate*` call that was seen. Those cannot answer the question at all here,
+/// because `LoadedApk` builds the factory while constructing itself — before any
+/// application code runs, inside a boot-image class the interpreter never enters.
+/// This record is the answer instead: `LoadedApk.mAppComponentFactory`, read out of
+/// the live object graph starting from the Application instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameworkFactoryRead {
+    /// The process it was read from.
+    pub pid: u32,
+    /// The factory's runtime class, dotted.
+    pub class_name: String,
+    /// Whether that is the framework's own fallback instance.
+    ///
+    /// `createAppFactory` returns `AppComponentFactory.DEFAULT` when the package
+    /// declares nothing or the declared class cannot be built. Reporting that as
+    /// "found the factory" would turn a package that installs nothing into one
+    /// that installs the platform default, which is a different claim.
+    pub is_platform_default: bool,
+    /// Whether the factory's class is outside the target's own package.
+    pub belongs_to_shell: bool,
+}
+
 /// The declaring class of an observed AppComponentFactory-related method.
 ///
 /// This does not identify the object stored in LoadedApk.mAppComponentFactory.
@@ -92,6 +117,10 @@ pub fn is_application_constructor(descriptor: &str, method_name: &str, chain: &[
 pub struct ReportInputs<'a> {
     pub live: &'a [LiveApplication],
     pub factories: &'a [LiveComponentFactory],
+    /// Factories read out of the framework's own field. This is the answer, not a
+    /// clue: everything in `factories` is about method execution, which cannot see
+    /// an object built before the process ran any application code.
+    pub framework_factories: &'a [FrameworkFactoryRead],
     pub package: &'a str,
     pub dexes_seen: u64,
     pub no_custom_application: bool,
@@ -103,6 +132,7 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
     let ReportInputs {
         live,
         factories,
+        framework_factories,
         package,
         dexes_seen,
         no_custom_application,
@@ -175,6 +205,50 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
         out.push_str("\n**android.app.Application**（系统默认）\n这个包没有自定义 Application。\n");
     } else {
         out.push_str("\n未确定：没有观测到来自解密映射且执行过生命周期方法的类。\n");
+    }
+
+    // The factory answer, when the framework field could be read. This outranks
+    // every execution clue below: the factory is built while `LoadedApk` is being
+    // constructed, before any application code runs, so "no method was observed"
+    // says nothing about which factory is installed.
+    let read: Vec<&FrameworkFactoryRead> = framework_factories
+        .iter()
+        .filter(|row| !row.class_name.is_empty())
+        .collect();
+    if !read.is_empty() {
+        out.push_str("\n工厂（AppComponentFactory）：\n");
+        let mut sorted = read.clone();
+        sorted.sort_by_key(|row| (row.pid, row.class_name.clone()));
+        for row in sorted {
+            if row.is_platform_default {
+                out.push_str(&format!(
+                    "- {}（进程 {}）（框架默认，这个包没有装自己的工厂）\n",
+                    row.class_name, row.pid
+                ));
+            } else if row.belongs_to_shell {
+                out.push_str(&format!(
+                    "- {}（进程 {}）（壳的工厂，框架正在用它）\n",
+                    row.class_name, row.pid
+                ));
+            } else {
+                out.push_str(&format!("- {}（进程 {}）\n", row.class_name, row.pid));
+            }
+        }
+        out.push_str(
+            "这一条来自 LoadedApk.mAppComponentFactory 字段本身，不是从谁执行过推出来的。\n",
+        );
+        out.push_str(&format!(
+            "\n---\n\n运行期观测：DEX 注册 {dexes_seen} 个。\n"
+        ));
+        append_executions(&mut out, live);
+        append_cross_check(
+            &mut out,
+            live,
+            factories,
+            table_applications,
+            table_factories,
+        );
+        return out;
     }
 
     // Factory answer, stated once. A target factory seen only in a DEX table is
@@ -257,25 +331,49 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
     out.push_str(&format!(
         "\n---\n\n运行期观测：DEX 注册 {dexes_seen} 个。\n"
     ));
-    let mut clues: Vec<_> = live.iter().collect();
+    append_executions(&mut out, live);
+    append_cross_check(
+        &mut out,
+        live,
+        factories,
+        table_applications,
+        table_factories,
+    );
+    out
+}
+
+/// The classes that actually executed, with the lifecycle calls seen.
+fn append_executions(out: &mut String, live: &[LiveApplication]) {
+    let mut clues: Vec<&LiveApplication> = live.iter().collect();
     clues.sort_by_key(|item| item.order);
-    if !clues.is_empty() {
-        out.push_str("\n执行过的类：\n");
-        for item in clues {
-            if item.lifecycle.is_empty() {
-                out.push_str(&format!("- {}\n", item.class_name));
-            } else {
-                out.push_str(&format!(
-                    "- {}（{}）\n",
-                    item.class_name,
-                    item.lifecycle.join(", ")
-                ));
-            }
+    if clues.is_empty() {
+        return;
+    }
+    out.push_str("\n执行过的类：\n");
+    for item in clues {
+        if item.lifecycle.is_empty() {
+            out.push_str(&format!("- {}\n", item.class_name));
+        } else {
+            out.push_str(&format!(
+                "- {}（{}）\n",
+                item.class_name,
+                item.lifecycle.join(", ")
+            ));
         }
     }
-    // DEX tables are a cross-check, never a finding. Classes already named as
-    // the verdict or as executed are dropped here: listing them twice reads as
-    // two different findings.
+}
+
+/// DEX tables as a cross-check, never as a finding.
+///
+/// Classes already named as the verdict or as executed are dropped here: listing
+/// them twice reads as two different findings.
+fn append_cross_check(
+    out: &mut String,
+    live: &[LiveApplication],
+    factories: &[LiveComponentFactory],
+    table_applications: &[LiveApplication],
+    table_factories: &[LiveComponentFactory],
+) {
     let named: std::collections::HashSet<&str> = live
         .iter()
         .map(|item| item.class_name.as_str())
@@ -291,16 +389,16 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
         .map(|f| f.class_name.as_str())
         .filter(|name| !named.contains(name))
         .collect();
-    if !extra_apps.is_empty() || !extra_factories.is_empty() {
-        out.push_str("\n辅助印证（DEX 类表，不作结论）：\n");
-        for name in extra_apps {
-            out.push_str(&format!("  {name}\n"));
-        }
-        for name in extra_factories {
-            out.push_str(&format!("  工厂 {name}\n"));
-        }
+    if extra_apps.is_empty() && extra_factories.is_empty() {
+        return;
     }
-    out
+    out.push_str("\n辅助印证（DEX 类表，不作结论）：\n");
+    for name in extra_apps {
+        out.push_str(&format!("  {name}\n"));
+    }
+    for name in extra_factories {
+        out.push_str(&format!("  工厂 {name}\n"));
+    }
 }
 
 /// What a factory's observed calls prove, as a short trailing note.
@@ -438,6 +536,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &[clue(1, "com.example.RanOnly")],
             factories: &[],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 1,
             no_custom_application: false,
@@ -453,6 +552,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &[clue(1, "com.example.BaseApp")],
             factories: &[],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 1,
             no_custom_application: false,
@@ -471,6 +571,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &[clue(2, "com.example.Second"), clue(1, "com.example.First")],
             factories: &[],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 2,
             no_custom_application: false,
@@ -496,6 +597,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: std::slice::from_ref(&real),
             factories: &[],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 1,
             no_custom_application: false,
@@ -535,6 +637,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &[],
             factories: &[],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 1,
             no_custom_application: false,
@@ -561,6 +664,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &[],
             factories: &[],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 1,
             no_custom_application: false,
@@ -569,6 +673,83 @@ mod tests {
         });
         assert!(report.contains("com.example.MyFactory（仅见于类表，未观测到执行）"));
         assert!(!report.contains("壳声明了"));
+    }
+
+    #[test]
+    fn the_framework_field_outranks_the_absence_of_execution() {
+        // Runs reported "未观测到执行" for a factory the framework was holding the
+        // whole time: LoadedApk builds it before any application code runs. Once
+        // the field has been read, that wording must disappear — saying "not
+        // observed" beside a known answer reads as "we did not find it".
+        let read = FrameworkFactoryRead {
+            pid: 100,
+            class_name: "com.AppGuard.AppGuard.AGComponentFactory".into(),
+            is_platform_default: false,
+            belongs_to_shell: true,
+        };
+        let report = render_report(ReportInputs {
+            live: &[],
+            factories: &[],
+            framework_factories: std::slice::from_ref(&read),
+            package: "com.example",
+            dexes_seen: 1,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
+        assert!(report.contains("com.AppGuard.AppGuard.AGComponentFactory"));
+        assert!(!report.contains("未观测到执行"));
+        assert!(report.contains("LoadedApk.mAppComponentFactory"));
+        // The reader must know this is the packer's factory, not the app's.
+        assert!(report.contains("壳的工厂"));
+    }
+
+    #[test]
+    fn the_platform_default_is_not_reported_as_a_found_factory() {
+        // createAppFactory returns AppComponentFactory.DEFAULT when the package
+        // installs nothing. Reporting that class name as the verdict would turn
+        // "nothing installed" into "the platform default is installed".
+        let read = FrameworkFactoryRead {
+            pid: 100,
+            class_name: "android.app.AppComponentFactory".into(),
+            is_platform_default: true,
+            belongs_to_shell: false,
+        };
+        let report = render_report(ReportInputs {
+            live: &[],
+            factories: &[],
+            framework_factories: std::slice::from_ref(&read),
+            package: "com.example",
+            dexes_seen: 1,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
+        assert!(report.contains("框架默认"));
+        assert!(report.contains("没有装自己的工厂"));
+    }
+
+    #[test]
+    fn one_framework_factory_per_process_is_listed_once() {
+        let mut row = FrameworkFactoryRead {
+            pid: 100,
+            class_name: "com.example.Factory".into(),
+            is_platform_default: false,
+            belongs_to_shell: false,
+        };
+        let report = render_report(ReportInputs {
+            live: &[],
+            factories: &[],
+            framework_factories: std::slice::from_ref(&row),
+            package: "com.example",
+            dexes_seen: 1,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
+        assert_eq!(report.matches("- com.example.Factory").count(), 1);
+        assert!(!report.contains("壳的工厂"));
+        row.pid = 200;
     }
 
     #[test]
@@ -585,6 +766,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &[],
             factories: &[],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 1,
             no_custom_application: false,
@@ -610,6 +792,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &[],
             factories: std::slice::from_ref(&shell),
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 1,
             no_custom_application: false,
@@ -631,6 +814,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &[],
             factories: std::slice::from_ref(&shell),
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 1,
             no_custom_application: false,
@@ -653,6 +837,7 @@ mod tests {
                 calls: Vec::new(),
                 belongs_to_shell: false,
             }],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 1,
             no_custom_application: false,
@@ -674,6 +859,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &[ran, real],
             factories: &[],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 2,
             no_custom_application: false,
@@ -703,6 +889,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &rows,
             factories: &[],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 2,
             no_custom_application: false,
@@ -727,6 +914,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &rows,
             factories: &[],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 2,
             no_custom_application: false,
@@ -755,6 +943,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &rows,
             factories: &[],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 2,
             no_custom_application: false,
@@ -778,6 +967,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &[],
             factories: &[],
+            framework_factories: &[],
             package: "com.example.boost",
             dexes_seen: 4,
             no_custom_application: true,
@@ -797,6 +987,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &[clue(1, "com.example.SomeApp")],
             factories: &[],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 4,
             no_custom_application: false,
@@ -817,6 +1008,7 @@ mod tests {
         let report = render_report(ReportInputs {
             live: &[ran],
             factories: &[],
+            framework_factories: &[],
             package: "com.example",
             dexes_seen: 1,
             no_custom_application: false,

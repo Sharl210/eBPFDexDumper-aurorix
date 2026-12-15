@@ -6,6 +6,7 @@ pub mod dex;
 pub mod dump;
 pub mod fix;
 pub mod frame;
+pub mod live_objects;
 pub mod platform;
 pub mod remote_dex;
 pub mod shutdown;

@@ -931,6 +931,21 @@ mod imp {
         /// assuming any layout inside `mirror::Class`, whose fields move
         /// between ART releases.
         class_names: RwLock<HashMap<(u32, u64), String>>,
+        /// The live Application object of each process, and the framework
+        /// factory read out of it.
+        ///
+        /// The factory is built before any application code runs and lives in a
+        /// boot-image class the interpreter never enters, so no method probe can
+        /// see it. Reading `LoadedApk.mAppComponentFactory` off the object is the
+        /// only route, and it needs the Application instance as the starting
+        /// point — the receiver events carry it.
+        live_factories: RwLock<HashMap<u32, crate::application::FrameworkFactoryRead>>,
+        /// DEX indexes already built per (pid, address).
+        ///
+        /// Naming one unknown class costs a full class-table scan; a factory walk
+        /// asks about every field of two objects. Without this, the same DEX is
+        /// parsed again for each question and the cost is quadratic in fields.
+        dex_indexes: RwLock<HashMap<(u32, u64), std::sync::Arc<crate::remote_dex::DexIndex>>>,
         /// Lifecycle calls, in the order they executed, per PID.
         ///
         /// The framework builds the Application and its factory in a fixed
@@ -991,6 +1006,37 @@ mod imp {
         announced_rejections: RwLock<HashSet<String>>,
         /// Application subclasses whose constructor was actually observed.
         live_applications: RwLock<Vec<crate::application::LiveApplication>>,
+    }
+
+    /// Names a runtime class by walking back to the DEX that defined it.
+    ///
+    /// `mirror::Class::name_` is the cheap answer, but ART fills it lazily from
+    /// `ComputeName`, so a class nobody asked about yet has nothing there. The
+    /// DEX type index is set when the class is defined, so it always answers — as
+    /// long as the DEX file itself can be read, which fails for a boot-image class
+    /// whose DEX was never captured. Callers treat `None` as "cannot name this",
+    /// never as "no such class".
+    struct DexIndexLookup<'a> {
+        state: &'a DumpState,
+        pid: u32,
+    }
+
+    impl crate::live_objects::DescriptorSource for DexIndexLookup<'_> {
+        fn descriptor_of(&self, class_ptr: u64) -> Option<String> {
+            let memory = |pid: u32, address: u64, len: u32| {
+                read_remote_mem(pid, address, len).unwrap_or_default()
+            };
+            let reader = crate::live_objects::HeapReader::new(self.pid, &memory);
+            let (begin, _) = crate::live_objects::dex_of_class(&reader, class_ptr)?;
+            let type_idx = crate::live_objects::dex_type_idx_of_class(&reader, class_ptr)?;
+            let index = self.state.dex_index_at(self.pid, begin)?;
+            let source = crate::remote_dex::ProcessSource {
+                pid: self.pid,
+                base: begin,
+                read: |pid, address, len| read_remote_mem(pid, address, len).unwrap_or_default(),
+            };
+            index.class_descriptor(&source, type_idx)
+        }
     }
 
     #[derive(Default, Clone, Debug)]
@@ -1144,6 +1190,8 @@ mod imp {
                 hierarchy: std::sync::Mutex::new(crate::remote_dex::Hierarchy::default()),
                 framework_holder_candidates: RwLock::new(HashMap::new()),
                 class_names: RwLock::new(HashMap::new()),
+                live_factories: RwLock::new(HashMap::new()),
+                dex_indexes: RwLock::new(HashMap::new()),
                 startup_order: RwLock::new(HashMap::new()),
                 gone_pids: RwLock::new(HashSet::new()),
                 announced_read_skips: RwLock::new(HashSet::new()),
@@ -2652,6 +2700,11 @@ mod imp {
                     .unwrap()
                     .insert((evt.pid, evt.object_class), class_name.clone());
             }
+            // The receiver is the live object itself. For an Application that is
+            // the starting point of the only route to the component factory: the
+            // framework builds the factory before any of this code runs, so the
+            // object graph is where the answer lives.
+            self.observe_framework_factory(evt.pid, evt.receiver, self.target_package.as_deref());
             // The receiver pointer is the object itself. When the framework
             // holder probe saw this same pointer in a LoadedApk field, this
             // class is not merely something that ran — it is what the framework
@@ -2707,6 +2760,111 @@ mod imp {
             };
             let index = crate::remote_dex::DexIndex::load(&source)?;
             index.method_declaring_class(&source, method_index)
+        }
+
+        /// Records the live Application object of a process and reads the factory
+        /// the framework holds for it.
+        ///
+        /// Only the first sighting per process does any work: the Application is
+        /// replaced at most once on a normal start, and a second lifecycle call on
+        /// the same object would repeat an identical walk.
+        fn observe_framework_factory(&self, pid: u32, receiver: u64, package: Option<&str>) {
+            if receiver < 0x1000 {
+                return;
+            }
+            if self.live_factories.read().unwrap().contains_key(&pid) {
+                return;
+            }
+            let found = {
+                let memory = |pid: u32, address: u64, len: u32| {
+                    read_remote_mem(pid, address, len).unwrap_or_default()
+                };
+                let reader = crate::live_objects::HeapReader::new(pid, &memory);
+                let descriptors = DexIndexLookup { state: self, pid };
+                crate::live_objects::read_framework_factory(&reader, &descriptors, receiver)
+            };
+            let Some(found) = found else {
+                // Recorded so the walk is not repeated for every later lifecycle
+                // call: nothing about this process's Application changes, so a
+                // second attempt would ask the same questions of the same objects.
+                super::append_run_log(&format!(
+                    "factory\tunread\tpid={pid}\tapplication=0x{receiver:x}"
+                ));
+                self.live_factories.write().unwrap().insert(
+                    pid,
+                    crate::application::FrameworkFactoryRead {
+                        pid,
+                        class_name: String::new(),
+                        is_platform_default: false,
+                        belongs_to_shell: false,
+                    },
+                );
+                return;
+            };
+            let belongs_to_shell = package.is_some_and(|pkg| {
+                !self.owns_package(
+                    &found.factory_class,
+                    &crate::application::class_to_descriptor(&found.factory_class),
+                    pkg,
+                )
+            });
+            super::append_run_log(&format!(
+                "factory\tread\tpid={pid}\tclass={}\tloaded_apk=0x{:x}\tfield=0x{:x}\tdefault={}",
+                found.factory_class,
+                found.loaded_apk,
+                found.loaded_apk_field,
+                found.is_platform_default()
+            ));
+            super::emit_jsonl_event(
+                "progress",
+                serde_json::json!({
+                    "stage": "factory",
+                    "message": "已从 LoadedApk.mAppComponentFactory 读出工厂",
+                    "class": &found.factory_class,
+                }),
+            );
+            let is_platform_default = found.is_platform_default();
+            self.live_factories.write().unwrap().insert(
+                pid,
+                crate::application::FrameworkFactoryRead {
+                    pid,
+                    class_name: found.factory_class,
+                    is_platform_default,
+                    belongs_to_shell,
+                },
+            );
+        }
+
+        /// A DEX index for one address, built once and reused.
+        fn dex_index_at(
+            &self,
+            pid: u32,
+            begin: u64,
+        ) -> Option<std::sync::Arc<crate::remote_dex::DexIndex>> {
+            if let Some(cached) = self.dex_indexes.read().unwrap().get(&(pid, begin)).cloned() {
+                return Some(cached);
+            }
+            let source = crate::remote_dex::ProcessSource {
+                pid,
+                base: begin,
+                read: |pid, address, len| read_remote_mem(pid, address, len).unwrap_or_default(),
+            };
+            let index = std::sync::Arc::new(crate::remote_dex::DexIndex::load(&source)?);
+            self.dex_indexes
+                .write()
+                .unwrap()
+                .insert((pid, begin), index.clone());
+            Some(index)
+        }
+
+        fn factory_reads_snapshot(&self) -> Vec<crate::application::FrameworkFactoryRead> {
+            self.live_factories
+                .read()
+                .unwrap()
+                .values()
+                .filter(|row| !row.class_name.is_empty())
+                .cloned()
+                .collect()
         }
         fn handle_jni_event(&self, data: &[u8]) {
             let Some(evt) = JniMethodEvent::parse(data) else {
@@ -5162,6 +5320,7 @@ mod imp {
             }
         }
         let factory_snapshot = state.factories_snapshot();
+        let framework_factories = state.factory_reads_snapshot();
         let table_factories = state.declared_factories_snapshot();
         let table_applications = state.declared_applications_snapshot();
         if let Err(error) = write_application_report(
@@ -5169,6 +5328,7 @@ mod imp {
             crate::application::ReportInputs {
                 live: &live_snapshot,
                 factories: &factory_snapshot,
+                framework_factories: &framework_factories,
                 package: config.package_name.as_deref().unwrap_or("(unknown)"),
                 dexes_seen: state.registered_dex_count(),
                 no_custom_application: state.no_custom_application(),
