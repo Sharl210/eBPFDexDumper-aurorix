@@ -2500,6 +2500,10 @@ mod imp {
             let Some(evt) = FrameworkHolderEvent::parse(data) else {
                 return;
             };
+            super::append_run_log(&format!(
+                "holder\tevent\tpid={}\tloaded_apk=0x{:x}",
+                evt.pid, evt.loaded_apk
+            ));
             // The object is the framework's own LoadedApk: read the fields that
             // hold the Application and the AppComponentFactory. This does not
             // depend on catching their construction — the framework keeps them
@@ -2535,6 +2539,9 @@ mod imp {
                         HolderField::ComponentFactory => "Landroid/app/AppComponentFactory;",
                     },
                 ) == Some(true);
+                super::append_run_log(&format!(
+                    "holder\tfield\tpid={pid}\toffset=0x{offset:x}\tclass={class_name}\treaches={reaches}"
+                ));
                 if !reaches {
                     continue;
                 }
@@ -2590,11 +2597,14 @@ mod imp {
             if class_ptr < 0x1000 {
                 return None;
             }
-            self.class_names
-                .read()
-                .unwrap()
-                .get(&(pid, class_ptr))
-                .cloned()
+            let names = self.class_names.read().unwrap();
+            let hit = names.get(&(pid, class_ptr)).cloned();
+            if hit.is_none() {
+                super::append_run_log(&format!(
+                    "holder\tlookup-miss\tpid={pid}\tclass_ptr=0x{class_ptr:x}"
+                ));
+            }
+            hit
         }
 
         /// Handles one live-receiver event.
@@ -3667,6 +3677,8 @@ mod imp {
             let Some(index) = crate::remote_dex::DexIndex::load(&source) else {
                 return;
             };
+            let mut armed_classes = 0usize;
+            let mut armed_methods = 0usize;
             for (descriptor, _) in index.application_candidates(&source) {
                 let Some(row) = index.class_index_of(&descriptor) else {
                     continue;
@@ -3676,10 +3688,17 @@ mod imp {
                 let Some(type_idx) = index.class_index_of_row(&source, row) else {
                     continue;
                 };
+                armed_classes += 1;
                 for method_index in index.method_indexes_of_class(&source, type_idx) {
                     let key = (begin << 32) | u64::from(method_index);
                     let _ = self.receiver_watch.insert(key, 1u32, 0);
+                    armed_methods += 1;
                 }
+            }
+            if armed_classes > 0 {
+                super::append_run_log(&format!(
+                    "watch\tarmed\tpid={pid}\tclasses={armed_classes}\tmethods={armed_methods}"
+                ));
             }
             // The framework holder probe rides on the same DEX registration: a
             // DEX that defines `android.app.LoadedApk` arms its methods too,
