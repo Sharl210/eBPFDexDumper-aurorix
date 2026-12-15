@@ -11,8 +11,8 @@ android {
         applicationId = "com.aurorix.ebpfdexdumper"
         minSdk = 26
         targetSdk = 35
-        versionCode = 70
-        versionName = "1.22.9"
+        versionCode = 71
+        versionName = "1.22.10"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

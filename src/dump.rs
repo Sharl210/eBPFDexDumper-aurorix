@@ -5080,12 +5080,17 @@ mod imp {
         anyhow::ensure!(pid <= i32::MAX as u32, "invalid target PID");
         let bytes = probe_image(target)?;
         let file_offset = executable_file_offset(&bytes, offset)?;
+        let started = std::time::Instant::now();
         let link_id = if pid_scoped {
             program.attach(None, file_offset, target, Some(pid as i32))?
         } else {
             program.attach(None, file_offset, target, None)?
         };
         links.push(program.take_link(link_id)?);
+        super::append_run_log(&format!(
+            "probe\tattached\tpid={pid}\tprogram={program_name}\tcost={:?}",
+            started.elapsed()
+        ));
         Ok(())
     }
 
