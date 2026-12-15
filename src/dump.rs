@@ -3343,7 +3343,15 @@ mod imp {
                     Vec::new()
                 },
                 belongs_to_shell: !own,
-                provenance: crate::application::Provenance::Ran,
+                // The same rule as the promotion above, applied at creation.
+                // Reading it only on the second sighting made the label depend
+                // on which method happened to be observed first: a class whose
+                // very first event is a lifecycle call never got here at all.
+                provenance: if from_memory && is_lifecycle {
+                    crate::application::Provenance::Unpacked
+                } else {
+                    crate::application::Provenance::Ran
+                },
             });
         }
 
