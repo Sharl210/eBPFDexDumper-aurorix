@@ -3640,7 +3640,9 @@ mod imp {
             };
             println!("[+] ART runtime layout: {}", runtime_layout.summary());
 
+            let tb = std::time::Instant::now();
             let asset_btf = load_asset_btf();
+            let t_btf = tb.elapsed();
             let mut loader = EbpfLoader::new();
             if let Some(btf) = asset_btf.as_ref() {
                 loader.btf(Some(btf));
@@ -3651,9 +3653,10 @@ mod imp {
                 .context("failed to load eBPF object")?;
             let t_loaded = t0.elapsed();
             super::append_run_log(&format!(
-                "attach-timing\tpid={pid}\tresolve={:?}\tload={:?}",
+                "attach-timing\tpid={pid}\tresolve={:?}\tbtf={:?}\tload={:?}",
                 t_resolved,
-                t_loaded.saturating_sub(t_resolved)
+                t_btf,
+                t_loaded.saturating_sub(t_resolved + t_btf)
             ));
 
             // Native ELF capture rides on the libc copy/mmap events, but scanning
@@ -4423,7 +4426,11 @@ mod imp {
         // the filter tightens, but the coverage never has a gap for user space to
         // race with.
         let mut early_capture: Option<BpfCapture> = None;
-        if config.probe_mode.uses_bpf() && config.early_attach {
+        // Early attach carries only the DEX-registration probes (one per DEX a
+        // process registers), so it costs the system essentially nothing. It
+        // also means the target has coverage from its first instruction, while
+        // the expensive high-frequency attachment happens after.
+        if config.probe_mode.uses_bpf() {
             match BpfCapture::attach_early(&config) {
                 Ok(capture) => {
                     super::append_run_log(&format!(

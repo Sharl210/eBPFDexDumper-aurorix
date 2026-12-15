@@ -138,9 +138,11 @@ struct DumpArgs {
     /// Experimental: dump anonymous executable ARM64 ELF candidates from native loader behavior.
     #[arg(long)]
     native_elf_scan: bool,
-    /// inode-level probes before the target exists. Diagnostic only: the
-    /// system-wide timing disturbance trips hardened shells' self-checks.
-    #[arg(long, default_value_t = false)]
+    /// DEX-registration probes on the libart inode before the target exists.
+    /// On by default: they fire once per registered DEX, so the system cost is
+    /// negligible, and the target keeps coverage from its first instruction.
+    /// The high-frequency probes still attach per-PID afterwards.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     early_attach: bool,
 
     /// Probe set to attach: full, lifecycle, or maps-only.
