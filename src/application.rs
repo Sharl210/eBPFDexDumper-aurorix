@@ -142,7 +142,9 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
     } else if !shell.is_empty() {
         out.push_str(&format!(
             "\n工厂（AppComponentFactory）：未观测到执行。\n\
-             壳声明了 {}，但它的构造与 instantiate* 都没有被执行过。\n",
+             壳声明了 {}，但它的构造与 instantiate* 都没有被观测到。\n\
+             探针在目标启动后才挂上，早于那一刻完成的事看不到——\n\
+             这一条说明的是没看见，不是证明了没发生。\n",
             shell.join("、")
         ));
     } else {
