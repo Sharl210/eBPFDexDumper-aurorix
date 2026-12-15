@@ -241,6 +241,15 @@ impl Hierarchy {
     /// Used to tell "no custom Application exists" (the framework default is in
     /// force) from "one exists but was not observed": the two look identical in
     /// the execution record and must not share a verdict.
+    /// How many classes this merged hierarchy knows about.
+    ///
+    /// An empty map means nothing was read, which is different from reading
+    /// everything and finding no subclass. Callers that want to claim an absence
+    /// need this to be non-zero first.
+    pub fn known_classes(&self) -> usize {
+        self.parents.len()
+    }
+
     pub fn defines_target(&self, target: &str) -> bool {
         self.parents
             .keys()
@@ -797,6 +806,14 @@ fn encode_mutf8_unit(unit: u16, out: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_empty_hierarchy_reports_no_known_classes() {
+        // The count is what lets a caller distinguish "read everything, found no
+        // subclass" from "read nothing".
+        let hierarchy = super::Hierarchy::default();
+        assert_eq!(hierarchy.known_classes(), 0);
+    }
+
     use super::*;
 
     /// Builds a minimal but structurally real DEX: header, string pool, type

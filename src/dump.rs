@@ -3479,9 +3479,14 @@ mod imp {
         /// its own tables; the framework then uses the default
         /// `android.app.Application`, and the report must say that instead of
         /// claiming insufficient data.
+        /// Whether the captured class tables prove no Application subclass exists.
+        ///
+        /// "No subclass found" is only a finding when something was actually read.
+        /// With an empty hierarchy the same answer would come from having captured
+        /// nothing, and the report would state an absence it never established.
         fn no_custom_application(&self) -> bool {
             let hierarchy = self.hierarchy.lock().unwrap();
-            !hierarchy.defines_target("Landroid/app/Application;")
+            hierarchy.known_classes() > 0 && !hierarchy.defines_target("Landroid/app/Application;")
         }
 
         fn scan_captured_dexes_for_application(&self, package: Option<&str>) {
