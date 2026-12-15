@@ -160,14 +160,31 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
             }
         }
     }
-    // DEX tables are a cross-check, never a finding.
-    if !table_factories.is_empty() || !table_applications.is_empty() {
+    // DEX tables are a cross-check, never a finding. Classes already named as
+    // the verdict or as executed are dropped here: listing them twice reads as
+    // two different findings.
+    let named: std::collections::HashSet<&str> = live
+        .iter()
+        .map(|item| item.class_name.as_str())
+        .chain(factories.iter().map(|f| f.class_name.as_str()))
+        .collect();
+    let extra_apps: Vec<&str> = table_applications
+        .iter()
+        .map(|item| item.class_name.as_str())
+        .filter(|name| !named.contains(name))
+        .collect();
+    let extra_factories: Vec<&str> = table_factories
+        .iter()
+        .map(|f| f.class_name.as_str())
+        .filter(|name| !named.contains(name))
+        .collect();
+    if !extra_apps.is_empty() || !extra_factories.is_empty() {
         out.push_str("\n辅助印证（DEX 类表，不作结论）：\n");
-        for item in table_applications {
-            out.push_str(&format!("  {}\n", item.class_name));
+        for name in extra_apps {
+            out.push_str(&format!("  {name}\n"));
         }
-        for item in table_factories {
-            out.push_str(&format!("  工厂 {}\n", item.class_name));
+        for name in extra_factories {
+            out.push_str(&format!("  工厂 {name}\n"));
         }
     }
     out
@@ -332,6 +349,31 @@ mod tests {
         assert!(!report.contains("更接近真实应用"));
         // The closing note must carry the caveat; match the phrase actually used.
         assert!(report.contains("执行过的类") || report.is_empty());
+    }
+
+    #[test]
+    fn a_class_named_in_the_verdict_is_not_listed_again_as_a_cross_check() {
+        // A real report showed DJIApplication as the verdict and again under the
+        // table cross-check, which reads as two separate findings about one
+        // class.
+        let mut real = clue(1, "com.example.RealApp");
+        real.provenance = Provenance::Unpacked;
+        let report = render_report(ReportInputs {
+            live: std::slice::from_ref(&real),
+            factories: &[],
+            package: "com.example",
+            dexes_seen: 1,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: std::slice::from_ref(&real),
+        });
+        // The verdict line and the executed list both name it — that is the
+        // same finding stated twice. The cross-check section must not add a
+        // third.
+        assert!(
+            !report.contains("辅助印证（DEX 类表，不作结论）"),
+            "nothing left for the cross-check\n{report}"
+        );
     }
 
     #[test]
