@@ -3876,6 +3876,10 @@ mod imp {
                 );
             }
 
+            super::append_run_log(&format!(
+                "attach-phase\tpid={pid}\tart_done={:?}",
+                t0.elapsed()
+            ));
             if native_probe_events_enabled && config.probe_mode.attaches_native_buffer() {
                 if let Some(libc_path) = resolve_libc_path(config.libc.as_deref()) {
                     if attach_native_buffer_probes(&mut ebpf, pid, &libc_path, &mut links) == 0 {
@@ -3944,6 +3948,10 @@ mod imp {
                 .as_deref()
                 .and_then(read_declared_application)
                 .and_then(|declared| declared.application_class);
+            super::append_run_log(&format!(
+                "attach-phase\tpid={pid}\tall_done={:?}",
+                t0.elapsed()
+            ));
             Ok(Self {
                 ebpf: Some(ebpf),
                 links,
