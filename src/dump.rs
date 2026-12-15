@@ -3759,6 +3759,9 @@ mod imp {
                 targets.execute_nterp_with_clinit,
             );
             print_target("VerifyClass", targets.verify_class);
+            if targets.jit_compile.is_none() {
+                super::append_run_log("hook\tjit\tnot-resolved");
+            }
             print_target("DexFile::DexFile", targets.dex_file_ctor);
             print_target("ClassLinker::RegisterDexFile", targets.register_dex_file);
             println!(
@@ -3875,6 +3878,10 @@ mod imp {
                     ) {
                         Ok(()) => {
                             attached_art += 1;
+                            super::append_run_log(&format!(
+                                "hook\tjit\tpid={pid}\toffset=0x{:x}",
+                                target.addr
+                            ));
                             println!(
                                 "[+] JIT CompileMethod hook enabled (libart offset 0x{:x})",
                                 target.addr
