@@ -3571,8 +3571,23 @@ mod imp {
         }
 
         fn attach(config: &DumpConfig, pid: u32) -> Result<Self> {
-            // pid == 0 is the early-attach mode: probes on the libart inode,
-            // every process, kernel-side UID filter deciding what counts.
+            Self::attach_with_mode(config, pid, false)
+        }
+
+        /// Early attach: only the DEX-registration probes go on the inode.
+        ///
+        /// `RegisterDexFile` fires once per DEX a process registers — a few
+        /// thousand times a day system-wide — so the whole system pays
+        /// essentially nothing, while the target's unpacked DEX addresses are
+        /// captured from the first instruction. Everything else (interpreter,
+        /// JIT, RegisterNatives, native) stays off until the PID is known, and
+        /// then attaches PID-scoped: no system-wide timing disturbance, which
+        /// is what tripped the shell's self-check in the previous design.
+        fn attach_early(config: &DumpConfig) -> Result<Self> {
+            Self::attach_with_mode(config, 0, true)
+        }
+
+        fn attach_with_mode(config: &DumpConfig, pid: u32, early: bool) -> Result<Self> {
             anyhow::ensure!(pid <= i32::MAX as u32, "invalid target PID");
             let targets =
                 art::find_art_offsets(&config.libart, config.execute_offset, config.nterp_offset)
@@ -3649,7 +3664,7 @@ mod imp {
             let mut attached_art = 0usize;
             let mut capture_incomplete = false;
             let mut links = Vec::new();
-            if config.probe_mode.attaches_interpreter() {
+            if config.probe_mode.attaches_interpreter() && !early {
                 if let Some(target) = targets.execute {
                     attach_probe(
                         &mut ebpf,
@@ -3718,7 +3733,7 @@ mod imp {
                     eprintln!("[!] Internal nterp handler candidates have no verified argument ABI; entry-style attachment disabled");
                 }
             }
-            if config.probe_mode.attaches_lifecycle() {
+            if config.probe_mode.attaches_lifecycle() || early {
                 if let Some(target) = targets.dex_file_ctor {
                     if let Err(err) = attach_probe(
                         &mut ebpf,
@@ -4376,7 +4391,7 @@ mod imp {
         // race with.
         let mut early_capture: Option<BpfCapture> = None;
         if config.probe_mode.uses_bpf() && config.early_attach {
-            match BpfCapture::attach(&config, 0) {
+            match BpfCapture::attach_early(&config) {
                 Ok(capture) => {
                     super::append_run_log(&format!(
                         "attached\tearly\tprobe_mode={}\tattached_art={}",
