@@ -4945,7 +4945,7 @@ mod imp {
         // because user space needed about a second to notice the new PID.
         let pid_scoped = pid > 0;
         anyhow::ensure!(pid <= i32::MAX as u32, "invalid target PID");
-        let bytes = fs::read(target).with_context(|| format!("read {}", target.display()))?;
+        let bytes = probe_image(target)?;
         let file_offset = executable_file_offset(&bytes, offset)?;
         let link_id = if pid_scoped {
             program.attach(None, file_offset, target, Some(pid as i32))?
@@ -4954,6 +4954,31 @@ mod imp {
         };
         links.push(program.take_link(link_id)?);
         Ok(())
+    }
+
+    /// The probe target's bytes, read once per file and shared.
+    ///
+    /// Every probe attachment used to read the whole library again — seven times
+    /// for one attach, and libart is over a hundred megabytes. Cached by path
+    /// and modification time behind an `Arc`, so seven probes cost one read.
+    fn probe_image(target: &std::path::Path) -> Result<std::sync::Arc<Vec<u8>>> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, OnceLock};
+        use std::time::SystemTime;
+
+        type Key = (std::path::PathBuf, Option<SystemTime>);
+        static CACHE: OnceLock<Mutex<HashMap<Key, Arc<Vec<u8>>>>> = OnceLock::new();
+        let stamp = std::fs::metadata(target).and_then(|m| m.modified()).ok();
+        let key = (target.to_path_buf(), stamp);
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(hit) = cache.lock().unwrap().get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+        let bytes = std::sync::Arc::new(
+            fs::read(target).with_context(|| format!("read {}", target.display()))?,
+        );
+        cache.lock().unwrap().insert(key, Arc::clone(&bytes));
+        Ok(bytes)
     }
 
     fn executable_file_offset(bytes: &[u8], address: u64) -> Result<u64> {
