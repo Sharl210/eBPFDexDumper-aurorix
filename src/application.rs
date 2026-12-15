@@ -132,11 +132,12 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
         }
     } else if !shell.is_empty() {
         out.push_str(&format!(
-            "\n工厂（AppComponentFactory）：未观测到。\n壳的工厂：{}\n",
+            "\n工厂（AppComponentFactory）：未观测到执行。\n\
+             壳声明了 {}，但它的构造与 instantiate* 都没有被执行过。\n",
             shell.join("、")
         ));
     } else {
-        out.push_str("\n工厂（AppComponentFactory）：未观测到。\n");
+        out.push_str("\n工厂（AppComponentFactory）：未观测到执行。\n");
     }
 
     // Evidence, compact.
@@ -386,8 +387,8 @@ mod tests {
             table_factories: std::slice::from_ref(&shell),
             table_applications: &[],
         });
-        assert!(report.contains("工厂（AppComponentFactory）：未观测到"));
-        assert!(report.contains("壳的工厂：com.shell.AGComponentFactory"));
+        assert!(report.contains("工厂（AppComponentFactory）：未观测到执行"));
+        assert!(report.contains("壳声明了 com.shell.AGComponentFactory"));
         assert!(!report.contains("\n- com.shell.AGComponentFactory\n"));
     }
 

@@ -3706,10 +3706,15 @@ mod imp {
             // any method execution hands it over as the receiver.
             if let Some(loaded_apk_row) = index.class_index_of("Landroid/app/LoadedApk;") {
                 if let Some(loaded_apk_type) = index.class_index_of_row(&source, loaded_apk_row) {
+                    let mut holder_methods = 0usize;
                     for method_index in index.method_indexes_of_class(&source, loaded_apk_type) {
                         let key = (begin << 32) | u64::from(method_index);
                         let _ = self.loaded_apk_watch.insert(key, 1u32, 0);
+                        holder_methods += 1;
                     }
+                    super::append_run_log(&format!(
+                        "watch\tholder-armed\tpid={pid}\tmethods={holder_methods}"
+                    ));
                 }
             }
         }
