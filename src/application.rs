@@ -114,17 +114,52 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
 
     // Verdict first, evidence after. Only execution promotes a class; a
     // declaration (manifest or DEX table) never does.
-    let verdict: Option<&LiveApplication> = live
-        .iter()
-        .filter(|item| item.provenance != Provenance::Ran)
-        .min_by_key(|item| (item.provenance, item.order));
-    if let Some(entry) = verdict {
-        let tag = match entry.provenance {
-            Provenance::FrameworkField => "（框架字段实测）",
-            Provenance::Unpacked => "（解密证据）",
-            Provenance::Ran => "",
+    // One verdict per process. A multi-process app runs an Application in each
+    // process that opts in, and those can be different classes; picking a single
+    // minimum hid the rest behind whichever sorted first. Processes that agree
+    // on the class collapse into one line, so the common case stays one line.
+    let mut best_per_pid: std::collections::BTreeMap<u32, &LiveApplication> =
+        std::collections::BTreeMap::new();
+    for item in live.iter().filter(|i| i.provenance != Provenance::Ran) {
+        let better = match best_per_pid.get(&item.pid) {
+            None => true,
+            Some(current) => (item.provenance, item.order) < (current.provenance, current.order),
         };
-        out.push_str(&format!("\n**{}**{tag}\n", entry.class_name));
+        if better {
+            best_per_pid.insert(item.pid, item);
+        }
+    }
+    let verdicts: Vec<&LiveApplication> = best_per_pid.into_values().collect();
+    if !verdicts.is_empty() {
+        // Sorted before dedup: `dedup` only removes neighbours, and the map order
+        // is by pid, so the same class in two processes would otherwise survive.
+        let mut unique: Vec<&str> = verdicts.iter().map(|v| v.class_name.as_str()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.len() == 1 {
+            let entry = verdicts[0];
+            let tag = match entry.provenance {
+                Provenance::FrameworkField => "（框架字段实测）",
+                Provenance::Unpacked => "（解密证据）",
+                Provenance::Ran => "",
+            };
+            out.push_str(&format!("\n**{}**{tag}\n", entry.class_name));
+        } else {
+            // Different processes, different classes: name each with its process
+            // rather than presenting one as the answer.
+            out.push_str("\n不同进程使用了不同的 Application：\n");
+            for entry in &verdicts {
+                let tag = match entry.provenance {
+                    Provenance::FrameworkField => "（框架字段实测）",
+                    Provenance::Unpacked => "（解密证据）",
+                    Provenance::Ran => "",
+                };
+                out.push_str(&format!(
+                    "- {}（进程 {}）{tag}\n",
+                    entry.class_name, entry.pid
+                ));
+            }
+        }
     } else if no_custom_application {
         out.push_str("\n**android.app.Application**（系统默认）\n这个包没有自定义 Application。\n");
     } else {
@@ -640,6 +675,61 @@ mod tests {
         // The shell's class appears only as execution evidence, never claimed.
         let verdict_pos = report.find("**com.also.obfuscated.RealApp**").unwrap();
         assert!(verdict_pos < report.find("执行过的类").unwrap());
+    }
+
+    #[test]
+    fn two_processes_with_different_applications_are_both_named() {
+        // A verdict that took one minimum hid the other process entirely. Each
+        // process answers for itself.
+        let mut main = clue(1, "com.example.MainApp");
+        main.pid = 100;
+        main.provenance = Provenance::Unpacked;
+        let mut push = clue(2, "com.example.PushApp");
+        push.pid = 200;
+        push.provenance = Provenance::Unpacked;
+        let rows = [main, push];
+        let report = render_report(ReportInputs {
+            live: &rows,
+            factories: &[],
+            package: "com.example",
+            dexes_seen: 2,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
+        assert!(
+            report.contains("com.example.MainApp（进程 100）"),
+            "{report}"
+        );
+        assert!(
+            report.contains("com.example.PushApp（进程 200）"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn the_same_class_in_two_processes_stays_one_line() {
+        let mut a = clue(1, "com.example.App");
+        a.pid = 100;
+        a.provenance = Provenance::Unpacked;
+        let mut b = clue(2, "com.example.App");
+        b.pid = 200;
+        b.provenance = Provenance::Unpacked;
+        let rows = [a, b];
+        let report = render_report(ReportInputs {
+            live: &rows,
+            factories: &[],
+            package: "com.example",
+            dexes_seen: 2,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
+        assert!(
+            !report.contains("不同进程使用了不同的 Application"),
+            "{report}"
+        );
+        assert_eq!(report.matches("**com.example.App**").count(), 1, "{report}");
     }
 
     #[test]
