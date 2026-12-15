@@ -11,6 +11,12 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveComponentFactory {
     pub class_name: String,
+    /// Whether this class belongs to the target's own package.
+    ///
+    /// A factory the packer supplies is not the target's factory; listing both
+    /// under one label is how "the shell's factory exists" gets read as "we
+    /// found the app's factory".
+    pub belongs_to_shell: bool,
 }
 
 /// Legacy class/method evidence retained for diagnostics.
@@ -190,6 +196,7 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
             "\n本次没有观测到 Application 或工厂的方法执行。常见原因是它们在任何探针挂上之前就跑完了：\n             加固应用通常在进程最早期完成装配，探针来不及覆盖。\n",
         );
         push_table_section(&mut out, table_factories, table_applications);
+        push_factory_verdict(&mut out, factories, table_factories);
         // Even with no runtime observation the declaration stands on its own, so
         // the report must not read as if nothing is known.
         if declared.is_some_and(|d| d.application_class.is_some() || d.component_factory.is_some())
@@ -235,12 +242,46 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
         };
         out.push_str(&format!("- {}{}\n", item.class_name, methods));
     }
-    for item in factories {
+    for item in factories.iter().filter(|f| !f.belongs_to_shell) {
         out.push_str(&format!("- 工厂 {}\n", item.class_name));
+    }
+    for item in factories.iter().filter(|f| f.belongs_to_shell) {
+        out.push_str(&format!("- 壳的工厂 {}\n", item.class_name));
     }
 
     push_table_section(&mut out, table_factories, table_applications);
+    push_factory_verdict(&mut out, factories, table_factories);
     out
+}
+
+/// States the factory answer plainly, including whose factory it is.
+///
+/// A report that lists only the packer's factory reads as if the app's was
+/// found; a report that lists nothing under "factory" loses the fact that the
+/// packer supplies one. Both facts belong in one place, labelled.
+fn push_factory_verdict(
+    out: &mut String,
+    factories: &[LiveComponentFactory],
+    table_factories: &[LiveComponentFactory],
+) {
+    let own = factories.iter().any(|f| !f.belongs_to_shell)
+        || table_factories.iter().any(|f| !f.belongs_to_shell);
+    let shell: Vec<&str> = factories
+        .iter()
+        .chain(table_factories.iter())
+        .filter(|f| f.belongs_to_shell)
+        .map(|f| f.class_name.as_str())
+        .collect();
+    if own {
+        return;
+    }
+    out.push_str("\n## 工厂\n\n目标自己的 AppComponentFactory：没有观测到，捕获到的 DEX 类表中也没有声明。\n");
+    if !shell.is_empty() {
+        out.push_str(&format!(
+            "只看到壳提供的工厂：{}。它是加固方案自己的组件，不是这个应用的工厂。\n",
+            shell.join("、")
+        ));
+    }
 }
 
 /// What the captured DEX tables declare, kept apart from what ran.
@@ -263,8 +304,11 @@ fn push_table_section(
     for item in table_applications {
         out.push_str(&format!("- {}\n", item.class_name));
     }
-    for item in table_factories {
+    for item in table_factories.iter().filter(|f| !f.belongs_to_shell) {
         out.push_str(&format!("- 工厂 {}\n", item.class_name));
+    }
+    for item in table_factories.iter().filter(|f| f.belongs_to_shell) {
+        out.push_str(&format!("- 壳的工厂 {}\n", item.class_name));
     }
 }
 
@@ -448,6 +492,7 @@ mod tests {
         };
         let factory = LiveComponentFactory {
             class_name: "com.shell.AppComponentFactory".into(),
+            belongs_to_shell: true,
         };
         let report = render_report(ReportInputs {
             live: &[],
@@ -466,11 +511,38 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_factory_is_never_reported_as_the_apps_factory() {
+        // The packer supplies a component factory that the framework really
+        // does instantiate — it is still not the app's factory. Listing it
+        // without saying whose it is made a real report read as if the target's
+        // factory had been found.
+        let shell = LiveComponentFactory {
+            class_name: "com.shell.AGComponentFactory".into(),
+            belongs_to_shell: true,
+        };
+        let report = render_report(ReportInputs {
+            live: &[],
+            factories: &[],
+            package: "com.example",
+            dexes_seen: 1,
+            declared: None,
+            no_custom_application: false,
+            table_factories: std::slice::from_ref(&shell),
+            table_applications: &[],
+        });
+        assert!(report.contains("目标自己的 AppComponentFactory：没有观测到"));
+        assert!(report.contains("不是这个应用的工厂"));
+        assert!(!report.contains("- 工厂 com.shell.AGComponentFactory"));
+        assert!(report.contains("- 壳的工厂 com.shell.AGComponentFactory"));
+    }
+
+    #[test]
     fn factory_constructor_does_not_prove_installed_factory() {
         let report = render_report(ReportInputs {
             live: &[],
             factories: &[LiveComponentFactory {
                 class_name: "com.example.UnusedFactory".into(),
+                belongs_to_shell: false,
             }],
             package: "com.example",
             dexes_seen: 1,

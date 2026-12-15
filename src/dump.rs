@@ -3166,9 +3166,16 @@ mod imp {
             ) == Some(true);
             if is_factory {
                 let name = crate::application::descriptor_to_class(&descriptor);
+                let belongs_to_shell = self
+                    .target_package
+                    .as_deref()
+                    .is_some_and(|pkg| !self.owns_package(&name, &descriptor, pkg));
                 let mut list = self.factories.write().unwrap();
                 if !list.iter().any(|f| f.class_name == name) {
-                    list.push(crate::application::LiveComponentFactory { class_name: name });
+                    list.push(crate::application::LiveComponentFactory {
+                        class_name: name,
+                        belongs_to_shell,
+                    });
                 }
             }
 
@@ -3345,6 +3352,7 @@ mod imp {
                         if !list.iter().any(|f| f.class_name == class_name) {
                             list.push(crate::application::LiveComponentFactory {
                                 class_name: class_name.clone(),
+                                belongs_to_shell: !own,
                             });
                         }
                         continue;
