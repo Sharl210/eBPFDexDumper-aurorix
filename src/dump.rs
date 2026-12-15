@@ -2788,7 +2788,8 @@ mod imp {
                 // call: nothing about this process's Application changes, so a
                 // second attempt would ask the same questions of the same objects.
                 super::append_run_log(&format!(
-                    "factory\tunread\tpid={pid}\tapplication=0x{receiver:x}"
+                    "factory\tunread\tpid={pid}\tapplication=0x{receiver:x}\t{}",
+                    self.explain_factory_miss(pid, receiver)
                 ));
                 self.live_factories.write().unwrap().insert(
                     pid,
@@ -2833,6 +2834,27 @@ mod imp {
                     belongs_to_shell,
                 },
             );
+        }
+
+        /// Why the factory walk came back empty, in terms that name the step.
+        ///
+        /// "No factory" and "the walk could not start" are different findings, and
+        /// a bare failure line cannot tell them apart on a real run.
+        fn explain_factory_miss(&self, pid: u32, receiver: u64) -> String {
+            let memory = |pid: u32, address: u64, len: u32| {
+                read_remote_mem(pid, address, len).unwrap_or_default()
+            };
+            let reader = crate::live_objects::HeapReader::new(pid, &memory);
+            let Some(class_ptr) = crate::live_objects::class_of(&reader, receiver) else {
+                return "stage=application-header".to_owned();
+            };
+            let descriptors = DexIndexLookup { state: self, pid };
+            let named = crate::live_objects::descriptor_of_class(&reader, &descriptors, class_ptr);
+            let fields = crate::live_objects::field_references(&reader, receiver).len();
+            format!(
+                "stage=loaded-apk\tapplication-class={}\tfields={fields}",
+                named.unwrap_or_else(|| "unnamed".to_owned())
+            )
         }
 
         /// A DEX index for one address, built once and reused.
