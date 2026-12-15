@@ -75,29 +75,11 @@ pub fn is_application_constructor(descriptor: &str, method_name: &str, chain: &[
         && chain.iter().any(|link| link == "android.app.Application")
 }
 
-/// What the package's own `AndroidManifest.xml` states about these two objects.
-///
-/// This is a declaration, not an observation: the platform reads it at install
-/// time, so it says which classes the app asks the framework to build. It stays
-/// useful beside a runtime finding because the two can disagree, and a
-/// disagreement is the interesting case — a packer that swaps the Application at
-/// runtime cannot change what the manifest says.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Declared {
-    pub application_class: Option<String>,
-    pub component_factory: Option<String>,
-}
-
-/// Everything the report renders from.
-///
-/// Grouped rather than passed positionally: the runtime evidence, the table
-/// cross-check, and the absence verdicts are different kinds of claim.
 pub struct ReportInputs<'a> {
     pub live: &'a [LiveApplication],
     pub factories: &'a [LiveComponentFactory],
     pub package: &'a str,
     pub dexes_seen: u64,
-    pub declared: Option<&'a Declared>,
     pub no_custom_application: bool,
     pub table_factories: &'a [LiveComponentFactory],
     pub table_applications: &'a [LiveApplication],
@@ -109,7 +91,6 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
         factories,
         package,
         dexes_seen,
-        declared: _,
         no_custom_application,
         table_factories,
         table_applications,
@@ -306,7 +287,6 @@ mod tests {
             factories: &[],
             package: "com.example",
             dexes_seen: 1,
-            declared: None,
             no_custom_application: false,
             table_factories: &[],
             table_applications: &[],
@@ -322,7 +302,6 @@ mod tests {
             factories: &[],
             package: "com.example",
             dexes_seen: 1,
-            declared: None,
             no_custom_application: false,
             table_factories: &[],
             table_applications: &[],
@@ -341,7 +320,6 @@ mod tests {
             factories: &[],
             package: "com.example",
             dexes_seen: 2,
-            declared: None,
             no_custom_application: false,
             table_factories: &[],
             table_applications: &[],
@@ -379,7 +357,6 @@ mod tests {
             factories: &[],
             package: "com.example",
             dexes_seen: 1,
-            declared: None,
             no_custom_application: false,
             table_factories: &[factory],
             table_applications: &[noticed],
@@ -405,7 +382,6 @@ mod tests {
             factories: &[],
             package: "com.example",
             dexes_seen: 1,
-            declared: None,
             no_custom_application: false,
             table_factories: std::slice::from_ref(&shell),
             table_applications: &[],
@@ -425,7 +401,6 @@ mod tests {
             }],
             package: "com.example",
             dexes_seen: 1,
-            declared: None,
             no_custom_application: false,
             table_factories: &[],
             table_applications: &[],
@@ -447,7 +422,6 @@ mod tests {
             factories: &[],
             package: "com.example",
             dexes_seen: 2,
-            declared: None,
             no_custom_application: false,
             table_factories: &[],
             table_applications: &[],
@@ -472,7 +446,6 @@ mod tests {
             factories: &[],
             package: "com.example.boost",
             dexes_seen: 4,
-            declared: None,
             no_custom_application: true,
             table_factories: &[],
             table_applications: &[],
@@ -492,7 +465,6 @@ mod tests {
             factories: &[],
             package: "com.example",
             dexes_seen: 4,
-            declared: None,
             no_custom_application: false,
             table_factories: &[],
             table_applications: &[],
@@ -506,10 +478,6 @@ mod tests {
         // Package membership used to decide this, which misclassified an
         // obfuscated app's own classes. The verdict section must not claim
         // anything the framework did not vouch for.
-        let declared = Declared {
-            application_class: Some("com.obfuscated.ShellApp".into()),
-            component_factory: None,
-        };
         let mut ran = clue(1, "com.obfuscated.ShellApp");
         ran.belongs_to_shell = false;
         let report = render_report(ReportInputs {
@@ -517,7 +485,6 @@ mod tests {
             factories: &[],
             package: "com.example",
             dexes_seen: 1,
-            declared: Some(&declared),
             no_custom_application: false,
             table_factories: &[],
             table_applications: &[],

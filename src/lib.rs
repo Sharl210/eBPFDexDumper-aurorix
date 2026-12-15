@@ -1,6 +1,5 @@
 pub mod application;
 pub mod art;
-pub mod axml;
 pub mod bytecode;
 pub mod compatibility;
 pub mod dex;

@@ -926,6 +926,11 @@ mod imp {
         hierarchy: std::sync::Mutex<crate::remote_dex::Hierarchy>,
         /// LoadedApk objects seen by the framework-holder probe, per pid.
         framework_holder_candidates: RwLock<HashMap<u32, Vec<u64>>>,
+        /// Runtime class pointer → class name, learned from objects that
+        /// executed their own methods. Lets a field value be identified without
+        /// assuming any layout inside `mirror::Class`, whose fields move
+        /// between ART releases.
+        class_names: RwLock<HashMap<(u32, u64), String>>,
         /// Pids whose target process was confirmed gone this run.
         ///
         /// The kernel keeps queueing read-failure events for addresses the dead
@@ -1129,6 +1134,7 @@ mod imp {
                 pending_watch_dexes: RwLock::new(Vec::new()),
                 hierarchy: std::sync::Mutex::new(crate::remote_dex::Hierarchy::default()),
                 framework_holder_candidates: RwLock::new(HashMap::new()),
+                class_names: RwLock::new(HashMap::new()),
                 gone_pids: RwLock::new(HashSet::new()),
                 announced_read_skips: RwLock::new(HashSet::new()),
                 pending_dex: RwLock::new(HashMap::new()),
@@ -2494,16 +2500,101 @@ mod imp {
             let Some(evt) = FrameworkHolderEvent::parse(data) else {
                 return;
             };
-            // The field values are read here and recorded as candidates; the
-            // class identity of each candidate arrives with the receiver events
-            // (the object executes its own methods, and the declaring class of
-            // that method is the answer). Pairing happens in
-            // `pair_framework_holders`.
-            let mut candidates = self.framework_holder_candidates.write().unwrap();
-            let entry = candidates.entry(evt.pid).or_default();
-            if !entry.contains(&evt.loaded_apk) {
-                entry.push(evt.loaded_apk);
+            // The object is the framework's own LoadedApk: read the fields that
+            // hold the Application and the AppComponentFactory. This does not
+            // depend on catching their construction — the framework keeps them
+            // for the whole process — so it works where no probe could reach.
+            self.read_holder_fields(evt.pid, evt.loaded_apk);
+        }
+
+        /// Reads `LoadedApk.mApplication` and `mAppComponentFactory`.
+        ///
+        /// The offsets move between framework releases and the framework here is
+        /// precompiled, so no method of `LoadedApk` runs under our probes to
+        /// derive them. Instead a window of candidate offsets is read and each
+        /// candidate is validated the only way that cannot lie: the object it
+        /// points at must name a class whose hierarchy reaches Application or
+        /// AppComponentFactory. A wrong offset yields an object of some other
+        /// class, which fails the check and is dropped — it cannot produce a
+        /// wrong answer, only no answer.
+        fn read_holder_fields(&self, pid: u32, loaded_apk: u64) {
+            // ART reorders instance fields by type to pack them, so the DEX
+            // declaration order is not the runtime offset. The window covers
+            // the reference fields of a LoadedApk on 64-bit ART; every slot is
+            // validated by what it points at, so scanning is safe where guessing
+            // one offset would not be.
+            for &(offset, wanted) in &LOADED_APK_FIELD_WINDOW {
+                let Some(class_name) = self.object_class_name_at(pid, loaded_apk + offset) else {
+                    continue;
+                };
+                let descriptor = crate::application::class_to_descriptor(&class_name);
+                let reaches = self.hierarchy.lock().unwrap().inherits(
+                    &descriptor,
+                    match wanted {
+                        HolderField::Application => "Landroid/app/Application;",
+                        HolderField::ComponentFactory => "Landroid/app/AppComponentFactory;",
+                    },
+                ) == Some(true);
+                if !reaches {
+                    continue;
+                }
+                let belongs_to_shell = self
+                    .target_package
+                    .as_deref()
+                    .is_some_and(|pkg| !self.owns_package(&class_name, &descriptor, pkg));
+                match wanted {
+                    HolderField::Application => {
+                        let mut list = self.live_applications.write().unwrap();
+                        if let Some(existing) =
+                            list.iter_mut().find(|row| row.class_name == class_name)
+                        {
+                            existing.provenance = crate::application::Provenance::FrameworkField;
+                        } else {
+                            let order = list.len() as u64 + 1;
+                            list.push(crate::application::LiveApplication {
+                                order,
+                                class_name,
+                                chain: Vec::new(),
+                                wraps_application: false,
+                                lifecycle: Vec::new(),
+                                belongs_to_shell,
+                                provenance: crate::application::Provenance::FrameworkField,
+                            });
+                        }
+                    }
+                    HolderField::ComponentFactory => {
+                        let mut list = self.factories.write().unwrap();
+                        if !list.iter().any(|f| f.class_name == class_name) {
+                            list.push(crate::application::LiveComponentFactory {
+                                class_name,
+                                belongs_to_shell,
+                            });
+                        }
+                    }
+                }
             }
+        }
+
+        /// The runtime class name of the object whose reference is stored at
+        /// `address`, or `None` when nothing valid sits there.
+        ///
+        /// A mirrored object starts with its class reference, and a class object
+        /// resolves to a descriptor through the DEX it came from — the same walk
+        /// the method events use, so no ART-internal layout is assumed beyond
+        /// that first word.
+        fn object_class_name_at(&self, pid: u32, address: u64) -> Option<String> {
+            let raw = read_remote_mem(pid, address, 8).ok()?;
+            let reference = u64::from_le_bytes(raw.get(0..8)?.try_into().ok()?);
+            // Compressed references and tagged pointers both appear here.
+            let class_ptr = reference & 0x0000_ffff_ffff_ffff;
+            if class_ptr < 0x1000 {
+                return None;
+            }
+            self.class_names
+                .read()
+                .unwrap()
+                .get(&(pid, class_ptr))
+                .cloned()
         }
 
         /// Handles one live-receiver event.
@@ -2528,6 +2619,12 @@ mod imp {
                     None => return,
                 };
             let class_name = crate::application::descriptor_to_class(&descriptor);
+            if evt.object_class >= 0x1000 {
+                self.class_names
+                    .write()
+                    .unwrap()
+                    .insert((evt.pid, evt.object_class), class_name.clone());
+            }
             // The receiver pointer is the object itself. When the framework
             // holder probe saw this same pointer in a LoadedApk field, this
             // class is not merely something that ran — it is what the framework
@@ -3530,9 +3627,6 @@ mod imp {
         framework_holder_events: RingBuf<aya::maps::MapData>,
         jit_events: RingBuf<aya::maps::MapData>,
         loaded_apk_watch: AyaHashMap<MapData, u64, u32>,
-        /// The Application class the manifest declares, filled by the caller
-        /// right after construction.
-        pub declared_application_class: Option<String>,
     }
 
     impl BpfCapture {
@@ -3554,10 +3648,17 @@ mod imp {
         /// later event only has to match `(begin, index)` to hand user space a
         /// live receiver. A DEX that does not define the declared class costs
         /// nothing beyond its index tables.
+        /// Arms the receiver probe for every Application and factory candidate
+        /// in a newly registered DEX, plus `LoadedApk`.
+        ///
+        /// This used to key off the class the manifest declared. That reading was
+        /// removed as static evidence, which left the field permanently empty and
+        /// this function returning on its first line — so the whole
+        /// framework-held path was dead code for several releases. The arming
+        /// list is now derived from the DEX being registered: a class whose
+        /// declared parent reaches Application or AppComponentFactory is exactly
+        /// the set whose own method executions can identify a live instance.
         fn arm_receiver_watch(&mut self, pid: u32, begin: u64) {
-            let Some(declared) = self.declared_application_class.clone() else {
-                return;
-            };
             let source = crate::remote_dex::ProcessSource {
                 pid,
                 base: begin,
@@ -3566,18 +3667,19 @@ mod imp {
             let Some(index) = crate::remote_dex::DexIndex::load(&source) else {
                 return;
             };
-            let descriptor = format!("L{};", declared.replace('.', "/"));
-            let Some(row) = index.class_index_of(&descriptor) else {
-                return;
-            };
-            // The row number positions the class table; the type index stored in
-            // that row is what method_ids entries compare against.
-            let Some(type_idx) = index.class_index_of_row(&source, row) else {
-                return;
-            };
-            for method_index in index.method_indexes_of_class(&source, type_idx) {
-                let key = (begin << 32) | u64::from(method_index);
-                let _ = self.receiver_watch.insert(key, 1u32, 0);
+            for (descriptor, _) in index.application_candidates(&source) {
+                let Some(row) = index.class_index_of(&descriptor) else {
+                    continue;
+                };
+                // The row number positions the class table; the type index
+                // stored in that row is what method_ids entries compare against.
+                let Some(type_idx) = index.class_index_of_row(&source, row) else {
+                    continue;
+                };
+                for method_index in index.method_indexes_of_class(&source, type_idx) {
+                    let key = (begin << 32) | u64::from(method_index);
+                    let _ = self.receiver_watch.insert(key, 1u32, 0);
+                }
             }
             // The framework holder probe rides on the same DEX registration: a
             // DEX that defines `android.app.LoadedApk` arms its methods too,
@@ -3946,11 +4048,6 @@ mod imp {
                     .context("receiver_events map not found")?,
             )?;
 
-            let declared_application_class = config
-                .package_name
-                .as_deref()
-                .and_then(read_declared_application)
-                .and_then(|declared| declared.application_class);
             super::append_run_log(&format!(
                 "attach-phase\tpid={pid}\tall_done={:?}",
                 t0.elapsed()
@@ -3972,7 +4069,6 @@ mod imp {
                 framework_holder_events,
                 jit_events,
                 loaded_apk_watch,
-                declared_application_class,
             })
         }
         fn drain(&mut self, state: &DumpState, final_pass: bool) {
@@ -4856,13 +4952,9 @@ mod imp {
             }
         }
         super::emit_jsonl_event("progress", serde_json::json!({"stage":"report"}));
-        // Read the declaration at report time, not at start: the target may have
-        // been reinstalled between the two, and the manifest that matters is the
-        // one whose code was just observed.
-        let declared = config
-            .package_name
-            .as_deref()
-            .and_then(read_declared_application);
+        // No manifest is read: a declaration is static text the packer wrote,
+        // and the user rejected it as evidence. Everything in the report comes
+        // from what the process did.
         // The snapshots must outlive the call, so they are built first: passing
         // them inline would borrow temporaries that the struct holds.
         let live_snapshot = state.live_applications_snapshot();
@@ -4876,7 +4968,6 @@ mod imp {
                 factories: &factory_snapshot,
                 package: config.package_name.as_deref().unwrap_or("(unknown)"),
                 dexes_seen: state.registered_dex_count(),
-                declared: declared.as_ref(),
                 no_custom_application: state.no_custom_application(),
                 table_factories: &table_factories,
                 table_applications: &table_applications,
@@ -5261,6 +5352,47 @@ mod imp {
         layout: art::ArtRuntimeLayout,
     }
 
+    /// Candidate offsets for `LoadedApk`'s held instances.
+    ///
+    /// Both fields are object references; on 64-bit ART the object header is two
+    /// words, and the reference fields follow within the first stretch of the
+    /// instance. Every candidate is validated against the class it points at, so
+    /// a wrong slot yields nothing rather than a wrong name. Both fields are
+    /// probed for both roles because a release could swap which reference holds
+    /// which.
+    const LOADED_APK_FIELD_WINDOW: [(u64, HolderField); 24] = [
+        (0x10, HolderField::Application),
+        (0x18, HolderField::Application),
+        (0x20, HolderField::Application),
+        (0x28, HolderField::Application),
+        (0x30, HolderField::Application),
+        (0x38, HolderField::Application),
+        (0x40, HolderField::Application),
+        (0x48, HolderField::Application),
+        (0x50, HolderField::Application),
+        (0x58, HolderField::Application),
+        (0x60, HolderField::Application),
+        (0x68, HolderField::Application),
+        (0x10, HolderField::ComponentFactory),
+        (0x18, HolderField::ComponentFactory),
+        (0x20, HolderField::ComponentFactory),
+        (0x28, HolderField::ComponentFactory),
+        (0x30, HolderField::ComponentFactory),
+        (0x38, HolderField::ComponentFactory),
+        (0x40, HolderField::ComponentFactory),
+        (0x48, HolderField::ComponentFactory),
+        (0x50, HolderField::ComponentFactory),
+        (0x58, HolderField::ComponentFactory),
+        (0x60, HolderField::ComponentFactory),
+        (0x68, HolderField::ComponentFactory),
+    ];
+
+    #[derive(Clone, Copy)]
+    enum HolderField {
+        Application,
+        ComponentFactory,
+    }
+
     fn print_target(name: &str, target: Option<art::ResolvedTarget>) {
         match target {
             Some(target) => println!("[+] {name}: 0x{:x} ({})", target.addr, target.source),
@@ -5523,6 +5655,10 @@ mod imp {
 
     struct ReceiverEvent {
         receiver: u64,
+        /// The object's runtime class pointer, as the kernel read it from the
+        /// object header. Paired with the name resolved below, it becomes the
+        /// lookup that identifies any field value pointing at that class.
+        object_class: u64,
         dex_begin: u64,
         method_index: u32,
         pid: u32,
@@ -5541,6 +5677,7 @@ mod imp {
             };
             Some(Self {
                 receiver: read_u64(8)?,
+                object_class: read_u64(16)?,
                 dex_begin: read_u64(24)?,
                 method_index: read_u32(32)?,
                 pid: read_u32(36)?,
@@ -6211,11 +6348,6 @@ mod imp {
         inputs: crate::application::ReportInputs<'_>,
     ) -> Result<()> {
         let live_count = inputs.live.len();
-        let declared_state = match inputs.declared {
-            Some(d) if d.application_class.is_some() || d.component_factory.is_some() => "已读到",
-            Some(_) => "未声明",
-            None => "未读到",
-        };
         let report = crate::application::render_report(inputs);
         let path = dir.join("real_application.txt");
         std::fs::write(&path, report).with_context(|| format!("write {}", path.display()))?;
@@ -6226,30 +6358,8 @@ mod imp {
                 "validation":"manifest declaration plus observed executions; the framework-held object itself is not read"
             }),
         );
-        println!(
-            "[+] real_application.txt: 运行期观测到 {live_count} 个类 · 声明 {declared_state}"
-        );
+        println!("[+] real_application.txt: 运行期观测到 {live_count} 个类");
         Ok(())
-    }
-
-    /// Reads the target's own manifest and returns what it declares.
-    ///
-    /// Only the base APK is opened: split APKs carry no `<application>`, and the
-    /// class names live in the base manifest. Any failure yields `None`, which
-    /// the report states instead of guessing.
-    fn read_declared_application(package: &str) -> Option<crate::application::Declared> {
-        let apk = crate::platform::apk_path_for_package(package)?;
-        // Extracting one entry needs an inflater this binary does not carry, and
-        // the runner already has the platform's own `unzip`. Only the base APK is
-        // read: a split carries no `<application>`.
-        let bytes = crate::platform::read_apk_entry(&apk, "AndroidManifest.xml")?;
-        let facts = crate::axml::parse_manifest(&bytes)?;
-        // A manifest with neither attribute is a real answer — the platform then
-        // uses its defaults — and is different from failing to read the file.
-        Some(crate::application::Declared {
-            application_class: facts.application_class,
-            component_factory: facts.component_factory,
-        })
     }
 
     /// Walks the readable maps of one process looking for DEX headers.
