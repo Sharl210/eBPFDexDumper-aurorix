@@ -3612,14 +3612,13 @@ mod imp {
 
         fn attach_with_mode(config: &DumpConfig, pid: u32, early: bool) -> Result<Self> {
             anyhow::ensure!(pid <= i32::MAX as u32, "invalid target PID");
-            let targets =
-                art::find_art_offsets(&config.libart, config.execute_offset, config.nterp_offset)
-                    .with_context(|| {
-                    format!(
-                        "failed to locate ART hook targets in {}",
-                        config.libart.display()
-                    )
-                })?;
+            // Resolving ART offsets parses the whole libart image, which took the
+            // bulk of the second between the target's launch and its first
+            // attached probe — a window the packer's factory and Application
+            // constructors run inside. The offsets cannot change while the
+            // library file is unchanged, so one resolution serves every attach.
+            let resolved = resolved_art(config)?;
+            let targets = resolved.targets;
             print_target("Execute", targets.execute);
             print_target("ExecuteNterpImpl", targets.execute_nterp);
             print_target(
@@ -3635,12 +3634,7 @@ mod imp {
             );
             let runtime_layout = match config.runtime_layout {
                 Some(layout) => layout,
-                None => art::resolve_runtime_layout(&config.libart).with_context(|| {
-                    format!(
-                        "failed to resolve ART layout for {}",
-                        config.libart.display()
-                    )
-                })?,
+                None => resolved.layout,
             };
             println!("[+] ART runtime layout: {}", runtime_layout.summary());
 
@@ -5148,6 +5142,58 @@ mod imp {
             };
             handler(&item);
         }
+    }
+
+    /// One ART resolution per libart image, shared by every attach.
+    ///
+    /// Both lookups parse the library file; repeating them for each process (or
+    /// each retry) put the target's first second — where a packer's factory and
+    /// Application are constructed — ahead of the probes. Cached by path and
+    /// modification time, so a replaced library resolves again.
+    fn resolved_art(config: &DumpConfig) -> Result<ResolvedArt> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        use std::time::SystemTime;
+
+        // Keyed by library path and modification time; a replaced library
+        // resolves again.
+        type Key = (std::path::PathBuf, Option<SystemTime>);
+        type Cache = Mutex<HashMap<Key, ResolvedArt>>;
+        static CACHE: OnceLock<Cache> = OnceLock::new();
+        let stamp = std::fs::metadata(&config.libart)
+            .and_then(|meta| meta.modified())
+            .ok();
+        let key = (config.libart.clone(), stamp);
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(hit) = cache.lock().unwrap().get(&key) {
+            return Ok(hit.clone());
+        }
+        let targets =
+            art::find_art_offsets(&config.libart, config.execute_offset, config.nterp_offset)
+                .with_context(|| {
+                    format!(
+                        "failed to locate ART hook targets in {}",
+                        config.libart.display()
+                    )
+                })?;
+        let layout = match config.runtime_layout {
+            Some(layout) => layout,
+            None => art::resolve_runtime_layout(&config.libart).with_context(|| {
+                format!(
+                    "failed to resolve ART layout for {}",
+                    config.libart.display()
+                )
+            })?,
+        };
+        let resolved = ResolvedArt { targets, layout };
+        cache.lock().unwrap().insert(key, resolved.clone());
+        Ok(resolved)
+    }
+
+    #[derive(Clone)]
+    struct ResolvedArt {
+        targets: art::ArtHookTargets,
+        layout: art::ArtRuntimeLayout,
     }
 
     fn print_target(name: &str, target: Option<art::ResolvedTarget>) {
