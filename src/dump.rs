@@ -3617,7 +3617,9 @@ mod imp {
             // attached probe — a window the packer's factory and Application
             // constructors run inside. The offsets cannot change while the
             // library file is unchanged, so one resolution serves every attach.
+            let t0 = std::time::Instant::now();
             let resolved = resolved_art(config)?;
+            let t_resolved = t0.elapsed();
             let targets = resolved.targets;
             print_target("Execute", targets.execute);
             print_target("ExecuteNterpImpl", targets.execute_nterp);
@@ -3647,6 +3649,12 @@ mod imp {
             let mut ebpf = loader
                 .load(BPF_OBJECT)
                 .context("failed to load eBPF object")?;
+            let t_loaded = t0.elapsed();
+            super::append_run_log(&format!(
+                "attach-timing\tpid={pid}\tresolve={:?}\tload={:?}",
+                t_resolved,
+                t_loaded.saturating_sub(t_resolved)
+            ));
 
             // Native ELF capture rides on the libc copy/mmap events, but scanning
             // those buffers for a DEX is a separate, speculative job. Keep the
@@ -4422,6 +4430,18 @@ mod imp {
                 }
             }
         }
+        // Everything that does not depend on the target gets done before the
+        // target exists: resolving libart's symbol table and layout parses a
+        // 100MB library, and the packer's factory and Application are built in
+        // the first second of the process. Doing it here moves that work off
+        // the critical path instead of racing it.
+        let warm_started = std::time::Instant::now();
+        match resolved_art(&config) {
+            Ok(_) => {
+                super::append_run_log(&format!("warm\tart-resolved\t{:?}", warm_started.elapsed()))
+            }
+            Err(error) => eprintln!("[-] ART resolution before launch failed: {error:#}"),
+        }
         super::emit_jsonl_event(
             "progress",
             serde_json::json!({
@@ -4500,6 +4520,7 @@ mod imp {
                             }
                             let mut early = early_capture.take().unwrap();
                             early.detach(&state);
+                            let attach_started = std::time::Instant::now();
                             match BpfCapture::attach(&config, identity.pid) {
                                 Ok(capture) => {
                                     if capture.incomplete {
@@ -4512,8 +4533,9 @@ mod imp {
                                     identities.push(identity.clone());
                                     captures.insert(identity.clone(), capture);
                                     super::append_run_log(&format!(
-                                        "attached\tpid-scoped-takeover\tpid={}",
-                                        identity.pid
+                                        "attached\tpid-scoped-takeover\tpid={}\ttotal={:?}",
+                                        identity.pid,
+                                        attach_started.elapsed()
                                     ));
                                 }
                                 Err(error) => {
@@ -4537,6 +4559,7 @@ mod imp {
                             }
                             continue;
                         }
+                        let attach_started = std::time::Instant::now();
                         match BpfCapture::attach(&config, identity.pid) {
                             Ok(mut capture) => {
                                 if process_identity(identity.pid, config.uid).as_ref()
@@ -4556,10 +4579,11 @@ mod imp {
                                 attached_art_total =
                                     attached_art_total.saturating_add(capture.attached_art as u64);
                                 super::append_run_log(&format!(
-                                    "attached\tpid={}\tprobe_mode={}\tattached_art={}",
+                                    "attached\tpid={}\tprobe_mode={}\tattached_art={}\ttotal={:?}",
                                     identity.pid,
                                     config.probe_mode.label(),
-                                    capture.attached_art
+                                    capture.attached_art,
+                                    attach_started.elapsed()
                                 ));
                                 captures.insert(identity.clone(), capture);
                             }
