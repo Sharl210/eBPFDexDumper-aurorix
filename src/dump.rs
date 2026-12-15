@@ -3730,13 +3730,10 @@ mod imp {
 
         /// Early attach: only the DEX-registration probes go on the inode.
         ///
-        /// `RegisterDexFile` fires once per DEX a process registers — a few
-        /// thousand times a day system-wide — so the whole system pays
-        /// essentially nothing, while the target's unpacked DEX addresses are
-        /// captured from the first instruction. Everything else (interpreter,
-        /// JIT, RegisterNatives, native) stays off until the PID is known, and
-        /// then attaches PID-scoped: no system-wide timing disturbance, which
-        /// is what tripped the shell's self-check in the previous design.
+        /// This reduces the cost but not the effect. A run restricted to these
+        /// two low-frequency probes still crashed the target within two seconds,
+        /// so the shell is not measuring how often the probe fires. Kept for
+        /// reproducing the comparison, not for production runs.
         fn attach_early(config: &DumpConfig) -> Result<Self> {
             Self::attach_with_mode(config, 0, true)
         }
@@ -4551,12 +4548,13 @@ mod imp {
                 .supports_maps_scan_setting(config.maps_scan),
             "maps-only requires maps scanning"
         );
-        // Early attach: probes go on the libart inode before the target exists,
-        // so the first instruction the new process executes under the library is
-        // already covered. The kernel-side UID filter drops everything that does
-        // not belong to the target; when the PID is known the map is updated and
-        // the filter tightens, but the coverage never has a gap for user space to
-        // race with.
+        // Early attach puts probes on the libart inode before the target exists.
+        // It covers the target's first second, and it makes hardened targets
+        // crash: two real runs with it on died within two seconds of starting,
+        // one with the full probe set and one with only the DEX-registration
+        // probes, while the same build with it off ran normally. The cost model
+        // was never the issue — the shell senses the uprobe itself. Off by
+        // default; on only to reproduce that comparison.
         let mut early_capture: Option<BpfCapture> = None;
         // A/B switch, not a default: with these probes on the inode the target
         // crashed in the same 0x79c way the earlier full early-attach did, so
