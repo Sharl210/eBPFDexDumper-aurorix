@@ -139,10 +139,10 @@ struct DumpArgs {
     #[arg(long)]
     native_elf_scan: bool,
     /// DEX-registration probes on the libart inode before the target exists.
-    /// On by default: they fire once per registered DEX, so the system cost is
-    /// negligible, and the target keeps coverage from its first instruction.
-    /// The high-frequency probes still attach per-PID afterwards.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    /// Off by default: a real run with them enabled crashed the target in the
+    /// same way the earlier full early-attach did, so the low-frequency set is
+    /// not exempt from whatever the shell senses. On only for A/B diagnosis.
+    #[arg(long, default_value_t = false)]
     early_attach: bool,
 
     /// Probe set to attach: full, lifecycle, or maps-only.

@@ -4426,11 +4426,12 @@ mod imp {
         // the filter tightens, but the coverage never has a gap for user space to
         // race with.
         let mut early_capture: Option<BpfCapture> = None;
-        // Early attach carries only the DEX-registration probes (one per DEX a
-        // process registers), so it costs the system essentially nothing. It
-        // also means the target has coverage from its first instruction, while
-        // the expensive high-frequency attachment happens after.
-        if config.probe_mode.uses_bpf() {
+        // A/B switch, not a default: with these probes on the inode the target
+        // crashed in the same 0x79c way the earlier full early-attach did, so
+        // the low-frequency set is not exempt. Logged either way so a run
+        // states which configuration it was.
+        super::append_run_log(&format!("config\tearly_attach={}", config.early_attach));
+        if config.probe_mode.uses_bpf() && config.early_attach {
             match BpfCapture::attach_early(&config) {
                 Ok(capture) => {
                     super::append_run_log(&format!(
