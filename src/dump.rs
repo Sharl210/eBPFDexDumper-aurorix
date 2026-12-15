@@ -3704,6 +3704,11 @@ mod imp {
             // DEX that defines `android.app.LoadedApk` arms its methods too,
             // because reading the held instances needs the LoadedApk object and
             // any method execution hands it over as the receiver.
+            //
+            // On stock Android this arms methods that never fire: LoadedApk is a
+            // boot-image class, so its code runs from boot.oat and never reaches
+            // an interpreter entry. A run that logs `holder-armed` and then no
+            // holder event is reporting that boundary, not a missing probe.
             if let Some(loaded_apk_row) = index.class_index_of("Landroid/app/LoadedApk;") {
                 if let Some(loaded_apk_type) = index.class_index_of_row(&source, loaded_apk_row) {
                     let mut holder_methods = 0usize;
@@ -3713,7 +3718,7 @@ mod imp {
                         holder_methods += 1;
                     }
                     super::append_run_log(&format!(
-                        "watch\tholder-armed\tpid={pid}\tmethods={holder_methods}"
+                        "watch\tholder-armed\tpid={pid}\tbegin=0x{begin:x}\tmethods={holder_methods}"
                     ));
                 }
             }
