@@ -822,7 +822,7 @@ mod imp {
     const BPF_OBJECT: &[u8] =
         include_bytes_aligned!(concat!(env!("OUT_DIR"), "/bpf_arm64_bpfel.o"));
     const DEX_CHUNK_HEADER_SIZE: usize = 32;
-    const METHOD_EVENT_HEADER_SIZE: usize = 64;
+    const METHOD_EVENT_HEADER_SIZE: usize = 72;
     const READ_FAILURE_HEADER_SIZE: usize = 32;
     const LAYOUT_DEBUG_EVENT_SIZE: usize = 40;
     const NATIVE_BUFFER_EVENT_SIZE: usize = 32;
@@ -931,6 +931,15 @@ mod imp {
         /// assuming any layout inside `mirror::Class`, whose fields move
         /// between ART releases.
         class_names: RwLock<HashMap<(u32, u64), String>>,
+        /// Lifecycle calls, in the order they executed, per PID.
+        ///
+        /// The framework builds the Application and its factory in a fixed
+        /// order — instantiateApplication, then attach, then the providers'
+        /// onCreate, then Application.onCreate. Recording the observed order is
+        /// what lets a report say a factory call was missed rather than never
+        /// made: if later steps of that order are present, the earlier one had
+        /// its chance.
+        startup_order: RwLock<HashMap<u32, Vec<(u64, String)>>>,
         /// Pids whose target process was confirmed gone this run.
         ///
         /// The kernel keeps queueing read-failure events for addresses the dead
@@ -1135,6 +1144,7 @@ mod imp {
                 hierarchy: std::sync::Mutex::new(crate::remote_dex::Hierarchy::default()),
                 framework_holder_candidates: RwLock::new(HashMap::new()),
                 class_names: RwLock::new(HashMap::new()),
+                startup_order: RwLock::new(HashMap::new()),
                 gone_pids: RwLock::new(HashSet::new()),
                 announced_read_skips: RwLock::new(HashSet::new()),
                 pending_dex: RwLock::new(HashMap::new()),
@@ -1641,6 +1651,7 @@ mod imp {
                 hdr.pid,
                 hdr.begin,
                 hdr.method_index,
+                hdr.timestamp_ns,
                 self.target_package.as_deref(),
             );
             if self
@@ -2492,6 +2503,9 @@ mod imp {
                 evt.pid,
                 evt.dex_begin,
                 evt.method_index,
+                // The JIT event carries no probe timestamp; zero means "not
+                // ordered" and the comparison that uses it skips such rows.
+                0,
                 self.target_package.as_deref(),
             );
         }
@@ -3153,6 +3167,23 @@ mod imp {
             self.live_applications.read().unwrap().clone()
         }
 
+        /// The startup steps observed, sorted by when they ran.
+        ///
+        /// Ring buffer delivery order is not execution order, so the sort is not
+        /// cosmetic: without it the recorded sequence would describe the
+        /// collector's schedule instead of the framework's.
+        fn startup_order_snapshot(&self) -> Vec<(u32, Vec<(u64, String)>)> {
+            let order = self.startup_order.read().unwrap();
+            order
+                .iter()
+                .map(|(pid, steps)| {
+                    let mut sorted = steps.clone();
+                    sorted.sort_by_key(|(ts, _)| *ts);
+                    (*pid, sorted)
+                })
+                .collect()
+        }
+
         /// Snapshot of component factories seen being constructed.
         fn declared_factories_snapshot(&self) -> Vec<crate::application::LiveComponentFactory> {
             self.declared_factories.read().unwrap().clone()
@@ -3208,6 +3239,7 @@ mod imp {
             pid: u32,
             begin: u64,
             method_idx: u32,
+            timestamp_ns: u64,
             package: Option<&str>,
         ) {
             // Answering "which class declares this method" must not read the
@@ -3271,6 +3303,21 @@ mod imp {
                 &source,
                 Some(&index),
             ) == Some(true);
+            // Every execution of a class in either hierarchy is a step of the
+            // startup order, factory included — that is the evidence a missing
+            // factory step needs to be judged against.
+            let in_either = is_factory
+                || hierarchy.inherits(&descriptor, "Landroid/app/Application;") == Some(true);
+            if in_either && timestamp_ns != 0 {
+                let label = format!(
+                    "{}.{}",
+                    crate::application::descriptor_to_class(&descriptor),
+                    index.method_name(&source, method_idx).unwrap_or_default()
+                );
+                let mut order = self.startup_order.write().unwrap();
+                let entry = order.entry(pid).or_default();
+                entry.push((timestamp_ns, label));
+            }
             if is_factory {
                 let name = crate::application::descriptor_to_class(&descriptor);
                 let belongs_to_shell = self
@@ -4993,6 +5040,22 @@ mod imp {
                 }
             }
         }
+        // The observed startup order, written where a run can be read back. This
+        // is diagnosis, not verdict: it exists so a missing factory call can be
+        // judged against the steps that did happen.
+        for (pid, steps) in state.startup_order_snapshot() {
+            if steps.is_empty() {
+                continue;
+            }
+            let joined: Vec<String> = steps
+                .iter()
+                .map(|(ts, label)| format!("{label}@{ts}"))
+                .collect();
+            super::append_run_log(&format!(
+                "startup-order\tpid={pid}\tsteps={}",
+                joined.join(",")
+            ));
+        }
         super::emit_jsonl_event("progress", serde_json::json!({"stage":"report"}));
         // No manifest is read: a declaration is static text the packer wrote,
         // and the user rejected it as evidence. Everything in the report comes
@@ -5558,6 +5621,9 @@ mod imp {
         expected_code_bytes: u32,
         code_begin: u64,
         dex_identity: u64,
+        /// Monotonic nanoseconds taken at the probe. Unlike arrival order, this
+        /// orders two events by when they actually executed.
+        timestamp_ns: u64,
     }
 
     impl MethodEvent {
@@ -5575,6 +5641,7 @@ mod imp {
                 expected_code_bytes: le32(data, 40)?,
                 code_begin: le64(data, 48)?,
                 dex_identity: le64(data, 56)?,
+                timestamp_ns: le64(data, 64)?,
             })
         }
     }
@@ -6402,7 +6469,7 @@ mod imp {
             "artifact",
             serde_json::json!({
                 "path":path.display().to_string(), "kind":"application-report",
-                "validation":"manifest declaration plus observed executions; the framework-held object itself is not read"
+                "validation":"observed executions only; no manifest is read and DEX tables are a cross-check"
             }),
         );
         println!("[+] real_application.txt: 运行期观测到 {live_count} 个类");

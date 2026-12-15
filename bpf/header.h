@@ -103,6 +103,10 @@ struct method_event_data_t {
     u32 capture_flags;
     u64 code_begin;
     u64 dex_identity; // capture_key_t identity: signature/checksum prefix
+    // Monotonic nanoseconds taken at the probe, not when user space read it.
+    // The ring buffer queues events, so arrival order is not execution order;
+    // this is what lets two events be ordered against each other.
+    u64 timestamp_ns;
 };
 
 // One event per method execution whose receiver was read from the live frame.
