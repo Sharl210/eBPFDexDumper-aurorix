@@ -2623,20 +2623,20 @@ mod imp {
 
         /// Handles one live-receiver event.
         ///
-        /// The object's runtime class names itself: the descriptor is read from
-        /// the class object the same way ART would print it, so this works even
-        /// for classes whose DEX was never captured. The event is only emitted
-        /// for methods on the watch list, which user space filled from the
-        /// Application and factory candidates, so volume stays low.
+        /// The class is named through the DEX the executing `ArtMethod` points
+        /// into — the same index walk the method events use. That avoids any
+        /// assumption about the layout of `mirror::Class`, whose descriptor field
+        /// moves between ART releases. An earlier version of this comment claimed
+        /// the name was read out of the class object itself, which this code has
+        /// never done.
+        ///
+        /// Events are emitted only for methods on the watch list, which user
+        /// space filled from the Application and factory candidates, so volume
+        /// stays low.
         fn handle_receiver_event(&self, data: &[u8]) {
             let Some(evt) = ReceiverEvent::parse(data) else {
                 return;
             };
-            // The class name comes from the DEX the ArtMethod points into: the
-            // same index walk the method events use, so it needs no stable
-            // layout inside `java.lang.Class` (whose descriptor field moves
-            // between ART releases). The runtime class pointer is recorded as
-            // evidence that a live object of that class existed.
             let descriptor =
                 match self.resolve_method_descriptor(evt.pid, evt.dex_begin, evt.method_index) {
                     Some(name) => name,
