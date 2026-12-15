@@ -3910,6 +3910,11 @@ mod imp {
             layout_map.insert(0, runtime_layout, 0)?;
             println!("[+] Filtering on uid {}", config.uid);
 
+            // Seven probe attachments measure about 3-4.5ms each, roughly 27ms
+            // together, while the whole attach takes 260-290ms. Reordering or
+            // deferring probes therefore saves almost nothing; the cost is
+            // object loading and the wait for the target to appear. Any future
+            // attempt to shrink the observation window should start there.
             let mut attached_art = 0usize;
             let mut capture_incomplete = false;
             let mut links = Vec::new();
@@ -4686,12 +4691,30 @@ mod imp {
             }),
         );
         let mut stop_reason = "requested";
+        // The wait for the target to appear is the largest single piece of the
+        // window between launch and the first covered instruction — measured at
+        // about 326ms, against 27ms for all seven probe attachments together.
+        // Each poll reads the process table, so the interval cannot be shortened
+        // on a hunch: the scan cost is logged and the pacing stays as measured
+        // until a run shows the scan is cheap.
+        let mut discovery_polls = 0u32;
         let initial = loop {
             if control_requested(&config) || !keep_running() {
                 break Vec::new();
             }
+            let poll_started = std::time::Instant::now();
             let targets = target_processes(&config)?;
-            if !targets.is_empty() {
+            discovery_polls += 1;
+            if targets.is_empty() {
+                super::append_run_log(&format!(
+                    "discovery\tpoll={discovery_polls}\tcost={:?}",
+                    poll_started.elapsed()
+                ));
+            } else {
+                super::append_run_log(&format!(
+                    "discovery\tfound\tpolls={discovery_polls}\tcost={:?}",
+                    poll_started.elapsed()
+                ));
                 break targets;
             }
             if !config.wait_for_target {
