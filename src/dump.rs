@@ -3284,31 +3284,25 @@ mod imp {
             // DEX alone reports unknown for exactly the class this scan exists to
             // find.
             let mut hierarchy = crate::remote_dex::Hierarchy::default();
-            let mut loaded: Vec<(crate::remote_dex::DexIndex, Vec<u8>)> = Vec::new();
-            // Reading every captured DEX added 18 seconds to a real run's
-            // shutdown — the shell's own DEX alone is 300MB, and none of its
-            // classes can prove anything the execution path hasn't already. The
-            // scan only needs DEXes that could contain unpacked payload: small
-            // ones. Large APK-backed DEXes are skipped entirely; their classes
-            // are observed through method events anyway.
-            const SCAN_SIZE_LIMIT: u64 = 32 * 1024 * 1024;
+            let mut loaded: Vec<(crate::remote_dex::DexIndex, crate::remote_dex::FileSource)> =
+                Vec::new();
+            // Read what the analysis asks for, not the whole file. A packer's
+            // own DEX can be hundreds of megabytes while declaring a handful of
+            // classes — the very file whose table answers the factory question.
+            // A size limit here would skip it and report the absence it caused.
             for path in &paths {
-                let Ok(meta) = fs::metadata(path) else {
+                let Ok(source) = crate::remote_dex::FileSource::open(path) else {
                     continue;
                 };
-                if meta.len() > SCAN_SIZE_LIMIT {
+                if source.is_empty() {
                     continue;
                 }
-                if let Ok(bytes) = fs::read(path) {
-                    let source = crate::remote_dex::SliceSource::new(&bytes);
-                    if let Some(index) = crate::remote_dex::DexIndex::load(&source) {
-                        hierarchy.absorb(&index, &source);
-                        loaded.push((index, bytes));
-                    }
+                if let Some(index) = crate::remote_dex::DexIndex::load(&source) {
+                    hierarchy.absorb(&index, &source);
+                    loaded.push((index, source));
                 }
             }
-            for (index, bytes) in loaded {
-                let source = crate::remote_dex::SliceSource::new(&bytes);
+            for (index, source) in loaded {
                 for (descriptor, _) in index.application_candidates(&source) {
                     let class_name = crate::application::descriptor_to_class(&descriptor);
                     let is_app =

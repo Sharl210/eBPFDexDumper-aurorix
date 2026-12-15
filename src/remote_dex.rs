@@ -290,6 +290,97 @@ fn read_descriptor(source: &dyn ByteSource, tables: &Tables, type_idx: u32) -> O
 /// Lets the plain `inherits` share the closure logic without carrying a DEX.
 struct NullSource;
 
+/// A [`ByteSource`] over a file, reading only the ranges asked for.
+///
+/// The analysis needs a DEX header, its tables, and the strings it names — a
+/// few megabytes at most, wherever the file is 300 MB or 3 KB. Reading the
+/// whole file first is what forced the size limit that skipped exactly the
+/// packer DEXes this tool exists to read.
+pub struct FileSource {
+    file: std::sync::Mutex<FileReader>,
+    len: u64,
+}
+
+/// The underlying file plus a read-ahead window.
+///
+/// The class and string tables are walked in offset order, tens of thousands of
+/// times over a large file. One pread per lookup made that tens of thousands of
+/// syscalls; a small window turns the sequential walk into a handful. The window
+/// is bounded so a DEX's size never decides how much memory the scan holds.
+struct FileReader {
+    file: std::fs::File,
+    window_start: u64,
+    window: Vec<u8>,
+}
+
+const READ_WINDOW: u64 = 64 * 1024;
+
+impl FileSource {
+    pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self {
+            file: std::sync::Mutex::new(FileReader {
+                file,
+                window_start: 0,
+                window: Vec::new(),
+            }),
+            len,
+        })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl ByteSource for FileSource {
+    fn read(&self, offset: u64, len: u32) -> Option<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let end = offset.checked_add(u64::from(len))?;
+        if end > self.len {
+            return None;
+        }
+        let mut reader = self.file.lock().ok()?;
+        // Served from the window when it covers the request: the tables are
+        // walked in order, so most reads land inside the previous one.
+        if offset >= reader.window_start {
+            let delta = offset - reader.window_start;
+            if delta
+                .checked_add(u64::from(len))
+                .is_some_and(|needed| needed <= reader.window.len() as u64)
+            {
+                let start = delta as usize;
+                return Some(reader.window[start..start + len as usize].to_vec());
+            }
+        }
+        // Requests larger than the window are served directly: buffering them
+        // would defeat the point.
+        if u64::from(len) >= READ_WINDOW {
+            reader.file.seek(SeekFrom::Start(offset)).ok()?;
+            let mut buf = vec![0u8; len as usize];
+            reader.file.read_exact(&mut buf).ok()?;
+            return Some(buf);
+        }
+        reader.file.seek(SeekFrom::Start(offset)).ok()?;
+        let want = READ_WINDOW.min(self.len - offset) as usize;
+        let mut buf = vec![0u8; want];
+        let got = reader.file.read(&mut buf).ok()?;
+        buf.truncate(got);
+        reader.window_start = offset;
+        reader.window = buf;
+        let start = 0usize;
+        if len as usize > reader.window.len() {
+            return None;
+        }
+        Some(reader.window[start..start + len as usize].to_vec())
+    }
+}
+
 impl ByteSource for NullSource {
     fn read(&self, _offset: u64, _len: u32) -> Option<Vec<u8>> {
         None
@@ -1018,6 +1109,66 @@ mod real_dex {
     /// of its size, so the test reports success only when a path is supplied
     /// through `EBPFDEX_REAL_DEX`; without it the test returns immediately rather
     /// than failing CI on a missing external file.
+    /// A file source answers the same reads a whole-file source does.
+    ///
+    /// The 32MB scan limit existed because everything was read into memory
+    /// first; the replacement must be byte-for-byte equivalent on the ranges
+    /// the analysis asks for, or a large packer DEX would silently lose its
+    /// class table — the very table that names the factory.
+    #[test]
+    fn a_file_source_reads_the_same_bytes_as_a_slice() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join("aurorix-file-source-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.bin");
+        let bytes: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        std::fs::File::create(&path)
+            .and_then(|mut file| file.write_all(&bytes))
+            .unwrap();
+
+        let file_source = FileSource::open(&path).unwrap();
+        let slice_source = SliceSource::new(&bytes);
+        for &(offset, len) in &[(0u64, 112u32), (112, 4000), (8000, 192), (0, 8192)] {
+            assert_eq!(
+                file_source.read(offset, len),
+                slice_source.read(offset, len),
+                "range {offset}+{len}"
+            );
+        }
+        // A range past the end is not a partial answer.
+        assert!(file_source.read(8000, 1000).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A large real DEX is read through the file source, not into memory.
+    ///
+    /// This is the case the old scan limit dropped: a packer's own DEX is
+    /// hundreds of megabytes and declares a handful of classes. Loading must
+    /// still produce its class table — that table is what names the factory.
+    #[test]
+    fn a_large_real_dex_loads_through_the_file_source() {
+        let Ok(path) = std::env::var("EBPFDEX_LARGE_DEX") else {
+            return;
+        };
+        let source = FileSource::open(std::path::Path::new(&path)).expect("open large dex");
+        assert!(source.len() > 100 * 1024 * 1024, "fixture must be large");
+        let index = DexIndex::load(&source).expect("load large dex");
+        assert!(
+            !index.class_rows.is_empty(),
+            "a DEX that declares classes must name them"
+        );
+        // The whole point: the factory's own class is readable from the table.
+        assert!(
+            index
+                .application_candidates(&source)
+                .iter()
+                .any(|(descriptor, is_factory)| *is_factory
+                    && descriptor.contains("ComponentFactory")),
+            "the component factory must be a candidate: {:?}",
+            index.application_candidates(&source)
+        );
+    }
+
     #[test]
     fn a_real_dex_resolves_class_names_from_its_tables() {
         let Ok(path) = std::env::var("EBPFDEX_REAL_DEX") else {
