@@ -11,6 +11,12 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveComponentFactory {
     pub class_name: String,
+    /// Methods of this factory that were observed executing.
+    ///
+    /// A constructor call and an `instantiateApplication` call are different
+    /// evidence. The class existing and being constructed says the packer loaded
+    /// it; only an `instantiate*` call says the framework used it.
+    pub calls: Vec<String>,
     /// Whether this class belongs to the target's own package.
     ///
     /// A factory the packer supplies is not the target's factory; listing both
@@ -131,7 +137,11 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
     if own {
         out.push_str("\n工厂（AppComponentFactory）：\n");
         for item in factories.iter().filter(|f| !f.belongs_to_shell) {
-            out.push_str(&format!("- {}\n", item.class_name));
+            out.push_str(&format!(
+                "- {}{}\n",
+                item.class_name,
+                call_note(&item.calls)
+            ));
         }
         for item in table_factories.iter().filter(|f| !f.belongs_to_shell) {
             out.push_str(&format!(
@@ -140,13 +150,51 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
             ));
         }
     } else if !shell.is_empty() {
-        out.push_str(&format!(
-            "\n工厂（AppComponentFactory）：未观测到执行。\n\
-             壳声明了 {}，但它的构造与 instantiate* 都没有被观测到。\n\
-             探针在目标启动后才挂上，早于那一刻完成的事看不到——\n\
-             这一条说明的是没看见，不是证明了没发生。\n",
-            shell.join("、")
-        ));
+        // A shell factory that was actually asked to instantiate something is a
+        // finding, not a gap: the framework used the packer's component. That
+        // must not be printed as "not observed".
+        let used: Vec<String> = factories
+            .iter()
+            .chain(table_factories.iter())
+            .filter(|f| f.belongs_to_shell)
+            .filter(|f| f.calls.iter().any(|call| call.starts_with("instantiate")))
+            .map(|f| format!("{}{}", f.class_name, call_note(&f.calls)))
+            .collect();
+        if used.is_empty() {
+            // What the shell factory did do, if anything, decides the wording: a
+            // factory whose constructor ran has not "not been observed", and
+            // saying so about it would be false.
+            let observed: Vec<String> = factories
+                .iter()
+                .chain(table_factories.iter())
+                .filter(|f| f.belongs_to_shell && !f.calls.is_empty())
+                .map(|f| format!("{}{}", f.class_name, call_note(&f.calls)))
+                .collect();
+            if observed.is_empty() {
+                out.push_str(&format!(
+                    "\n工厂（AppComponentFactory）：未观测到执行。\n\
+                     壳声明了 {}，但它的构造与 instantiate* 都没有被观测到。\n\
+                     探针在目标启动后才挂上，早于那一刻完成的事看不到——\n\
+                     这一条说明的是没看见，不是证明了没发生。\n",
+                    shell.join("、")
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\n工厂（AppComponentFactory）：未观测到框架调用它。\n\
+                     {}\n\
+                     壳声明了这个工厂、它也被构造过，但没有 instantiate* 调用——\n\
+                     框架没有让它参与组件创建。\n",
+                    observed.join("\n")
+                ));
+            }
+        } else {
+            out.push_str(&format!(
+                "\n工厂（AppComponentFactory）：壳的工厂被调用过。\n\
+                 {}\n\
+                 框架通过它创建组件，说明这个包的组件创建由壳接管。\n",
+                used.join("\n")
+            ));
+        }
     } else {
         out.push_str("\n工厂（AppComponentFactory）：未观测到执行。\n");
     }
@@ -199,6 +247,27 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
         }
     }
     out
+}
+
+/// What a factory's observed calls prove, as a short trailing note.
+///
+/// A constructor and an `instantiate*` call are different evidence. The class
+/// being constructed says the packer loaded it; only an `instantiate*` call says
+/// the framework asked it to build something. Stating which one was seen keeps a
+/// loaded-but-unused factory from reading as an installed one.
+fn call_note(calls: &[String]) -> String {
+    if calls.is_empty() {
+        return String::new();
+    }
+    let used = calls.iter().any(|call| call.starts_with("instantiate"));
+    let mut sorted: Vec<&str> = calls.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if used {
+        format!("（框架调用过：{}）", sorted.join(", "))
+    } else {
+        format!("（只见到 {}，未见 instantiate*）", sorted.join(", "))
+    }
 }
 
 /// `Lcom/example/Thing;` → `com.example.Thing`.
@@ -404,6 +473,7 @@ mod tests {
         };
         let factory = LiveComponentFactory {
             class_name: "com.shell.AppComponentFactory".into(),
+            calls: Vec::new(),
             belongs_to_shell: true,
         };
         let report = render_report(ReportInputs {
@@ -429,6 +499,7 @@ mod tests {
         // reported as the packer's component.
         let own = LiveComponentFactory {
             class_name: "com.example.MyFactory".into(),
+            calls: Vec::new(),
             belongs_to_shell: false,
         };
         let report = render_report(ReportInputs {
@@ -452,6 +523,7 @@ mod tests {
         // factory had been found.
         let shell = LiveComponentFactory {
             class_name: "com.shell.AGComponentFactory".into(),
+            calls: Vec::new(),
             belongs_to_shell: true,
         };
         let report = render_report(ReportInputs {
@@ -469,11 +541,60 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_factory_the_framework_called_is_a_finding_not_a_gap() {
+        // The factory record used to sit behind the lifecycle-name filter, so a
+        // factory whose only observed method was `instantiateApplication` was
+        // never registered at all and the report said "not observed". This pins
+        // the distinction: the call was seen, so say it was.
+        let shell = LiveComponentFactory {
+            class_name: "com.shell.AGComponentFactory".into(),
+            calls: vec!["instantiateApplication".into()],
+            belongs_to_shell: true,
+        };
+        let report = render_report(ReportInputs {
+            live: &[],
+            factories: std::slice::from_ref(&shell),
+            package: "com.example",
+            dexes_seen: 1,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
+        assert!(report.contains("壳的工厂被调用过"), "{report}");
+        assert!(report.contains("instantiateApplication"), "{report}");
+        assert!(!report.contains("未观测到执行"), "{report}");
+    }
+
+    #[test]
+    fn a_seen_constructor_is_not_reported_as_the_framework_using_it() {
+        let shell = LiveComponentFactory {
+            class_name: "com.shell.AGComponentFactory".into(),
+            calls: vec!["<init>".into()],
+            belongs_to_shell: true,
+        };
+        let report = render_report(ReportInputs {
+            live: &[],
+            factories: std::slice::from_ref(&shell),
+            package: "com.example",
+            dexes_seen: 1,
+            no_custom_application: false,
+            table_factories: &[],
+            table_applications: &[],
+        });
+        assert!(!report.contains("壳的工厂被调用过"), "{report}");
+        assert!(
+            report.contains("只见到 <init>，未见 instantiate*"),
+            "{report}"
+        );
+    }
+
+    #[test]
     fn factory_constructor_does_not_prove_installed_factory() {
         let report = render_report(ReportInputs {
             live: &[],
             factories: &[LiveComponentFactory {
                 class_name: "com.example.UnusedFactory".into(),
+                calls: Vec::new(),
                 belongs_to_shell: false,
             }],
             package: "com.example",

@@ -2588,6 +2588,7 @@ mod imp {
                         if !list.iter().any(|f| f.class_name == class_name) {
                             list.push(crate::application::LiveComponentFactory {
                                 class_name,
+                                calls: Vec::new(),
                                 belongs_to_shell,
                             });
                         }
@@ -3301,16 +3302,6 @@ mod imp {
                     entry.push((timestamp_ns, label));
                 }
             }
-            // Only a constructor or a lifecycle callback says anything about the
-            // Application's lifetime; any other method would add noise.
-            let is_lifecycle = matches!(
-                method_name.as_str(),
-                "attachBaseContext" | "onCreate" | "onConfigurationChanged" | "onLowMemory"
-            );
-            if method_name != "<init>" && !is_lifecycle {
-                return;
-            }
-
             // Inheritance is judged against the merged process hierarchy: an
             // app's chain is split across DEXes, and judging on the DEX that
             // declares the class reports unknown for exactly the class this
@@ -3318,6 +3309,12 @@ mod imp {
             let Ok(hierarchy) = self.hierarchy.lock() else {
                 return;
             };
+            // The factory is recorded before any method-name filter. A factory's
+            // work is `instantiateApplication`, `instantiateClassLoader`,
+            // `instantiateProvider` and friends — none of them a constructor or
+            // a lifecycle callback. Registering it only for those methods meant a
+            // factory that the framework really did call could still read as
+            // "not observed", from a filter that had nothing to do with it.
             let is_factory = hierarchy.inherits_with_closure(
                 &descriptor,
                 "Landroid/app/AppComponentFactory;",
@@ -3334,9 +3331,22 @@ mod imp {
                 if !list.iter().any(|f| f.class_name == name) {
                     list.push(crate::application::LiveComponentFactory {
                         class_name: name,
+                        calls: vec![method_name.clone()],
                         belongs_to_shell,
                     });
                 }
+            }
+
+            // Only a constructor or a lifecycle callback says anything about the
+            // Application's lifetime; any other method would add noise. This
+            // filter applies to the Application verdict only, which is why it now
+            // sits after the factory record.
+            let is_lifecycle = matches!(
+                method_name.as_str(),
+                "attachBaseContext" | "onCreate" | "onConfigurationChanged" | "onLowMemory"
+            );
+            if method_name != "<init>" && !is_lifecycle {
+                return;
             }
 
             if hierarchy.inherits(&descriptor, "Landroid/app/Application;") != Some(true) {
@@ -3520,6 +3530,7 @@ mod imp {
                         if !list.iter().any(|f| f.class_name == class_name) {
                             list.push(crate::application::LiveComponentFactory {
                                 class_name: class_name.clone(),
+                                calls: Vec::new(),
                                 belongs_to_shell: !own,
                             });
                         }
