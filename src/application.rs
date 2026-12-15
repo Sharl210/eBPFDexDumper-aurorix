@@ -117,8 +117,11 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
         out.push_str("\n未确定：没有观测到来自解密映射且执行过生命周期方法的类。\n");
     }
 
-    // Factory answer, stated once.
-    let own = factories.iter().any(|f| !f.belongs_to_shell);
+    // Factory answer, stated once. A target factory seen only in a DEX table is
+    // still the target's: treating it as absent would push it into the shell
+    // branch and report it as the packer's component.
+    let own = factories.iter().any(|f| !f.belongs_to_shell)
+        || table_factories.iter().any(|f| !f.belongs_to_shell);
     let shell: Vec<&str> = factories
         .iter()
         .chain(table_factories.iter())
@@ -129,6 +132,12 @@ pub fn render_report(inputs: ReportInputs<'_>) -> String {
         out.push_str("\n工厂（AppComponentFactory）：\n");
         for item in factories.iter().filter(|f| !f.belongs_to_shell) {
             out.push_str(&format!("- {}\n", item.class_name));
+        }
+        for item in table_factories.iter().filter(|f| !f.belongs_to_shell) {
+            out.push_str(&format!(
+                "- {}（仅见于类表，未观测到执行）\n",
+                item.class_name
+            ));
         }
     } else if !shell.is_empty() {
         out.push_str(&format!(
@@ -408,6 +417,29 @@ mod tests {
         assert!(report[table_at..].contains("不作结论"));
         // And nothing before that divider claims it ran.
         assert!(!report[..table_at].contains("厂 com.shell.AppComponentFactory"));
+    }
+
+    #[test]
+    fn a_target_factory_seen_only_in_a_table_is_still_the_targets() {
+        // The verdict logic read only the executed factories to decide whether
+        // the target has one. A factory present in a captured class table but
+        // not yet executed then fell through to the shell branch and was
+        // reported as the packer's component.
+        let own = LiveComponentFactory {
+            class_name: "com.example.MyFactory".into(),
+            belongs_to_shell: false,
+        };
+        let report = render_report(ReportInputs {
+            live: &[],
+            factories: &[],
+            package: "com.example",
+            dexes_seen: 1,
+            no_custom_application: false,
+            table_factories: std::slice::from_ref(&own),
+            table_applications: &[],
+        });
+        assert!(report.contains("com.example.MyFactory（仅见于类表，未观测到执行）"));
+        assert!(!report.contains("壳声明了"));
     }
 
     #[test]
